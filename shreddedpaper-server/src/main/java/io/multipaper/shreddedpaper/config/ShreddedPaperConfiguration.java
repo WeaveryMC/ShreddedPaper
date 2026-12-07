@@ -30,6 +30,8 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
     public class Loom extends ConfigurationPart {
         @Comment("Experimental local tick guard. This does not replicate chunks or entities between JVMs.")
         public boolean enabled = false;
+        @Comment("Operator-only integration-test hook. Never enable on a public or production server.")
+        public boolean tickProbeEnabled = false;
         public String nodeId = "";
         public String sidecarAddress = "127.0.0.1:50051";
         public int leaseDurationMillis = 10000;

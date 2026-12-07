@@ -21,6 +21,10 @@ public class ShreddedPaperCommands {
         COMMANDS.forEach((s, command) -> {
             server.server.getCommandMap().register(s, "shreddedpaper", command);
         });
+        server.getAllLevels().forEach(level -> {
+            Command probe = new LoomTickProbeCommand(level);
+            server.server.getCommandMap().register("loom-tick-probe-" + level.dimension().identifier(), "shreddedpaper", probe);
+        });
     }
 
 }

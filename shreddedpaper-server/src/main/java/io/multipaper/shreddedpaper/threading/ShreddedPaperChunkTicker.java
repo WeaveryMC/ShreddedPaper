@@ -104,6 +104,11 @@ public class ShreddedPaperChunkTicker {
         });
     }
 
+    /** Test hook: invoke the same guard and tick body used by tickChunks(). */
+    public void tickRegionForTest(ServerLevel level, LevelChunkRegion region) {
+        this._tickRegion(level, region, java.util.List.of(), null);
+    }
+
     public static boolean isCurrentlyTickingRegion(Level level, RegionPos regionPos) {
         LevelChunkRegion region = currentlyTickingRegion.get();
         return region != null && level.equals(region.getLevel()) && regionPos.equals(region.getRegionPos());
