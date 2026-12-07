@@ -25,6 +25,20 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         ShreddedPaperConfiguration.instance = instance;
     }
 
+    public Loom loom;
+
+    public class Loom extends ConfigurationPart {
+        @Comment("Experimental local tick guard. This does not replicate chunks or entities between JVMs.")
+        public boolean enabled = false;
+        public String nodeId = "";
+        public String sidecarAddress = "127.0.0.1:50051";
+        public int leaseDurationMillis = 10000;
+        public int renewalIntervalMillis = 2000;
+        public int tickSafetyMarginMillis = 250;
+        public int acquisitionTimeoutMillis = 10000;
+        public int rpcTimeoutMillis = 2000;
+    }
+
     public Multithreading multithreading;
 
     public class Multithreading extends ConfigurationPart {

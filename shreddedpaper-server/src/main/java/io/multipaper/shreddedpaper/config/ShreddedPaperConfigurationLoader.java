@@ -59,6 +59,7 @@ public class ShreddedPaperConfigurationLoader {
             }
 
             ShreddedPaperConfiguration.set(instance);
+            io.multipaper.shreddedpaper.loom.LoomRegionRuntime.initialize(instance.loom);
         } catch (ConfigurateException e) {
             throw new RuntimeException("Could not load shreddedpaper.yml", e);
         }

@@ -1,0 +1,4 @@
+[submodule "loom-control-protocol"]
+	path = loom-control-protocol
+	url = https://github.com/WeaveryMC/loom.git
+	branch = m2/region-control

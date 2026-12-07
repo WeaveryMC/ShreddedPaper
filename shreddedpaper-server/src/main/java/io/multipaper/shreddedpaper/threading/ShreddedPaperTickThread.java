@@ -48,6 +48,10 @@ public class ShreddedPaperTickThread extends TickThread {
     }
 
     public static void stopServer() {
+        io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+        if (runtime != null) {
+            runtime.close();
+        }
         executor.shutdown();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);

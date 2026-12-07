@@ -93,7 +93,11 @@ public class ShreddedPaperChunkTicker {
     }
 
     private CompletableFuture<Void> tickRegion(final ServerLevel level, final LevelChunkRegion region, final List<MobCategory> filteredSpawningCategories, final NaturalSpawner.SpawnState spawnState) {
-        return level.chunkScheduler.schedule(region.getRegionPos(), () -> this._tickRegion(level, region, filteredSpawningCategories, spawnState)).exceptionally(e -> {
+        io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+        CompletableFuture<Void> ready = loom == null
+                ? CompletableFuture.completedFuture(null)
+                : loom.awaitWritable(WorldUtil.getWorldName(level), region.getRegionPos());
+        return ready.thenCompose(unused -> level.chunkScheduler.schedule(region.getRegionPos(), () -> this._tickRegion(level, region, filteredSpawningCategories, spawnState))).exceptionally(e -> {
             LogUtils.getClassLogger().error("Exception ticking region {}", region.getRegionPos(), e);
             MinecraftServer.getServer().moonrise$setChunkSystemCrash(new RuntimeException("Ticking thread crash while ticking region " + region.getRegionPos(), e));
             return null;
@@ -111,6 +115,11 @@ public class ShreddedPaperChunkTicker {
 
             if (!(ShreddedPaperTickThread.isShreddedPaperTickThread())) {
                 throw new IllegalStateException("Ticking region " + WorldUtil.getWorldName(level) + " " + region.getRegionPos() + " outside of ShreddedPaperTickThread!");
+            }
+
+            io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+            if (loom != null) {
+                loom.requireWritable(WorldUtil.getWorldName(level), level.chunkScheduler.getRegionLocker().getLockedRegions());
             }
 
             ShreddedPaperChangesBroadcaster.setAsWorkerThread();
