@@ -45,6 +45,15 @@ protobuf {
     }
 }
 
+tasks.compileTestJava {
+    doFirst {
+        val testSources = sourceSets.test.get().allJava.files.filter { it.path.endsWith("LeaseTableTest.java") }
+        require(testSources.size == 1) {
+            "The pinned Loom submodule must provide exactly one LeaseTableTest.java; found $testSources"
+        }
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
 }
