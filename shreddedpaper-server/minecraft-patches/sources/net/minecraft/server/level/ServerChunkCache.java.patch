@@ -32,6 +32,7 @@
 +    // private final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceOpenHashSet<>(); // ShreddedPaper  - handled by the regions
 +    private final ShreddedPaperChunkTicker shreddedPaperChunkTicker = new ShreddedPaperChunkTicker(this); // ShreddedPaper
 +    public final LevelChunkRegionMap tickingRegions; // ShreddedPaper
++    public ShreddedPaperChunkTicker getShreddedPaperChunkTicker() { return this.shreddedPaperChunkTicker; } // ShreddedPaper - Loom tick integration test
      @VisibleForDebug
      private NaturalSpawner.@Nullable SpawnState lastSpawnState;
      // Paper start
