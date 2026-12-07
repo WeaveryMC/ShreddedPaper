@@ -45,13 +45,8 @@ protobuf {
     }
 }
 
-tasks.compileTestJava {
-    doFirst {
-        val testSources = sourceSets.test.get().allJava.files.filter { it.path.endsWith("LeaseTableTest.java") }
-        require(testSources.size == 1) {
-            "The pinned Loom submodule must provide exactly one LeaseTableTest.java; found $testSources"
-        }
-    }
+require(rootProject.file("loom-control-protocol/java/region-client/src/test/java/mc/weavery/loom/region/LeaseTableTest.java").isFile) {
+    "The pinned Loom submodule must provide LeaseTableTest.java; checkout submodules recursively"
 }
 
 tasks.test {
