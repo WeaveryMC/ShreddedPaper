@@ -33,7 +33,7 @@ public final class LoomTickProbeCommand extends Command {
             sender.sendMessage("Loom tick probe is disabled; set loom.tick-probe-enabled=true for isolated tests only");
             return true;
         }
-        io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().shreddedPaperChunkTicker;
+        io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
         java.util.concurrent.CompletableFuture<Void> tick = level.chunkScheduler.schedule(region.getRegionPos(), () -> {
             try {
                 ticker.tickRegionForTest(level, region);
