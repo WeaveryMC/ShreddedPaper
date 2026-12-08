@@ -68,6 +68,7 @@ public final class LoomRegionRuntime implements AutoCloseable {
     @Override
     public void close() {
         this.coordinator.close();
+        LoomWriteFence.clear();
         instance = null;
     }
 

@@ -34,7 +34,7 @@ public final class LoomCheckpointProbe {
         if (!ShreddedPaperConfiguration.get().loom.enabled || !ShreddedPaperConfiguration.get().loom.checkpointProbeEnabled) {
             return CompletableFuture.failedFuture(new IllegalStateException("Loom checkpoint probe is disabled"));
         }
-        if (!level.getPlayers().isEmpty()) {
+        if (!level.players().isEmpty()) {
             return CompletableFuture.failedFuture(new IllegalStateException("checkpoint probe requires no online players"));
         }
         long ticket = ChunkTaskScheduler.getNextChunkLoadId();
@@ -48,29 +48,33 @@ public final class LoomCheckpointProbe {
                             manager.loadPoiChunk(x, z);
                         }
                     }
+                    LoomCheckpointFixture fixture = restore ? LoomCheckpointFixture.prepare(level, region) : null;
                     long epoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
                     if (epoch == 0) {
                         epoch = LoomWriteFence.activate(level, region, 1);
                     }
-                    return LoomRegionCheckpoint.capture(level, region, epoch);
+                    return new Session(LoomRegionCheckpoint.capture(level, region, epoch), fixture);
                 }))
-                .thenApplyAsync(capture -> {
+                .thenApplyAsync(session -> {
                     try {
-                        LoomRegionCheckpoint.write(capture, directory);
-                        return LoomRegionCheckpoint.read(directory.resolve("checkpoint.nbt"));
+                        LoomRegionCheckpoint.write(session.capture(), directory);
+                        return new Session(LoomRegionCheckpoint.read(directory.resolve("checkpoint.nbt")), session.fixture());
                     } catch (java.io.IOException exception) {
                         throw new CompletionException(exception);
                     }
                 })
-                .thenCompose(capture -> {
+                .thenCompose(session -> {
                     if (!restore) {
-                        return CompletableFuture.completedFuture("LOOM_CHECKPOINT_CAPTURED world=" + capture.world()
-                                + " region=" + region + " chunks=" + capture.chunks() + " epoch=" + capture.epoch());
+                        return CompletableFuture.completedFuture("LOOM_CHECKPOINT_CAPTURED world=" + session.capture().world()
+                                + " region=" + region + " chunks=" + session.capture().chunks() + " epoch=" + session.capture().epoch());
                     }
                     return level.chunkScheduler.schedule(region, () -> {
-                        LoomRegionRestore.Result result = LoomRegionRestore.restore(level, region, capture, ticket);
-                        return "LOOM_CHECKPOINT_RESTORED world=" + capture.world() + " region=" + region
-                                + " chunks=" + result.loadedChunks() + " epoch=" + result.epoch();
+                        session.fixture().mutate(level);
+                        LoomRegionRestore.Result result = LoomRegionRestore.restore(level, region, session.capture(), ticket);
+                        LoomRegionCheckpoint.verifyRestored(level, region, session.capture());
+                        session.fixture().verify(level);
+                        return "LOOM_CHECKPOINT_RESTORED world=" + session.capture().world() + " region=" + region
+                                + " chunks=" + result.loadedChunks() + " epoch=" + result.epoch() + " fixture=verified";
                     });
                 });
         return operation.handle((result, error) -> release(level, region, ticket)
@@ -112,6 +116,9 @@ public final class LoomCheckpointProbe {
                     }
                 });
         return result.orTimeout(30, TimeUnit.SECONDS);
+    }
+
+    private record Session(LoomRegionCheckpoint.Capture capture, LoomCheckpointFixture fixture) {
     }
 
     private static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {

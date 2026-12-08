@@ -81,6 +81,34 @@ public final class LoomRegionCheckpoint {
         return new Capture(root, count);
     }
 
+    public static void verifyRestored(ServerLevel level, RegionPos region, Capture expected) {
+        CompoundTag chunks = expected.data().getCompound("Chunks").orElseThrow();
+        for (String key : chunks.keySet()) {
+            long packed = Long.parseLong(key);
+            int x = ChunkPos.getX(packed);
+            int z = ChunkPos.getZ(packed);
+            NewChunkHolder holder = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler()
+                    .chunkHolderManager.getChunkHolder(x, z);
+            if (holder == null || !(level.getChunkSource().getChunkAtIfCachedImmediately(x, z) instanceof LevelChunk chunk)) {
+                throw new IllegalStateException("restored chunk is not loaded " + x + "," + z);
+            }
+            CompoundTag entry = chunks.getCompound(key).orElseThrow();
+            CompoundTag actualChunk = SerializableChunkData.copyOf(level, chunk).write();
+            if (!actualChunk.equals(entry.getCompound("Chunk").orElseThrow())) {
+                throw new IllegalStateException("restored chunk NBT differs at " + x + "," + z);
+            }
+            CompoundTag actualEntities = holder.getEntityChunk() == null ? null : holder.getEntityChunk().save();
+            if (!java.util.Objects.equals(actualEntities, entry.getCompound("Entities").orElse(null))) {
+                throw new IllegalStateException("restored entity NBT differs at " + x + "," + z);
+            }
+            CompoundTag actualPoi = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler()
+                    .chunkHolderManager.loadPoiChunk(x, z).save();
+            if (!java.util.Objects.equals(actualPoi, entry.getCompound("POI").orElse(null))) {
+                throw new IllegalStateException("restored POI NBT differs at " + x + "," + z);
+            }
+        }
+    }
+
     public static Path write(Capture capture, Path directory) throws IOException {
         Files.createDirectories(directory);
         Path target = directory.resolve("checkpoint.nbt");
@@ -104,16 +132,16 @@ public final class LoomRegionCheckpoint {
     public static Capture read(Path path) throws IOException {
         CompoundTag root = NbtIo.readCompressed(path, NbtAccounter.create(MAX_CHECKPOINT_BYTES));
         CompoundTag chunks = root.getCompound("Chunks").orElseThrow(() -> new IOException("Missing chunk map"));
-        int regionShift = root.getInt("RegionShift");
+        int regionShift = root.getIntOr("RegionShift", -1);
         int regionSize = regionShift >= 0 && regionShift <= 10 ? 1 << regionShift : 0;
-        if (root.getInt("Format") != FORMAT || root.getString("World").isEmpty()
-                || root.getLong("Epoch") <= 0 || regionSize == 0
-                || root.getInt("ChunkCount") != regionSize * regionSize
-                || chunks.size() != root.getInt("ChunkCount")) {
+        if (root.getIntOr("Format", -1) != FORMAT || root.getStringOr("World", "").isEmpty()
+                || root.getLongOr("Epoch", 0) <= 0 || regionSize == 0
+                || root.getIntOr("ChunkCount", -1) != regionSize * regionSize
+                || chunks.size() != root.getIntOr("ChunkCount", -1)) {
             throw new IOException("Invalid Loom Region checkpoint");
         }
-        int lowerX = root.getInt("RegionX") * regionSize;
-        int lowerZ = root.getInt("RegionZ") * regionSize;
+        int lowerX = root.getIntOr("RegionX", 0) * regionSize;
+        int lowerZ = root.getIntOr("RegionZ", 0) * regionSize;
         for (String key : chunks.keySet()) {
             final long packed;
             try {
@@ -128,7 +156,8 @@ public final class LoomRegionCheckpoint {
             }
             CompoundTag entry = chunks.getCompound(key).orElseThrow(() -> new IOException("Invalid chunk entry"));
             CompoundTag chunk = entry.getCompound("Chunk").orElseThrow(() -> new IOException("Missing chunk NBT"));
-            if (chunk.getInt("xPos") != chunkX || chunk.getInt("zPos") != chunkZ) {
+            if (chunk.getIntOr("xPos", Integer.MIN_VALUE) != chunkX
+                    || chunk.getIntOr("zPos", Integer.MIN_VALUE) != chunkZ) {
                 throw new IOException("Chunk NBT coordinates do not match its key");
             }
             if ((entry.contains("Entities") && !(entry.get("Entities") instanceof CompoundTag))
@@ -136,12 +165,12 @@ public final class LoomRegionCheckpoint {
                 throw new IOException("Invalid entity or POI NBT");
             }
         }
-        String checksum = root.getString("Checksum");
+        String checksum = root.getStringOr("Checksum", "");
         if (checksum.isEmpty() || !MessageDigest.isEqual(checksum.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
                 checksum(root).getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
             throw new IOException("Loom Region checkpoint checksum mismatch");
         }
-        return new Capture(root, root.getInt("ChunkCount"));
+        return new Capture(root, root.getIntOr("ChunkCount", -1));
     }
 
     private static String checksum(CompoundTag root) {
@@ -177,12 +206,12 @@ public final class LoomRegionCheckpoint {
     public record Capture(CompoundTag data, int chunks) {
         public Capture {
             data = data.copy();
-            if (chunks <= 0 || data.getInt("ChunkCount") != chunks
+            if (chunks <= 0 || data.getIntOr("ChunkCount", -1) != chunks
                     || data.getCompound("Chunks").map(CompoundTag::size).orElse(-1) != chunks) {
                 throw new IllegalArgumentException("invalid checkpoint chunk count");
             }
             String expected = checksum(data);
-            String actual = data.getString("Checksum");
+            String actual = data.getStringOr("Checksum", "");
             if (actual.isEmpty()) {
                 data.putString("Checksum", expected);
             } else if (!MessageDigest.isEqual(actual.getBytes(java.nio.charset.StandardCharsets.US_ASCII),
@@ -192,11 +221,11 @@ public final class LoomRegionCheckpoint {
         }
 
         public long epoch() {
-            return data.getLong("Epoch");
+            return data.getLongOr("Epoch", 0);
         }
 
         public String world() {
-            return data.getString("World");
+            return data.getStringOr("World", "");
         }
 
         @Override

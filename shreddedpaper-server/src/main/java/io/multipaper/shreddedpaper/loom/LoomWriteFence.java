@@ -25,4 +25,8 @@ public final class LoomWriteFence {
         EPOCHS.require(WorldUtil.getWorldName(world), region.x, region.z, epoch);
     }
 
+    public static void clear() {
+        EPOCHS.clear();
+    }
+
 }

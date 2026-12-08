@@ -33,13 +33,14 @@ public final class LoomRegionRestore {
         if (!level.chunkScheduler.getRegionLocker().hasWriteLock(region)) {
             throw new IllegalStateException("Loom checkpoint restore requires the Region write lock");
         }
-        if (!level.getPlayers().isEmpty()) {
+        if (!level.players().isEmpty()) {
             throw new IllegalStateException("isolated checkpoint restore requires no online players");
         }
         CompoundTag root = checkpoint.data();
         if (!checkpoint.world().equals(WorldUtil.getWorldName(level))
-                || root.getInt("RegionX") != region.x || root.getInt("RegionZ") != region.z
-                || root.getInt("RegionShift") != RegionPos.REGION_SHIFT) {
+                || root.getIntOr("RegionX", Integer.MIN_VALUE) != region.x
+                || root.getIntOr("RegionZ", Integer.MIN_VALUE) != region.z
+                || root.getIntOr("RegionShift", -1) != RegionPos.REGION_SHIFT) {
             throw new IllegalArgumentException("checkpoint does not belong to this world and Region");
         }
         long oldEpoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
