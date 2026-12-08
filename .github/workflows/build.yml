@@ -26,12 +26,16 @@ jobs:
       - name: Configure Git User Details
         run: git config --global user.email "actions@github.com" && git config --global user.name "Github Actions"
       - name: Apply Patches
+        id: apply
         run: ./gradlew applyAllPatches --stacktrace
       - name: Test
         run: ./gradlew :loom-control:test :shreddedpaper-server:test --stacktrace
       - name: Build
+        id: package
+        if: ${{ always() && steps.apply.outcome == 'success' }}
         run: ./gradlew createPaperclipJar --stacktrace
       - name: Upload Paperclip jar
+        if: ${{ always() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: shreddedpaper.jar
