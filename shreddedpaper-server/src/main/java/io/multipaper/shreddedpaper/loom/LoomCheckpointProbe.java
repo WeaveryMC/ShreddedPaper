@@ -42,6 +42,12 @@ public final class LoomCheckpointProbe {
                 .resolve(WorldUtil.getWorldName(level)).resolve(region.x + "_" + region.z);
         CompletableFuture<String> operation = loadAndHold(level, region, ticket)
                 .thenCompose(ignored -> level.chunkScheduler.schedule(region, () -> {
+                    ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
+                    for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
+                        for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
+                            manager.loadPoiChunk(x, z);
+                        }
+                    }
                     long epoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
                     if (epoch == 0) {
                         epoch = LoomWriteFence.activate(level, region, 1);
