@@ -32,7 +32,7 @@ public final class LoomCheckpointProbe {
     }
 
     private static CompletableFuture<String> execute(ServerLevel level, RegionPos region, boolean restore) {
-        if (!ShreddedPaperConfiguration.get().loom.enabled || !ShreddedPaperConfiguration.get().loom.checkpointProbeEnabled) {
+        if (!ShreddedPaperConfiguration.get().loom.checkpointProbeEnabled) {
             return CompletableFuture.failedFuture(new IllegalStateException("Loom checkpoint probe is disabled"));
         }
         if (!level.players().isEmpty()) {
