@@ -45,6 +45,7 @@ public final class LoomRegionRestore {
         }
         long oldEpoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
         long newEpoch = LoomWriteFence.activate(level, region, Math.max(oldEpoch, checkpoint.epoch()) + 1);
+        LoomWriteFence.releaseProbeGate();
         drain(level);
         ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
         LevelChunkRegion tickingRegion = level.getChunkSource().tickingRegions.getOrCreate(region);
@@ -140,7 +141,7 @@ public final class LoomRegionRestore {
         return true;
     }
 
-    private static void drain(ServerLevel level) {
+    static void drain(ServerLevel level) {
         ChunkSystemServerLevel chunkLevel = (ChunkSystemServerLevel) level;
         long deadline = deadline();
         while (chunkLevel.moonrise$getChunkDataController().getTotalWorkingTasks() != 0

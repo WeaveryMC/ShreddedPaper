@@ -68,14 +68,21 @@ public final class LoomCheckpointProbe {
                         return CompletableFuture.completedFuture("LOOM_CHECKPOINT_CAPTURED world=" + session.capture().world()
                                 + " region=" + region + " chunks=" + session.capture().chunks() + " epoch=" + session.capture().epoch());
                     }
-                    return level.chunkScheduler.schedule(region, () -> {
+                    long discardedBefore = LoomWriteFence.discardedWrites();
+                    return level.chunkScheduler.schedule(region, () -> LoomRegionRestore.drain(level))
+                            .thenCompose(ignored -> injectStaleWrite(level, session.capture()))
+                            .thenCompose(gate -> level.chunkScheduler.schedule(region, () -> {
                         session.fixture().mutate(level);
                         LoomRegionRestore.Result result = LoomRegionRestore.restore(level, region, session.capture(), ticket);
+                        if (LoomWriteFence.discardedWrites() <= discardedBefore) {
+                            throw new IllegalStateException("old epoch write was not rejected at the commit boundary");
+                        }
                         LoomRegionCheckpoint.verifyRestored(level, region, session.capture());
                         session.fixture().verify(level);
                         return "LOOM_CHECKPOINT_RESTORED world=" + session.capture().world() + " region=" + region
-                                + " chunks=" + result.loadedChunks() + " epoch=" + result.epoch() + " fixture=verified";
-                    });
+                                + " chunks=" + result.loadedChunks() + " epoch=" + result.epoch() + " fixture=verified"
+                                + " staleWritesDiscarded=" + (LoomWriteFence.discardedWrites() - discardedBefore);
+                    }));
                 });
         return operation.handle((result, error) -> release(level, region, ticket)
                 .handle((ignored, cleanupError) -> {
@@ -118,11 +125,38 @@ public final class LoomCheckpointProbe {
         return result.orTimeout(30, TimeUnit.SECONDS);
     }
 
+    private static CompletableFuture<LoomWriteFence.CommitGate> injectStaleWrite(ServerLevel level,
+                                                                                   LoomRegionCheckpoint.Capture capture) {
+        return CompletableFuture.supplyAsync(() -> {
+            LoomWriteFence.CommitGate gate;
+            try {
+                CompoundTag chunks = capture.data().getCompound("Chunks").orElseThrow();
+                String key = chunks.keySet().iterator().next();
+                int x = ChunkPos.getX(Long.parseLong(key));
+                int z = ChunkPos.getZ(Long.parseLong(key));
+                gate = LoomWriteFence.armProbeGate(x, z);
+                CompoundTag stale = chunks.getCompound(key).orElseThrow().getCompound("Chunk").orElseThrow().copy();
+                stale.putLong("InhabitedTime", Long.MAX_VALUE);
+                ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.scheduleSave(level, x, z, stale,
+                        ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionFileType.CHUNK_DATA,
+                        Priority.NORMAL);
+                if (!gate.entered().await(30, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("stale write did not reach the Moonrise commit boundary");
+                }
+                return gate;
+            } catch (Throwable throwable) {
+                LoomWriteFence.releaseProbeGate();
+                throw new CompletionException(throwable);
+            }
+        });
+    }
+
     private record Session(LoomRegionCheckpoint.Capture capture, LoomCheckpointFixture fixture) {
     }
 
     private static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
         return level.chunkScheduler.schedule(region, () -> {
+            LoomWriteFence.releaseProbeGate();
             int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
             ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
             for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {

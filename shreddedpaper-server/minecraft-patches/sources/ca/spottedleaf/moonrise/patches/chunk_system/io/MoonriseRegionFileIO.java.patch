@@ -30,6 +30,7 @@
 +            try {
 +                LoomWriteFence.require(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch);
 +            } catch (final LoomEpochTable.StaleWriteException exception) {
++                LoomWriteFence.discarded();
 +                LOGGER.warn("Discarding stale Loom Region write for task: " + this, exception);
 +                if (!this.tryCompleteWrite(inProgressWrite, false)) {
 +                    this.scheduleWriteCompress();
