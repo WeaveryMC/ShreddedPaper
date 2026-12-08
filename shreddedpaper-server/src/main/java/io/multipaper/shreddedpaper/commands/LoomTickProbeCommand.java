@@ -8,6 +8,7 @@ import io.multipaper.shreddedpaper.region.RegionPos;
 import net.minecraft.server.level.ServerLevel;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.craftbukkit.command.ConsoleCommandSender;
 import org.slf4j.Logger;
 
 import java.util.List;
@@ -17,14 +18,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LoomTickProbeCommand extends Command {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicLong COMPLETED_TICKS = new AtomicLong();
-    private final ServerLevel level;
-    private final LevelChunkRegion region;
 
-    public LoomTickProbeCommand(ServerLevel level) {
+    public LoomTickProbeCommand() {
         super("loom-tick-probe", "Exercise the Loom Region tick guard", "/loom-tick-probe", List.of());
         setPermission("shreddedpaper.command.loom-tick-probe");
-        this.level = level;
-        this.region = level.getChunkSource().tickingRegions.getOrCreate(new RegionPos(0, 0));
     }
 
     @Override
@@ -33,6 +30,12 @@ public final class LoomTickProbeCommand extends Command {
             sender.sendMessage("Loom tick probe is disabled; set loom.tick-probe-enabled=true for isolated tests only");
             return true;
         }
+        if (!(sender instanceof ConsoleCommandSender console)) {
+            sender.sendMessage("Only the server console may run this integration test");
+            return true;
+        }
+        ServerLevel level = console.getServer().getServer().overworld();
+        LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(new RegionPos(0, 0));
         io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
         java.util.concurrent.CompletableFuture<Void> tick = level.chunkScheduler.schedule(region.getRegionPos(), () -> {
             try {

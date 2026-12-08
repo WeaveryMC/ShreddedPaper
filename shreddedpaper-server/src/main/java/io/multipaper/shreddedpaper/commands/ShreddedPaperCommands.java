@@ -11,7 +11,8 @@ public class ShreddedPaperCommands {
     private static final Map<String, Command> COMMANDS = new HashMap<>();
     static {
         for (Command command : new Command[] {
-                new MPMapCommand("mpmap")
+                new MPMapCommand("mpmap"),
+                new LoomTickProbeCommand()
         }) {
             COMMANDS.put(command.getName(), command);
         }
@@ -20,10 +21,6 @@ public class ShreddedPaperCommands {
     public static void registerCommands(final MinecraftServer server) {
         COMMANDS.forEach((s, command) -> {
             server.server.getCommandMap().register(s, "shreddedpaper", command);
-        });
-        server.getAllLevels().forEach(level -> {
-            Command probe = new LoomTickProbeCommand(level);
-            server.server.getCommandMap().register("loom-tick-probe-" + level.dimension().identifier(), "shreddedpaper", probe);
         });
     }
 
