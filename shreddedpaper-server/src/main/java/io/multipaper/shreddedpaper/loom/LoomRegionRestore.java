@@ -120,9 +120,9 @@ public final class LoomRegionRestore {
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                 NewChunkHolder holder = manager.getChunkHolder(x, z);
-                if (holder != null && holder.isSafeToUnload() != null) {
+                if (holder != null && holder.getTicketLevel() <= ChunkHolderManager.MAX_TICKET_LEVEL) {
                     manager.addTicketAtLevel(ChunkTaskScheduler.CHUNK_LOAD, new ChunkPos(x, z), ticketLevel, probeTicket);
-                    throw new IllegalStateException("Region has other tickets or pending work: " + holder.isSafeToUnload());
+                    throw new IllegalStateException("Region has another ticket preventing unload at " + x + "," + z);
                 }
             }
         }
