@@ -32,6 +32,9 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean enabled = false;
         @Comment("Operator-only integration-test hook. Never enable on a public or production server.")
         public boolean tickProbeEnabled = false;
+        @Comment("Isolated Region checkpoint experiment. Never enable on an existing world.")
+        public boolean checkpointProbeEnabled = false;
+        public String checkpointDirectory = "loom-checkpoints";
         public String nodeId = "";
         public String sidecarAddress = "127.0.0.1:50051";
         public int leaseDurationMillis = 10000;
