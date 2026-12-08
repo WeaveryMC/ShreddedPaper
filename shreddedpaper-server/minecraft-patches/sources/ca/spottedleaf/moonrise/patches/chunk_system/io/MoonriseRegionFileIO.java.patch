@@ -1,23 +1,31 @@
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
-@@ -15,6 +_,7 @@
+@@ -13,6 +_,8 @@
+ import ca.spottedleaf.moonrise.common.util.TickThread;
  import ca.spottedleaf.moonrise.common.util.WorldUtil;
- import ca.spottedleaf.moonrise.patches.chunk_system.level.chunk.ChunkSystemChunkHolder;
-++import io.multipaper.shreddedpaper.loom.LoomEpochTable;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
++import io.multipaper.shreddedpaper.loom.LoomEpochTable;
 +import io.multipaper.shreddedpaper.loom.LoomWriteFence;
- import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-@@ -495,1 +_,2 @@
--        final RegionDataController taskController = getControllerFor(world, type);
+ import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.server.MinecraftServer;
+@@ -491,10 +_,11 @@
+ 
+     private static void scheduleSave(final ServerLevel world, final int chunkX, final int chunkZ, final Consumer<BiConsumer<CompoundTag, Throwable>> scheduler,
+                                      final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority) {
 +        final long loomEpoch = LoomWriteFence.capture(world, chunkX, chunkZ); // ShreddedPaper - capture the epoch before asynchronous encoding
-+        final RegionDataController taskController = getControllerFor(world, type);
-@@ -497,1 +_,1 @@
+         final RegionDataController taskController = getControllerFor(world, type);
+ 
+         final boolean[] created = new boolean[1];
 -        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask);
 +        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask, loomEpoch);
-@@ -1304,6 +_,18 @@
-         private void runWriteIO(final InProgressWrite inProgressWrite) {
+         final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
+             (final long keyInMap, final ChunkIOTask taskRunning) -> {
+                 if (taskRunning == null || taskRunning.failedWrite) {
+@@ -1305,6 +_,18 @@
              RegionDataController.WriteData writeData = this.writeData;
              this.writeData = null;
-+
+ 
 +            // ShreddedPaper start - an older epoch must not overwrite a restored checkpoint.
 +            try {
 +                LoomWriteFence.require(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch);
@@ -29,9 +37,12 @@
 +                return;
 +            }
 +            // ShreddedPaper end
- 
++
              boolean failedWrite = false;
-@@ -1432,8 +_,10 @@
+ 
+             try {
+@@ -1429,9 +_,11 @@
+             private final MultiThreadedQueue<BiConsumer<CompoundTag, Throwable>> callbacks = new MultiThreadedQueue<>();
  
              private final PrioritisedExecutor.PrioritisedTask writeTask;
 +            private final long loomEpoch; // ShreddedPaper - each queued write has its own Region epoch
@@ -41,3 +52,5 @@
                  this.writeTask = writeTask;
 +                this.loomEpoch = loomEpoch;
              }
+ 
+             public boolean isComplete() {
