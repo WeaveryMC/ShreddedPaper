@@ -8,7 +8,8 @@ import io.multipaper.shreddedpaper.region.RegionPos;
 import net.minecraft.server.level.ServerLevel;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.craftbukkit.command.ConsoleCommandSender;
+import org.bukkit.command.ConsoleCommandSender;
+import org.bukkit.craftbukkit.CraftServer;
 import org.slf4j.Logger;
 
 import java.util.List;
@@ -34,7 +35,7 @@ public final class LoomTickProbeCommand extends Command {
             sender.sendMessage("Only the server console may run this integration test");
             return true;
         }
-        ServerLevel level = console.getServer().getServer().overworld();
+        ServerLevel level = ((CraftServer) console.getServer()).getServer().overworld();
         LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(new RegionPos(0, 0));
         io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
         java.util.concurrent.CompletableFuture<Void> tick = level.chunkScheduler.schedule(region.getRegionPos(), () -> {
