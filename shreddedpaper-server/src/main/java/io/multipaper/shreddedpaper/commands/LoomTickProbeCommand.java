@@ -38,16 +38,11 @@ public final class LoomTickProbeCommand extends Command {
         ServerLevel level = ((CraftServer) console.getServer()).getServer().overworld();
         LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(new RegionPos(0, 0));
         io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
-        java.util.concurrent.CompletableFuture<Void> tick = level.chunkScheduler.schedule(region.getRegionPos(), () -> {
-            try {
-                ticker.tickRegionForTest(level, region);
-                long count = COMPLETED_TICKS.incrementAndGet();
-                LOGGER.info("LOOM_TICK_PROBE completed world={} region={} count={}", WorldUtil.getWorldName(level), region.getRegionPos(), count);
-            } catch (RuntimeException exception) {
-                LOGGER.error("LOOM_TICK_PROBE rejected world={} region={} reason={}", WorldUtil.getWorldName(level), region.getRegionPos(), exception.toString());
-                throw exception;
-            }
-        });
+        java.util.concurrent.CompletableFuture<Void> tick = ticker.tickRegionForTest(level, region)
+                .thenRun(() -> {
+                    long count = COMPLETED_TICKS.incrementAndGet();
+                    LOGGER.info("LOOM_TICK_PROBE completed world={} region={} count={}", WorldUtil.getWorldName(level), region.getRegionPos(), count);
+                });
         tick.whenComplete((ignored, error) -> {
             if (error != null) {
                 LOGGER.error("LOOM_TICK_PROBE failed: {}", error.toString());
