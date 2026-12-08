@@ -6,7 +6,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.item.ItemStack;
@@ -31,7 +31,7 @@ public record LoomCheckpointFixture(BlockPos chestPos, UUID entityId) {
             throw new IllegalStateException("checkpoint fixture chest has no block entity");
         }
         chest.setItem(0, new ItemStack(Items.DIAMOND, 1));
-        ArmorStand entity = new ArmorStand(EntityType.ARMOR_STAND, level);
+        ArmorStand entity = new ArmorStand(EntityTypes.ARMOR_STAND, level);
         entity.setPos(pos.getX() + 0.5, pos.getY() + 1.0, pos.getZ() + 0.5);
         entity.setCustomName(Component.literal(BEFORE));
         entity.setCustomNameVisible(true);

@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** Console-only experiment. Captures and restores only an isolated, probe-owned Region. */
 public final class LoomCheckpointProbe {
@@ -41,7 +42,7 @@ public final class LoomCheckpointProbe {
         Path directory = Path.of(ShreddedPaperConfiguration.get().loom.checkpointDirectory)
                 .resolve(WorldUtil.getWorldName(level)).resolve(region.x + "_" + region.z);
         CompletableFuture<String> operation = loadAndHold(level, region, ticket)
-                .thenCompose(ignored -> level.chunkScheduler.schedule(region, () -> {
+                .thenCompose(ignored -> scheduleCall(level, region, () -> {
                     ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
                     for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
                         for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
@@ -71,7 +72,7 @@ public final class LoomCheckpointProbe {
                     long discardedBefore = LoomWriteFence.discardedWrites();
                     return level.chunkScheduler.schedule(region, () -> LoomRegionRestore.drain(level))
                             .thenCompose(ignored -> injectStaleWrite(level, session.capture()))
-                            .thenCompose(gate -> level.chunkScheduler.schedule(region, () -> {
+                            .thenCompose(gate -> scheduleCall(level, region, () -> {
                         session.fixture().mutate(level);
                         LoomRegionRestore.Result result = LoomRegionRestore.restore(level, region, session.capture(), ticket);
                         if (LoomWriteFence.discardedWrites() <= discardedBefore) {
@@ -97,6 +98,18 @@ public final class LoomCheckpointProbe {
                     }
                     return result;
                 })).thenCompose(future -> future);
+    }
+
+    private static <T> CompletableFuture<T> scheduleCall(ServerLevel level, RegionPos region, Supplier<T> action) {
+        CompletableFuture<T> result = new CompletableFuture<>();
+        level.chunkScheduler.schedule(region, () -> {
+            try {
+                result.complete(action.get());
+            } catch (Throwable throwable) {
+                result.completeExceptionally(throwable);
+            }
+        });
+        return result;
     }
 
     private static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
