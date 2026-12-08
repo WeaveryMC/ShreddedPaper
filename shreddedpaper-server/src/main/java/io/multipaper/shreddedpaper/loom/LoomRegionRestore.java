@@ -130,7 +130,8 @@ public final class LoomRegionRestore {
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                 NewChunkHolder holder = manager.getChunkHolder(x, z);
-                if (holder != null && (holder.getCurrentChunk() != null || holder.getEntityChunk() != null || holder.getPoiChunk() != null)) {
+                if (holder != null && (holder.isSafeToUnload() != null
+                        || holder.getCurrentChunk() != null || holder.getEntityChunk() != null || holder.getPoiChunk() != null)) {
                     return false;
                 }
             }
