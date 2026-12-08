@@ -51,7 +51,6 @@ public final class LoomRegionRestore {
         LevelChunkRegion tickingRegion = level.getChunkSource().tickingRegions.getOrCreate(region);
         removeProbeTickets(level, region, manager, probeTicket);
         manager.processTicketUpdates();
-        requireUnloadable(level, region, manager, probeTicket);
 
         long deadline = deadline();
         while (true) {
@@ -111,19 +110,6 @@ public final class LoomRegionRestore {
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                 manager.removeTicketAtLevel(ChunkTaskScheduler.CHUNK_LOAD, new ChunkPos(x, z), ticketLevel, ticket);
-            }
-        }
-    }
-
-    private static void requireUnloadable(ServerLevel level, RegionPos region, ChunkHolderManager manager, long probeTicket) {
-        int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
-        for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
-            for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
-                NewChunkHolder holder = manager.getChunkHolder(x, z);
-                if (holder != null && holder.getTicketLevel() <= ChunkHolderManager.MAX_TICKET_LEVEL) {
-                    manager.addTicketAtLevel(ChunkTaskScheduler.CHUNK_LOAD, new ChunkPos(x, z), ticketLevel, probeTicket);
-                    throw new IllegalStateException("Region has another ticket preventing unload at " + x + "," + z);
-                }
             }
         }
     }

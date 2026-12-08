@@ -124,6 +124,9 @@ public final class LoomRegionCheckpoint {
         boolean written = false;
         try {
             NbtIo.writeCompressed(capture.data(), temporary);
+            if (Files.size(temporary) > MAX_CHECKPOINT_BYTES) {
+                throw new IOException("Loom Region checkpoint exceeds the size limit");
+            }
             try (var channel = java.nio.channels.FileChannel.open(temporary, StandardOpenOption.WRITE)) {
                 channel.force(true);
             }
