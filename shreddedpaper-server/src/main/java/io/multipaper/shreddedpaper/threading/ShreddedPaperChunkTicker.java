@@ -97,10 +97,11 @@ public class ShreddedPaperChunkTicker {
         CompletableFuture<Void> ready = loom == null
                 ? CompletableFuture.completedFuture(null)
                 : loom.awaitWritable(WorldUtil.getWorldName(level), region.getRegionPos());
-        return ready.thenCompose(unused -> level.chunkScheduler.schedule(region.getRegionPos(), () -> this._tickRegion(level, region, filteredSpawningCategories, spawnState))).exceptionally(e -> {
-            LogUtils.getClassLogger().error("Exception ticking region {}", region.getRegionPos(), e);
-            MinecraftServer.getServer().moonrise$setChunkSystemCrash(new RuntimeException("Ticking thread crash while ticking region " + region.getRegionPos(), e));
-            return null;
+        return ready.thenCompose(unused -> level.chunkScheduler.schedule(region.getRegionPos(), () -> this._tickRegion(level, region, filteredSpawningCategories, spawnState))).whenComplete((ignored, e) -> {
+            if (e != null) {
+                LogUtils.getClassLogger().error("Exception ticking region {}", region.getRegionPos(), e);
+                MinecraftServer.getServer().moonrise$setChunkSystemCrash(new RuntimeException("Ticking thread crash while ticking region " + region.getRegionPos(), e));
+            }
         });
     }
 
