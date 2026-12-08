@@ -93,8 +93,9 @@ public final class LoomRegionCheckpoint {
                 throw new IllegalStateException("restored chunk is not loaded " + x + "," + z);
             }
             CompoundTag entry = chunks.getCompound(key).orElseThrow();
-            CompoundTag actualChunk = SerializableChunkData.copyOf(level, chunk).write();
-            if (!actualChunk.equals(entry.getCompound("Chunk").orElseThrow())) {
+            CompoundTag actualChunk = stableChunkNbt(SerializableChunkData.copyOf(level, chunk).write());
+            CompoundTag expectedChunk = stableChunkNbt(entry.getCompound("Chunk").orElseThrow());
+            if (!actualChunk.equals(expectedChunk)) {
                 throw new IllegalStateException("restored chunk NBT differs at " + x + "," + z);
             }
             CompoundTag actualEntities = holder.getEntityChunk() == null ? null : holder.getEntityChunk().save();
@@ -107,6 +108,13 @@ public final class LoomRegionCheckpoint {
                 throw new IllegalStateException("restored POI NBT differs at " + x + "," + z);
             }
         }
+    }
+
+    private static CompoundTag stableChunkNbt(CompoundTag chunk) {
+        CompoundTag stable = chunk.copy();
+        stable.remove("LastUpdate");
+        stable.remove("InhabitedTime");
+        return stable;
     }
 
     public static Path write(Capture capture, Path directory) throws IOException {
