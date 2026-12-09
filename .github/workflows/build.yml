@@ -28,18 +28,6 @@ jobs:
       - name: Apply Patches
         id: apply
         run: ./gradlew applyAllPatches --stacktrace
-      - name: Inspect failed Moonrise source
-        if: ${{ failure() && steps.apply.outcome == 'failure' }}
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          for path in Path('.').rglob('MoonriseRegionFileIO.java'):
-              print('SOURCE', path)
-              lines = path.read_text().splitlines()
-              for number in range(1295, min(1335, len(lines)) + 1):
-                  print(f'{number}: {lines[number - 1]!r}')
-          PY
       - name: Test
         run: ./gradlew :loom-control:test :shreddedpaper-server:test --stacktrace
       - name: Build
