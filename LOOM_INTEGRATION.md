@@ -36,3 +36,15 @@ The tick-probe setting is for isolated tests only and must remain disabled on pu
 The Loom repository's Go and Java integration tests cover lease acquisition, renewal, release, epoch fencing, concurrent writes, and control-plane transfer state. The ShreddedPaper smoke test launches a real paperclip in a temporary world, executes a real Region tick with nine leases, stops the sidecar, and verifies that a subsequent tick fails without a false completion notification.
 
 The inherited Paper registry test suites currently fail during initialization on the unchanged upstream baseline as well. That failure remains visible in CI and is not represented as a Loom test pass.
+
+### Checkpoint evidence (2026-12-09)
+
+Clean-runner build [48215958605](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48215958605) completed Apply Patches, Java compilation, and paperclip packaging. Its inherited suite reported 113 tests with 107 initialization failures from the known unbound `minecraft:max_health` registry value; packaging was kept as a separate successful step rather than hiding those failures.
+
+Two independent runs of `scripts/test-checkpoint-probe.sh` on the resulting paperclip each created a fresh disposable world and reported:
+
+```text
+LOOM_CHECKPOINT_RESTORED world=minecraft:overworld region=RegionPos[100, 100] chunks=64 epoch=2 fixture=verified staleWritesDiscarded=1
+```
+
+The runs verified chest/block state and contents, named entity restoration, POI, stable chunk data, entity identity sets, and rejection of the injected old-epoch write at the real Moonrise commit boundary. This is single-JVM, isolated-world evidence only, not a cross-JVM world handoff or production readiness claim.
