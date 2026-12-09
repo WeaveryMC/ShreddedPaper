@@ -98,11 +98,11 @@ public final class LoomRegionCheckpoint {
                 throw new IllegalStateException("restored chunk is not loaded " + x + "," + z);
             }
             CompoundTag entry = chunks.getCompound(key).orElseThrow();
-            CompoundTag actual = SerializableChunkData.copyOf(level, chunk).write();
-            CompoundTag expected = entry.getCompound("Chunk").orElseThrow();
-            logLightDifference(x, z, expected, actual);
-            CompoundTag actualChunk = stableChunkNbt(actual);
-            CompoundTag expectedChunk = stableChunkNbt(expected);
+            CompoundTag actualData = SerializableChunkData.copyOf(level, chunk).write();
+            CompoundTag expectedData = entry.getCompound("Chunk").orElseThrow();
+            logLightDifference(x, z, expectedData, actualData);
+            CompoundTag actualChunk = stableChunkNbt(actualData);
+            CompoundTag expectedChunk = stableChunkNbt(expectedData);
             if (!actualChunk.equals(expectedChunk)) {
                 LOGGER.warn("LOOM_CHECKPOINT_CHUNK_DIFFERENCE chunk={},{} difference={}", x, z,
                         firstDifference(expectedChunk, actualChunk, ""));
