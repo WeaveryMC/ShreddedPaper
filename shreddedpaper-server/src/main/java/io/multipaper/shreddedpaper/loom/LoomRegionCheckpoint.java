@@ -193,7 +193,8 @@ public final class LoomRegionCheckpoint {
      */
     private static ListTag stableSections(ListTag sections) {
         java.util.List<CompoundTag> normalized = new java.util.ArrayList<>();
-        java.util.Set<String> known = java.util.Set.of("Y", "block_states", "biomes", "BlockLight", "SkyLight", "starlight");
+        java.util.Set<String> known = java.util.Set.of("Y", "block_states", "biomes", "BlockLight", "SkyLight", "starlight",
+                "starlight.blocklight_state", "starlight.skylight_state");
         for (Tag tag : sections) {
             if (!(tag instanceof CompoundTag section)) {
                 throw new IllegalStateException("invalid chunk section in checkpoint verification");
@@ -208,6 +209,15 @@ public final class LoomRegionCheckpoint {
             CompoundTag stable = section.copy();
             stable.remove("BlockLight");
             stable.remove("SkyLight");
+            for (String key : new String[]{"starlight.blocklight_state", "starlight.skylight_state"}) {
+                if (stable.contains(key)) {
+                    int state = stable.getIntOr(key, -1);
+                    if (state < 0 || state > 3) {
+                        throw new IllegalStateException("invalid starlight state in checkpoint verification: " + key + "=" + state);
+                    }
+                    stable.remove(key);
+                }
+            }
             CompoundTag starlight = stable.getCompound("starlight").orElse(null);
             if (starlight != null) {
                 for (String key : starlight.keySet()) {
