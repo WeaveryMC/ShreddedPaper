@@ -312,17 +312,14 @@ public final class LoomMigrationProbe {
                     "Region has no registered shared-authority authorizer; accept or prepare a migration first"));
         }
         return LoomCheckpointProbe.scheduleCall(level, region, () -> {
-            int chunkX = region.getLowerChunkX();
-            int chunkZ = region.getLowerChunkZ();
+            ChunkOnDisk chunk = firstChunkOnDisk(level, region);
+            int chunkX = chunk.chunkX();
+            int chunkZ = chunk.chunkZ();
             long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
             if (epoch <= 0) {
                 throw new IllegalStateException("Region has no positive local epoch");
             }
-            LoomRegionRestore.drain(level);
-            CompoundTag chunkData = LoomCheckpointProbe.readChunkFromDisk(level, chunkX, chunkZ);
-            if (chunkData == null) {
-                throw new IllegalStateException("no chunk data on disk for the commit probe");
-            }
+            CompoundTag chunkData = chunk.data();
             String marker = UUID.randomUUID().toString();
             long staleBefore = LoomWriteFence.discardedWrites();
             long authorizationFailuresBefore = LoomWriteFence.authorizationFailures();
@@ -379,17 +376,14 @@ public final class LoomMigrationProbe {
                     "Region has no registered shared-authority authorizer; prepare or accept a migration first"));
         }
         return LoomCheckpointProbe.scheduleCall(level, region, () -> {
-            int chunkX = region.getLowerChunkX();
-            int chunkZ = region.getLowerChunkZ();
+            ChunkOnDisk chunk = firstChunkOnDisk(level, region);
+            int chunkX = chunk.chunkX();
+            int chunkZ = chunk.chunkZ();
             long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
             if (epoch <= 0) {
                 throw new IllegalStateException("Region has no positive local epoch");
             }
-            LoomRegionRestore.drain(level);
-            CompoundTag chunkData = LoomCheckpointProbe.readChunkFromDisk(level, chunkX, chunkZ);
-            if (chunkData == null) {
-                throw new IllegalStateException("no chunk data on disk for the stale commit probe");
-            }
+            CompoundTag chunkData = chunk.data();
             String marker = UUID.randomUUID().toString();
             long staleBefore = LoomWriteFence.discardedWrites();
             LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectWrite(
@@ -436,6 +430,22 @@ public final class LoomMigrationProbe {
         }
         LoomCheckpointProbe.verifyProbeMarker(level, injected.chunkX(), injected.chunkZ(), marker, true);
         return injected;
+    }
+
+    private static ChunkOnDisk firstChunkOnDisk(ServerLevel level, RegionPos region) {
+        LoomRegionRestore.drain(level);
+        for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
+            for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
+                CompoundTag data = LoomCheckpointProbe.readChunkFromDisk(level, x, z);
+                if (data != null) {
+                    return new ChunkOnDisk(x, z, data);
+                }
+            }
+        }
+        throw new IllegalStateException("no chunk data on disk for the commit probe in Region " + region);
+    }
+
+    private record ChunkOnDisk(int chunkX, int chunkZ, CompoundTag data) {
     }
 
     private static Transfer requireJoinedPlan(Transfer requested, Transfer joined, String source, String target,
