@@ -38,6 +38,16 @@ public final class LoomRegionRestore {
 
     public static Result restore(ServerLevel level, RegionPos region, LoomRegionCheckpoint.Capture checkpoint,
                                  long probeTicket) {
+        return restore(level, region, checkpoint, probeTicket, 0L, null);
+    }
+
+    public static Result restore(ServerLevel level, RegionPos region, LoomRegionCheckpoint.Capture checkpoint,
+                                 long probeTicket, Runnable afterProbeGateRelease) {
+        return restore(level, region, checkpoint, probeTicket, 0L, afterProbeGateRelease);
+    }
+
+    public static Result restore(ServerLevel level, RegionPos region, LoomRegionCheckpoint.Capture checkpoint,
+                                 long probeTicket, long targetEpoch, Runnable afterProbeGateRelease) {
         TickThread.ensureTickThread("Loom checkpoint restore must run on a tick thread");
         if (!level.chunkScheduler.getRegionLocker().hasWriteLock(region)) {
             throw new IllegalStateException("Loom checkpoint restore requires the Region write lock");
@@ -53,8 +63,24 @@ public final class LoomRegionRestore {
             throw new IllegalArgumentException("checkpoint does not belong to this world and Region");
         }
         long oldEpoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
-        long newEpoch = LoomWriteFence.activate(level, region, Math.max(oldEpoch, checkpoint.epoch()) + 1);
+        final long newEpoch;
+        if (targetEpoch > 0) {
+            if (checkpoint.epoch() != targetEpoch - 1) {
+                throw new IllegalStateException("checkpoint epoch " + checkpoint.epoch()
+                        + " does not match the authority epoch " + targetEpoch);
+            }
+            if (oldEpoch > targetEpoch) {
+                throw new IllegalStateException("local epoch " + oldEpoch
+                        + " is ahead of the authority epoch " + targetEpoch);
+            }
+            newEpoch = LoomWriteFence.activate(level, region, targetEpoch);
+        } else {
+            newEpoch = LoomWriteFence.activate(level, region, Math.max(oldEpoch, checkpoint.epoch()) + 1);
+        }
         LoomWriteFence.releaseProbeGate();
+        if (afterProbeGateRelease != null) {
+            afterProbeGateRelease.run();
+        }
         drain(level);
         ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
         LevelChunkRegion tickingRegion = level.getChunkSource().tickingRegions.getOrCreate(region);

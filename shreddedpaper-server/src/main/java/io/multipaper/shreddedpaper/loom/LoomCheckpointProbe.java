@@ -3,17 +3,25 @@ package io.multipaper.shreddedpaper.loom;
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
 import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
+import ca.spottedleaf.moonrise.patches.chunk_system.io.ChunkSystemRegionFileStorage;
+import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager;
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.chunk.storage.RegionFile;
 
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -21,6 +29,10 @@ import java.util.function.Supplier;
 
 /** Console-only experiment. Captures and restores only an isolated, probe-owned Region. */
 public final class LoomCheckpointProbe {
+    static final String PROBE_MARKER_TAG = "LoomProbeMarker";
+    private static final long PROBE_TIMEOUT_SECONDS = 30L;
+    private static final long MAX_READ_BYTES = 256L * 1024L * 1024L;
+
     private LoomCheckpointProbe() {
     }
 
@@ -70,20 +82,19 @@ public final class LoomCheckpointProbe {
                         return CompletableFuture.completedFuture("LOOM_CHECKPOINT_CAPTURED world=" + session.capture().world()
                                 + " region=" + region + " chunks=" + session.capture().chunks() + " epoch=" + session.capture().epoch());
                     }
-                    long discardedBefore = LoomWriteFence.discardedWrites();
-                    return level.chunkScheduler.schedule(region, () -> LoomRegionRestore.drain(level))
-                            .thenCompose(ignored -> injectStaleWrite(level, session.capture()))
-                            .thenCompose(gate -> scheduleCall(level, region, () -> {
+                    String marker = UUID.randomUUID().toString();
+                    return scheduleCall(level, region, () -> {
+                        LoomRegionRestore.drain(level);
+                        return injectCaptureWrite(level, session.capture(), marker);
+                    }).thenCompose(injected -> scheduleCall(level, region, () -> {
                         session.fixture().mutate(level);
-                        LoomRegionRestore.Result result = LoomRegionRestore.restore(level, region, session.capture(), ticket);
-                        if (LoomWriteFence.discardedWrites() <= discardedBefore) {
-                            throw new IllegalStateException("old epoch write was not rejected at the commit boundary");
-                        }
+                        LoomRegionRestore.Result result = LoomRegionRestore.restore(level, region, session.capture(), ticket,
+                                () -> verifyStaleDiscard(level, injected));
                         LoomRegionCheckpoint.verifyRestored(level, region, session.capture());
                         session.fixture().verify(level);
                         return "LOOM_CHECKPOINT_RESTORED world=" + session.capture().world() + " region=" + region
                                 + " chunks=" + result.loadedChunks() + " epoch=" + result.epoch() + " fixture=verified"
-                                + " staleWritesDiscarded=" + (LoomWriteFence.discardedWrites() - discardedBefore);
+                                + " staleOutcome=STALE_DISCARDED staleMarkerAbsent=true";
                     }));
                 });
         return operation.handle((result, error) -> release(level, region, ticket)
@@ -99,6 +110,98 @@ public final class LoomCheckpointProbe {
                     }
                     return result;
                 })).thenCompose(future -> future);
+    }
+
+    private static void verifyStaleDiscard(ServerLevel level, InjectedWrite injected) {
+        LoomWriteFence.CommitOutcome outcome = injected.gate().awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        if (outcome != LoomWriteFence.CommitOutcome.STALE_DISCARDED) {
+            throw new IllegalStateException("expected STALE_DISCARDED for the old source write, got " + outcome);
+        }
+        verifyProbeMarker(level, injected.chunkX(), injected.chunkZ(), injected.marker(), false);
+    }
+
+    /**
+     * Schedules a real Moonrise write carrying a unique marker and waits until it reaches the
+     * commit boundary. The caller owns the returned gate and must release it.
+     */
+    static InjectedWrite injectCaptureWrite(ServerLevel level, LoomRegionCheckpoint.Capture capture, String marker) {
+        return injectCaptureWrite(level, capture, marker, capture.epoch());
+    }
+
+    static InjectedWrite injectCaptureWrite(ServerLevel level, LoomRegionCheckpoint.Capture capture, String marker,
+                                            long expectedEpoch) {
+        CompoundTag chunks = capture.data().getCompound("Chunks").orElseThrow();
+        long packed = chunks.keySet().stream().mapToLong(Long::parseLong).min().orElseThrow();
+        int chunkX = ChunkPos.getX(packed);
+        int chunkZ = ChunkPos.getZ(packed);
+        CompoundTag chunk = chunks.getCompound(Long.toString(packed)).orElseThrow().getCompound("Chunk").orElseThrow();
+        long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
+        if (epoch != expectedEpoch) {
+            throw new IllegalStateException("captured write epoch " + epoch + " does not match expected epoch " + expectedEpoch);
+        }
+        return injectWrite(level, chunkX, chunkZ, chunk, epoch, marker);
+    }
+
+    static InjectedWrite injectWrite(ServerLevel level, int chunkX, int chunkZ, CompoundTag chunk,
+                                     long epoch, String marker) {
+        long current = LoomWriteFence.capture(level, chunkX, chunkZ);
+        if (current != epoch) {
+            throw new IllegalStateException("probe epoch " + epoch + " is not the current Region epoch " + current);
+        }
+        LoomWriteFence.CommitGate gate = LoomWriteFence.armProbeGate(level, chunkX, chunkZ, epoch);
+        boolean observed = false;
+        try {
+            CompoundTag stale = chunk.copy();
+            stale.putString(PROBE_MARKER_TAG, marker);
+            MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, stale,
+                    MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL);
+            if (!gate.awaitEntered(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("probe write did not reach the Moonrise commit boundary");
+            }
+            observed = true;
+            return new InjectedWrite(chunkX, chunkZ, epoch, marker, gate);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while waiting for the probe write", exception);
+        } finally {
+            if (!observed) {
+                LoomWriteFence.abandonProbeGate(gate);
+            }
+        }
+    }
+
+    /** Reads the unique probe marker directly from the RegionFile, bypassing in-memory IO tasks. */
+    static void verifyProbeMarker(ServerLevel level, int chunkX, int chunkZ, String marker, boolean expectedPresent) {
+        LoomRegionRestore.drain(level);
+        CompoundTag onDisk = readChunkFromDisk(level, chunkX, chunkZ);
+        if (onDisk == null) {
+            if (expectedPresent) {
+                throw new IllegalStateException("no chunk data on disk for the probe marker at " + chunkX + "," + chunkZ);
+            }
+            return;
+        }
+        String actual = onDisk.getStringOr(PROBE_MARKER_TAG, "");
+        if (expectedPresent ? !marker.equals(actual) : marker.equals(actual)) {
+            throw new IllegalStateException("probe marker " + (expectedPresent ? "missing from" : "leaked to")
+                    + " disk at " + chunkX + "," + chunkZ);
+        }
+    }
+
+    static CompoundTag readChunkFromDisk(ServerLevel level, int chunkX, int chunkZ) {
+        MoonriseRegionFileIO.RegionDataController controller = MoonriseRegionFileIO.getControllerFor(
+                level, MoonriseRegionFileIO.RegionFileType.CHUNK_DATA);
+        try {
+            RegionFile regionFile = ((ChunkSystemRegionFileStorage) controller.getCache())
+                    .moonrise$getRegionFileIfExists(chunkX, chunkZ);
+            if (regionFile == null) {
+                return null;
+            }
+            try (DataInputStream input = regionFile.getChunkDataInputStream(new ChunkPos(chunkX, chunkZ))) {
+                return input == null ? null : NbtIo.read(input, NbtAccounter.create(MAX_READ_BYTES));
+            }
+        } catch (IOException exception) {
+            throw new IllegalStateException("cannot read chunk " + chunkX + "," + chunkZ + " from disk", exception);
+        }
     }
 
     static <T> CompletableFuture<T> scheduleCall(ServerLevel level, RegionPos region, Supplier<T> action) {
@@ -139,35 +242,6 @@ public final class LoomCheckpointProbe {
         return result.orTimeout(30, TimeUnit.SECONDS);
     }
 
-    static CompletableFuture<LoomWriteFence.CommitGate> injectStaleWrite(ServerLevel level,
-                                                                                   LoomRegionCheckpoint.Capture capture) {
-        return CompletableFuture.supplyAsync(() -> {
-            LoomWriteFence.CommitGate gate;
-            try {
-                CompoundTag chunks = capture.data().getCompound("Chunks").orElseThrow();
-                String key = chunks.keySet().iterator().next();
-                int x = ChunkPos.getX(Long.parseLong(key));
-                int z = ChunkPos.getZ(Long.parseLong(key));
-                gate = LoomWriteFence.armProbeGate(x, z);
-                CompoundTag stale = chunks.getCompound(key).orElseThrow().getCompound("Chunk").orElseThrow().copy();
-                stale.putLong("InhabitedTime", Long.MAX_VALUE);
-                ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.scheduleSave(level, x, z, stale,
-                        ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO.RegionFileType.CHUNK_DATA,
-                        Priority.NORMAL);
-                if (!gate.entered().await(30, TimeUnit.SECONDS)) {
-                    throw new IllegalStateException("stale write did not reach the Moonrise commit boundary");
-                }
-                return gate;
-            } catch (Throwable throwable) {
-                LoomWriteFence.releaseProbeGate();
-                throw new CompletionException(throwable);
-            }
-        });
-    }
-
-    private record Session(LoomRegionCheckpoint.Capture capture, LoomCheckpointFixture fixture) {
-    }
-
     static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
         return level.chunkScheduler.schedule(region, () -> {
             LoomWriteFence.releaseProbeGate();
@@ -180,5 +254,11 @@ public final class LoomCheckpointProbe {
             }
             manager.processTicketUpdates();
         });
+    }
+
+    record InjectedWrite(int chunkX, int chunkZ, long epoch, String marker, LoomWriteFence.CommitGate gate) {
+    }
+
+    private record Session(LoomRegionCheckpoint.Capture capture, LoomCheckpointFixture fixture) {
     }
 }

@@ -19,7 +19,7 @@ public final class LoomMigrationProbeCommand extends Command {
 
     public LoomMigrationProbeCommand() {
         super("loom-migration-probe", "Exercise an ordered two-JVM checkpoint handoff",
-                "/loom-migration-probe <prepare|accept|complete> ...", List.of());
+                "/loom-migration-probe <prepare|accept|authorize|complete|commit> ...", List.of());
         setPermission("shreddedpaper.command.loom-migration-probe");
     }
 
@@ -53,11 +53,17 @@ public final class LoomMigrationProbeCommand extends Command {
                 LoomMigrationProbe.complete(level, region).whenComplete((result, error) -> log(level, region, result, error));
                 return true;
             }
+            if (args.length == 3 && args[0].equals("commit")) {
+                RegionPos region = new RegionPos(Integer.parseInt(args[1]), Integer.parseInt(args[2]));
+                LoomMigrationProbe.probeCommitFailure(level, region)
+                        .whenComplete((result, error) -> log(level, region, result, error));
+                return true;
+            }
         } catch (NumberFormatException exception) {
             sender.sendMessage("Region coordinates, epoch, and drain time must be numeric");
             return true;
         }
-        sender.sendMessage("Usage: prepare <x> <z> <target> <source-address> | accept <x> <z> <source> <source-address> <checkpoint-id> <epoch> <drain-ms> | authorize <x> <z> <epoch> | complete <x> <z>");
+        sender.sendMessage("Usage: prepare <x> <z> <target> <source-address> | accept <x> <z> <source> <source-address> <checkpoint-id> <epoch> <drain-ms> | authorize <x> <z> <epoch> | complete <x> <z> | commit <x> <z>");
         return true;
     }
 

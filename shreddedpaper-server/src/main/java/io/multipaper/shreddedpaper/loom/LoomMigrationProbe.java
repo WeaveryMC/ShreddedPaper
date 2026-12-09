@@ -15,11 +15,13 @@ import mc.weavery.loom.region.v1.AuthorityTransfer;
 import mc.weavery.loom.region.v1.CheckpointMetadata;
 import mc.weavery.loom.region.v1.CheckpointPayload;
 import mc.weavery.loom.region.v1.Transfer;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -28,8 +30,10 @@ import java.util.concurrent.TimeUnit;
 /** Explicit two-JVM, stop-the-source checkpoint handoff experiment. */
 public final class LoomMigrationProbe {
     private static final Gson GSON = new Gson();
+    private static final long PROBE_TIMEOUT_SECONDS = 30L;
     private static final ConcurrentHashMap<String, Prepared> PREPARED = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RegionControlClient> ACCEPTED = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, RegionControlClient> RETIRED = new ConcurrentHashMap<>();
 
     private LoomMigrationProbe() {
     }
@@ -53,7 +57,7 @@ public final class LoomMigrationProbe {
                     }
                     LoomCheckpointFixture.prepare(level, region);
                     LoomWriteFence.activate(level, region, lease.epoch());
-                    configureAuthorizer(level, control);
+                    registerAuthorizer(level, region, control);
                     LoomRegionCheckpoint.Capture capture = LoomRegionCheckpoint.capture(level, region, lease.epoch());
                     LoomRegionRestore.drain(level);
                     return new Captured(lease, capture);
@@ -65,30 +69,42 @@ public final class LoomMigrationProbe {
                     return new Prepared(control, plan, checkpoint, captured.capture(), regionId, sourceAddress);
                 }))
                 .thenCompose(prepared -> {
-                    long before = LoomWriteFence.discardedWrites();
-                    return LoomCheckpointProbe.injectStaleWrite(level, captureFor(prepared)).thenApply(gate -> {
-                        LoomWriteFence.releaseProbeGate();
-                        if (LoomWriteFence.discardedWrites() <= before) {
-                            throw new IllegalStateException("old source write was not rejected by shared authority");
-                        }
-                        Prepared previous = PREPARED.putIfAbsent(key(level, region), prepared);
-                        if (previous != null) {
-                            throw new IllegalStateException("a migration is already prepared for this Region");
-                        }
-                        Map<String, Object> result = new LinkedHashMap<>();
-                        result.put("checkpoint_id", prepared.checkpoint().getId());
-                        result.put("source_node_id", prepared.plan().getSource());
-                        result.put("target_node_id", prepared.plan().getTarget());
-                        result.put("source_address", prepared.sourceAddress());
-                        result.put("world", regionId.world());
-                        result.put("region_x", region.x);
-                        result.put("region_z", region.z);
-                        result.put("epoch", prepared.plan().getEpoch());
-                        result.put("drain_until_ms", prepared.plan().getAuthority().getDrainUntil().getSeconds() * 1000
-                                + prepared.plan().getAuthority().getDrainUntil().getNanos() / 1_000_000);
-                        result.put("stale_writes_discarded", LoomWriteFence.discardedWrites() - before);
-                        return "LOOM_MIGRATION_PREPARED " + GSON.toJson(result);
-                    });
+                    String marker = UUID.randomUUID().toString();
+                    long discardedBefore = LoomWriteFence.discardedWrites();
+                    return LoomCheckpointProbe.scheduleCall(level, region,
+                                    () -> LoomCheckpointProbe.injectCaptureWrite(level, captureFor(prepared), marker))
+                            .thenCompose(injected -> {
+                                injected.gate().release();
+                                LoomWriteFence.CommitOutcome outcome = injected.gate()
+                                        .awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                                if (outcome != LoomWriteFence.CommitOutcome.STALE_DISCARDED) {
+                                    throw new IllegalStateException("old source write ended with " + outcome
+                                            + " instead of STALE_DISCARDED");
+                                }
+                                return LoomCheckpointProbe.scheduleCall(level, region, () -> {
+                                    LoomCheckpointProbe.verifyProbeMarker(level, injected.chunkX(), injected.chunkZ(),
+                                            injected.marker(), false);
+                                    Prepared previous = PREPARED.putIfAbsent(key(level, region), prepared);
+                                    if (previous != null) {
+                                        throw new IllegalStateException("a migration is already prepared for this Region");
+                                    }
+                                    Map<String, Object> result = new LinkedHashMap<>();
+                                    result.put("checkpoint_id", prepared.checkpoint().getId());
+                                    result.put("source_node_id", prepared.plan().getSource());
+                                    result.put("target_node_id", prepared.plan().getTarget());
+                                    result.put("source_address", prepared.sourceAddress());
+                                    result.put("world", regionId.world());
+                                    result.put("region_x", region.x);
+                                    result.put("region_z", region.z);
+                                    result.put("epoch", prepared.plan().getEpoch());
+                                    result.put("drain_until_ms", prepared.plan().getAuthority().getDrainUntil().getSeconds() * 1000
+                                            + prepared.plan().getAuthority().getDrainUntil().getNanos() / 1_000_000);
+                                    result.put("stale_outcome", outcome.name());
+                                    result.put("stale_marker_absent", true);
+                                    result.put("stale_writes_discarded", LoomWriteFence.discardedWrites() - discardedBefore);
+                                    return "LOOM_MIGRATION_PREPARED " + GSON.toJson(result);
+                                });
+                            });
                 });
         return cleanup(operation, level, region, ticket, control, checkpoints, false);
     }
@@ -110,46 +126,71 @@ public final class LoomMigrationProbe {
         Transfer plan = Transfer.newBuilder().setFormatVersion(1).setEpoch(epoch).setSource(source).setTarget(target)
                 .setAuthority(authority).build();
         CompletableFuture<String> operation = CompletableFuture.supplyAsync(() -> control.joinTransfer(plan))
-                .thenCompose(joined -> CompletableFuture.supplyAsync(() -> checkpoints.getCheckpoint(checkpointId, source, sourceAddress, regionId, epoch - 1)))
-                .thenCompose(payload -> waitUntil(drainUntilMs).thenApply(ignored -> new AcceptedPayload(payload, control.activateTransfer(plan))))
+                .thenCompose(joined -> {
+                    Transfer joinedPlan = requireJoinedPlan(plan, joined, source, target, regionId, epoch);
+                    long joinedDrainUntilMs = drainUntilMillis(joinedPlan);
+                    return CompletableFuture.supplyAsync(() -> checkpoints.getCheckpoint(checkpointId, source,
+                                    sourceAddress, regionId, joinedPlan.getEpoch() - 1))
+                            .thenCompose(payload -> waitUntil(joinedDrainUntilMs)
+                                    .thenApply(ignored -> {
+                                        Transfer activatedPlan = requireActivatedPlan(joinedPlan,
+                                                control.activateTransfer(joinedPlan));
+                                        // Fail closed from the moment the shared authority activates this
+                                        // target. Cleanup may close the client but never removes the
+                                        // authorizer, so later writes fail instead of reverting to local-only.
+                                        registerAuthorizer(level, region, control);
+                                        LoomWriteFence.activate(level, region, activatedPlan.getEpoch());
+                                        return new AcceptedPayload(payload, activatedPlan);
+                                    }));
+                })
                 .thenCompose(accepted -> LoomCheckpointProbe.loadAndHold(level, region, ticket)
-                            .thenCompose(ignored -> LoomCheckpointProbe.scheduleCall(level, region, () -> {
-                                configureAuthorizer(level, control);
-                                LoomRegionCheckpoint.Capture capture = LoomRegionCheckpoint.read(accepted.payload().getPayload().toByteArray());
-                                LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, capture, ticket);
-                                if (restored.epoch() != accepted.plan().getEpoch()) {
-                                    throw new IllegalStateException("restored epoch does not match the authority plan");
-                                }
-                                LoomRegionCheckpoint.verifyRestored(level, region, capture);
-                                LoomCheckpointFixture.fromCapture(region, capture).verify(level);
-                                Map<String, Object> result = new LinkedHashMap<>();
-                                result.put("world", regionId.world());
-                                result.put("region_x", region.x);
-                                result.put("region_z", region.z);
-                                result.put("chunks", restored.loadedChunks());
-                                result.put("epoch", restored.epoch());
-                                result.put("fixture_verified", true);
-                                return "LOOM_MIGRATION_RESTORED " + GSON.toJson(result);
-                            })).thenApply(result -> {
-                                control.authorizeWrite(regionId, accepted.plan().getEpoch());
-                                ACCEPTED.put(key(level, region), control);
-                                return result;
-                            });
-                });
+                        .thenCompose(ignored -> LoomCheckpointProbe.scheduleCall(level, region, () -> {
+                            // Register and activate before decoding or restoring the checkpoint so
+                            // any failure after activation leaves the Region failing closed. Cleanup
+                            // may close the client but never removes the registered authorizer.
+                            registerAuthorizer(level, region, control);
+                            LoomWriteFence.activate(level, region, accepted.plan().getEpoch());
+                            LoomRegionCheckpoint.Capture capture = LoomRegionCheckpoint.read(accepted.payload().getPayload().toByteArray());
+                            LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, capture, ticket,
+                                    accepted.plan().getEpoch(), null);
+                            if (restored.epoch() != accepted.plan().getEpoch()) {
+                                throw new IllegalStateException("restored epoch does not match the authority plan");
+                            }
+                            LoomRegionCheckpoint.verifyRestored(level, region, capture);
+                            LoomCheckpointFixture.fromCapture(region, capture).verify(level);
+                            probeTargetCommit(level, capture, restored.epoch());
+                            Map<String, Object> result = new LinkedHashMap<>();
+                            result.put("world", regionId.world());
+                            result.put("region_x", region.x);
+                            result.put("region_z", region.z);
+                            result.put("chunks", restored.loadedChunks());
+                            result.put("epoch", restored.epoch());
+                            result.put("fixture_verified", true);
+                            result.put("commit_outcome", LoomWriteFence.CommitOutcome.COMMITTED.name());
+                            result.put("commit_marker_present", true);
+                            return "LOOM_MIGRATION_RESTORED " + GSON.toJson(result);
+                        }))
+                        .thenApply(result -> {
+                            control.authorizeWrite(regionId, accepted.plan().getEpoch());
+                            checkpoints.confirmRestored(accepted.payload().getMetadata(), sourceAddress);
+                            if (ACCEPTED.putIfAbsent(key(level, region), control) != null) {
+                                throw new IllegalStateException("a migration was already accepted for this Region");
+                            }
+                            return result;
+                        }));
         return cleanup(operation, level, region, ticket, control, checkpoints, true);
     }
 
     public static CompletableFuture<String> authorize(ServerLevel level, RegionPos region, long epoch) {
-        RegionControlClient control = PREPARED.get(key(level, region));
-        if (control == null) {
-            control = ACCEPTED.get(key(level, region));
-        }
+        Prepared prepared = PREPARED.get(key(level, region));
+        RegionControlClient control = prepared != null ? prepared.control() : ACCEPTED.get(key(level, region));
         if (control == null || epoch <= 0) {
             return CompletableFuture.failedFuture(new IllegalStateException("no active migration client for this Region"));
         }
+        RegionControlClient client = control;
         RegionId id = regionId(level, region);
         return CompletableFuture.supplyAsync(() -> {
-            Lease lease = control.authorizeWrite(id, epoch);
+            Lease lease = client.authorizeWrite(id, epoch);
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("world", id.world());
             result.put("region_x", region.x);
@@ -167,13 +208,21 @@ public final class LoomMigrationProbe {
         }
         return CompletableFuture.supplyAsync(() -> {
             try {
-                Lease lease = prepared.control().completeTransfer(prepared.plan());
+                // RegionProxy enforces the persisted restore receipt atomically before it
+                // forwards CompleteTransfer to the shared authority.
+                Lease lease = prepared.control().completeTransfer(prepared.plan(), prepared.checkpoint().getId());
                 if (lease.epoch() != prepared.plan().getEpoch() || !lease.owner().equals(prepared.plan().getTarget())
                         || lease.state() != Lease.State.LEADER) {
                     throw new IllegalStateException("completion did not preserve the target leader lease");
                 }
                 PREPARED.remove(key(level, region), prepared);
-                closeQuietly(prepared.control());
+                // Keep the source client and its Region-scoped authorizer registered. The source
+                // is no longer the leader, so any late write receives FAILED_PRECONDITION and is
+                // discarded as stale instead of silently becoming a local-only write.
+                RegionControlClient previousRetired = RETIRED.put(key(level, region), prepared.control());
+                if (previousRetired != null && previousRetired != prepared.control()) {
+                    closeQuietly(previousRetired);
+                }
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("world", prepared.region().world());
                 result.put("region_x", region.x);
@@ -187,13 +236,136 @@ public final class LoomMigrationProbe {
         });
     }
 
+    /**
+     * Console probe for a coordinator outage. The Region must still have a registered
+     * shared-authority authorizer and a positive local epoch. A real current-epoch Moonrise
+     * write must fail with AUTHORIZATION_FAILED, must not increase the stale metric, and must
+     * not leak its marker to disk.
+     */
+    public static CompletableFuture<String> probeCommitFailure(ServerLevel level, RegionPos region) {
+        if (!ShreddedPaperConfiguration.get().loom.migrationProbeEnabled) {
+            return CompletableFuture.failedFuture(new IllegalStateException("migration probe is disabled"));
+        }
+        if (!level.players().isEmpty()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("commit probe requires no online players"));
+        }
+        if (!LoomWriteFence.hasAuthorizer(level, region)) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    "Region has no registered shared-authority authorizer; accept or prepare a migration first"));
+        }
+        return LoomCheckpointProbe.scheduleCall(level, region, () -> {
+            int chunkX = region.getLowerChunkX();
+            int chunkZ = region.getLowerChunkZ();
+            long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
+            if (epoch <= 0) {
+                throw new IllegalStateException("Region has no positive local epoch");
+            }
+            LoomRegionRestore.drain(level);
+            CompoundTag chunkData = LoomCheckpointProbe.readChunkFromDisk(level, chunkX, chunkZ);
+            if (chunkData == null) {
+                throw new IllegalStateException("no chunk data on disk for the commit probe");
+            }
+            String marker = UUID.randomUUID().toString();
+            long staleBefore = LoomWriteFence.discardedWrites();
+            long authorizationFailuresBefore = LoomWriteFence.authorizationFailures();
+            LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectWrite(
+                    level, chunkX, chunkZ, chunkData, epoch, marker);
+            injected.gate().release();
+            LoomWriteFence.CommitOutcome outcome = injected.gate()
+                    .awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (outcome != LoomWriteFence.CommitOutcome.AUTHORIZATION_FAILED) {
+                throw new IllegalStateException("expected AUTHORIZATION_FAILED during the coordinator outage, got " + outcome);
+            }
+            long staleAfter = LoomWriteFence.discardedWrites();
+            if (staleAfter != staleBefore) {
+                throw new IllegalStateException("authorization failure incorrectly increased the stale discard metric");
+            }
+            LoomCheckpointProbe.verifyProbeMarker(level, chunkX, chunkZ, marker, false);
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("world", WorldUtil.getWorldName(level));
+            result.put("region_x", region.x);
+            result.put("region_z", region.z);
+            result.put("chunk_x", chunkX);
+            result.put("chunk_z", chunkZ);
+            result.put("epoch", epoch);
+            result.put("commit_outcome", outcome.name());
+            result.put("stale_metric_unchanged", true);
+            result.put("marker_absent", true);
+            result.put("authorization_failures", LoomWriteFence.authorizationFailures() - authorizationFailuresBefore);
+            return "LOOM_MIGRATION_COMMIT_PROBE " + GSON.toJson(result);
+        });
+    }
+
+    private static LoomCheckpointProbe.InjectedWrite probeTargetCommit(ServerLevel level, LoomRegionCheckpoint.Capture capture,
+                                                                      long epoch) {
+        String marker = UUID.randomUUID().toString();
+        LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectCaptureWrite(level, capture, marker,
+                epoch);
+        injected.gate().release();
+        LoomWriteFence.CommitOutcome outcome = injected.gate().awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        if (outcome != LoomWriteFence.CommitOutcome.COMMITTED) {
+            throw new IllegalStateException("restored target write ended with " + outcome + " instead of COMMITTED");
+        }
+        LoomCheckpointProbe.verifyProbeMarker(level, injected.chunkX(), injected.chunkZ(), marker, true);
+        return injected;
+    }
+
+    private static Transfer requireJoinedPlan(Transfer requested, Transfer joined, String source, String target,
+                                              RegionId regionId, long epoch) {
+        if (joined == null) {
+            throw new IllegalStateException("joinTransfer returned no transfer plan");
+        }
+        if (joined.getFormatVersion() != requested.getFormatVersion()
+                || joined.getEpoch() != epoch
+                || !joined.getSource().equals(source)
+                || !joined.getTarget().equals(target)
+                || !joined.hasAuthority()
+                || !joined.getAuthority().hasDrainUntil()
+                || !joined.getAuthority().getRegion().equals(regionId.toProto())) {
+            throw new IllegalStateException("joinTransfer changed the Region authority plan");
+        }
+        if (drainUntilMillis(joined) <= 0) {
+            throw new IllegalStateException("joinTransfer returned an invalid drain deadline");
+        }
+        return joined;
+    }
+
+    private static Transfer requireActivatedPlan(Transfer joined, Transfer activated) {
+        if (activated == null
+                || activated.getFormatVersion() != joined.getFormatVersion()
+                || activated.getEpoch() != joined.getEpoch()
+                || !activated.getSource().equals(joined.getSource())
+                || !activated.getTarget().equals(joined.getTarget())
+                || !activated.hasAuthority()
+                || !activated.getAuthority().hasDrainUntil()
+                || !activated.getAuthority().getRegion().equals(joined.getAuthority().getRegion())) {
+            throw new IllegalStateException("activateTransfer changed the Region authority plan");
+        }
+        return activated;
+    }
+
+    private static long drainUntilMillis(Transfer plan) {
+        com.google.protobuf.Timestamp drainUntil = plan.getAuthority().getDrainUntil();
+        return drainUntil.getSeconds() * 1000L + drainUntil.getNanos() / 1_000_000L;
+    }
+
     private static CompletableFuture<String> cleanup(CompletableFuture<String> operation, ServerLevel level, RegionPos region,
                                                       long ticket, RegionControlClient control,
                                                       CheckpointControlClient checkpoints, boolean accepted) {
         return operation.handle((result, error) -> LoomCheckpointProbe.release(level, region, ticket)
                 .handle((ignored, cleanupError) -> {
                     if (error != null || (accepted && result == null)) {
+                        String regionKey = key(level, region);
+                        Prepared prepared = PREPARED.get(regionKey);
+                        if (prepared != null && prepared.control() == control) {
+                            PREPARED.remove(regionKey, prepared);
+                        }
+                        RegionControlClient acceptedClient = ACCEPTED.get(regionKey);
+                        if (acceptedClient == control) {
+                            ACCEPTED.remove(regionKey, acceptedClient);
+                        }
                         closeQuietly(control);
+                        restoreAuthorizerRegistration(level, region);
                     }
                     closeQuietly(checkpoints);
                     if (error != null) {
@@ -226,11 +398,31 @@ public final class LoomMigrationProbe {
         return new CheckpointControlClient(config.sidecarAddress, config.nodeId, Duration.ofMillis(config.rpcTimeoutMillis));
     }
 
-    private static void configureAuthorizer(ServerLevel level, RegionControlClient control) {
-        LoomWriteFence.configureCommitAuthorizer((world, chunkX, chunkZ, epoch) -> {
-            RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
-            control.authorizeWrite(new RegionId(world, region.x, region.z), epoch);
-        });
+    private static void restoreAuthorizerRegistration(ServerLevel level, RegionPos region) {
+        Prepared prepared = PREPARED.get(key(level, region));
+        if (prepared != null) {
+            registerAuthorizer(level, region, prepared.control());
+            return;
+        }
+        RegionControlClient accepted = ACCEPTED.get(key(level, region));
+        if (accepted != null) {
+            registerAuthorizer(level, region, accepted);
+            return;
+        }
+        // Fail closed: never downgrade a Region that already reached a migration authorizer
+        // back to local-only writes. The client may have been closed by cleanup, in which case
+        // later writes fail as non-stale authorization failures instead of silently committing.
+        // Ordinary Regions that never registered an authorizer are unaffected.
+    }
+
+    private static void registerAuthorizer(ServerLevel level, RegionPos region, RegionControlClient control) {
+        RegionId id = regionId(level, region);
+        RegionControlClient retired = RETIRED.remove(key(level, region));
+        if (retired != null && retired != control) {
+            closeQuietly(retired);
+        }
+        LoomWriteFence.registerAuthorizer(level, region,
+                (world, chunkX, chunkZ, epoch) -> control.authorizeWrite(id, epoch));
     }
 
     private static RegionId regionId(ServerLevel level, RegionPos region) {
@@ -273,6 +465,8 @@ public final class LoomMigrationProbe {
         PREPARED.clear();
         ACCEPTED.values().forEach(LoomMigrationProbe::closeQuietly);
         ACCEPTED.clear();
+        RETIRED.values().forEach(LoomMigrationProbe::closeQuietly);
+        RETIRED.clear();
         LoomWriteFence.clear();
     }
 

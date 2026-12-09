@@ -25,6 +25,23 @@ The standalone runner is `scripts/test-checkpoint-probe.sh /path/to/shreddedpape
 
 This experiment does not transfer data between JVMs, restore players or plugin state, provide a shared world-store commit fence, or prove automatic failover. `LastUpdate` and `InhabitedTime` are excluded from chunk comparison because normal ticking can change them. Dynamic block-entity configuration is checked through the controlled chest fixture rather than bytewise across the whole Region; entity verification checks type/UUID identity sets, while the named-entity fixture checks its detailed state.
 
+## Ordered two-JVM checkpoint handoff
+
+The default-off `loom.migration-probe-enabled` setting enables a console-only, two-JVM ordered handoff experiment. It requires disposable worlds with no players, one shared coordinator, two sidecars with independent checkpoint stores, and loopback JVM-to-sidecar gRPC. The sidecars exchange checkpoint bytes over authenticated `/loom/checkpoint/0.2.0` libp2p streams; the coordinator remains metadata-only.
+
+`loom-migration-probe prepare` captures a source-epoch checkpoint, drains Moonrise, prepares the next authority epoch, exports the checkpoint, and injects a uniquely marked old-epoch write. Preparation succeeds only after the real commit boundary reports `STALE_DISCARDED` and the marker is absent from the Region file. `accept` uses the canonical joined authority plan, waits for its drain deadline, activates the target, restores and verifies chunk/entity/POI state and the controlled fixture, then requires a real new-epoch `COMMITTED` result and a unique marker read back from disk before sending a checksum-bound restore receipt. `complete` carries the checkpoint ID; the source sidecar requires the matching persisted target receipt before forwarding completion.
+
+Commit authorization is scoped to the migrating Region. Old-epoch/non-owner writes are stale-discarded. Lease expiry, coordinator outage, identity errors, malformed responses, and other non-stale authorization failures retain the write as failed rather than discarding current data or wedging Moonrise's IO task. Ordinary unregistered Regions do not make authorization RPCs. A failed or completed source remains fenced; cleanup does not silently restore local-only writes.
+
+The disposable runner is:
+
+```bash
+scripts/test-migration-probe.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+scripts/test-migration-probe.sh --corrupt-checkpoint /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+The normal mode also checks premature completion, target ownership after completion, and a real `AUTHORIZATION_FAILED` commit with no disk marker after coordinator shutdown. Corruption mode requires target restore and source completion to fail without a restore receipt or source write resumption. The integrated server build and both runtime modes are validation gates; do not claim them from the earlier single-JVM evidence.
+
 ## Limits
 
 This is **not yet a distributed world implementation**. It does not replicate live chunks, entities, block entities, players, or plugin state. It does not fence all asynchronous Minecraft storage I/O, and a local Region store is not a cluster-wide authority. Do not tick the same world on two JVMs with this prototype.

@@ -9,31 +9,55 @@
  import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
  import net.minecraft.nbt.CompoundTag;
  import net.minecraft.server.MinecraftServer;
-@@ -491,10 +_,11 @@
- 
-     private static void scheduleSave(final ServerLevel world, final int chunkX, final int chunkZ, final Consumer<BiConsumer<CompoundTag, Throwable>> scheduler,
-                                      final PrioritisedExecutor.PrioritisedTask writeTask, final RegionFileType type, final Priority priority) {
-+        final long loomEpoch = LoomWriteFence.capture(world, chunkX, chunkZ); // ShreddedPaper - capture the epoch before asynchronous encoding
+@@ -494,7 +_,8 @@
          final RegionDataController taskController = getControllerFor(world, type);
  
          final boolean[] created = new boolean[1];
 -        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask);
++        final long loomEpoch = LoomWriteFence.capture(world, chunkX, chunkZ); // ShreddedPaper - capture the epoch before asynchronous encoding
 +        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask, loomEpoch);
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1305,6 +_,18 @@
+@@ -1305,6 +_,46 @@
              RegionDataController.WriteData writeData = this.writeData;
              this.writeData = null;
  
-+            // ShreddedPaper start - an older epoch must not overwrite a restored checkpoint.
++            // ShreddedPaper start - a storage commit must pass the local epoch and the Region-scoped
++            // shared-authority check before any buffered data is handed to the RegionFile.
++            LoomWriteFence.CommitGate loomGate = null;
 +            try {
-+                LoomWriteFence.require(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch);
++                loomGate = LoomWriteFence.beginCommit(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch);
 +            } catch (final LoomEpochTable.StaleWriteException exception) {
-+                LoomWriteFence.discarded();
 +                LOGGER.warn("Discarding stale Loom Region write for task: " + this, exception);
-+                if (!this.tryCompleteWrite(inProgressWrite, false)) {
-+                    this.scheduleWriteCompress();
++                try {
++                    if (!this.tryCompleteWrite(inProgressWrite, false)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish a stale Loom Region write for task: " + this, completionFailure);
++                }
++                return;
++            } catch (final LoomWriteFence.AuthorizationFailureException exception) {
++                LOGGER.error("Loom Region write authorization failed for task: " + this, exception);
++                try {
++                    // Keep the data in the task map, but always end the task so shutdown cannot wedge.
++                    if (!this.tryCompleteWrite(inProgressWrite, true)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish an unauthorized Loom Region write for task: " + this, completionFailure);
++                }
++                return;
++            } catch (final RuntimeException exception) {
++                // Authorization must never throw out of the I/O task or the Region can wedge.
++                LOGGER.error("Loom Region write authorization crashed for task: " + this, exception);
++                try {
++                    if (!this.tryCompleteWrite(inProgressWrite, true)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish an unauthorized Loom Region write for task: " + this, completionFailure);
 +                }
 +                return;
 +            }
@@ -42,6 +66,16 @@
              boolean failedWrite = false;
  
              try {
+@@ -1311,5 +_,8 @@
+                 this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
++                LoomWriteFence.committed(loomGate); // ShreddedPaper - report a committed gated write
+             } catch (final Throwable thr) {
+-                failedWrite = thr instanceof IOException;
++                failedWrite = thr instanceof IOException
++                    || LoomWriteFence.isFenced(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch); // ShreddedPaper - fenced Regions must retain data on runtime failures
++                LoomWriteFence.ioFailed(loomGate); // ShreddedPaper - ordinary I/O failure, never a stale discard
+                 LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
+             }
 @@ -1429,9 +_,11 @@
              private final MultiThreadedQueue<BiConsumer<CompoundTag, Throwable>> callbacks = new MultiThreadedQueue<>();
  
