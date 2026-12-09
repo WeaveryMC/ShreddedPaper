@@ -73,7 +73,9 @@ public final class LoomRegionRestore {
                 logUnloadedHolders(level, region, manager, tickingRegion);
                 throw new IllegalStateException("timed out unloading Region for checkpoint restore");
             }
-            manager.processTicketUpdates();
+            // UNKNOWN is a one-ticket-delay marker created by ticket removal. Only
+            // ChunkHolderManager.tick() expires it; processTicketUpdates alone does not.
+            manager.tick();
             processFullStatusChanges(level, region, manager);
             sleepBriefly();
         }
