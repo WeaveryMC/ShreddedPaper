@@ -112,10 +112,9 @@ public final class LoomMigrationProbe {
         CompletableFuture<String> operation = CompletableFuture.supplyAsync(() -> control.joinTransfer(plan))
                 .thenCompose(joined -> CompletableFuture.supplyAsync(() -> checkpoints.getCheckpoint(checkpointId, source, sourceAddress, regionId, epoch - 1)))
                 .thenCompose(payload -> waitUntil(drainUntilMs).thenApply(ignored -> new AcceptedPayload(payload, control.activateTransfer(plan))))
-                .thenCompose(accepted -> {
-                    configureAuthorizer(level, control);
-                    return LoomCheckpointProbe.loadAndHold(level, region, ticket)
+                .thenCompose(accepted -> LoomCheckpointProbe.loadAndHold(level, region, ticket)
                             .thenCompose(ignored -> LoomCheckpointProbe.scheduleCall(level, region, () -> {
+                                configureAuthorizer(level, control);
                                 LoomRegionCheckpoint.Capture capture = LoomRegionCheckpoint.read(accepted.payload().getPayload().toByteArray());
                                 LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, capture, ticket);
                                 if (restored.epoch() != accepted.plan().getEpoch()) {
