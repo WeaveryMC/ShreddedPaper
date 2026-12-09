@@ -105,11 +105,17 @@ public final class LoomRegionCheckpoint {
             }
             CompoundTag actualEntities = holder.getEntityChunk() == null ? null : holder.getEntityChunk().save();
             if (!java.util.Objects.equals(actualEntities, entry.getCompound("Entities").orElse(null))) {
+                LOGGER.warn("LOOM_CHECKPOINT_ENTITY_DIFFERENCE chunk={},{} difference={}", x, z,
+                        firstDifference(entry.getCompound("Entities").orElse(new CompoundTag()), 
+                                actualEntities == null ? new CompoundTag() : actualEntities, ""));
                 throw new IllegalStateException("restored entity NBT differs at " + x + "," + z);
             }
             CompoundTag actualPoi = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler()
                     .chunkHolderManager.loadPoiChunk(x, z).save();
             if (!java.util.Objects.equals(actualPoi, entry.getCompound("POI").orElse(null))) {
+                LOGGER.warn("LOOM_CHECKPOINT_POI_DIFFERENCE chunk={},{} difference={}", x, z,
+                        firstDifference(entry.getCompound("POI").orElse(new CompoundTag()),
+                                actualPoi == null ? new CompoundTag() : actualPoi, ""));
                 throw new IllegalStateException("restored POI NBT differs at " + x + "," + z);
             }
         }
