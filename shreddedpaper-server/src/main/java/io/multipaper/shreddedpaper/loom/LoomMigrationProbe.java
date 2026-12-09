@@ -173,7 +173,7 @@ public final class LoomMigrationProbe {
                     throw new IllegalStateException("completion did not preserve the target leader lease");
                 }
                 PREPARED.remove(key(level, region), prepared);
-                prepared.control().close();
+                closeQuietly(prepared.control());
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("world", prepared.region().world());
                 result.put("region_x", region.x);
