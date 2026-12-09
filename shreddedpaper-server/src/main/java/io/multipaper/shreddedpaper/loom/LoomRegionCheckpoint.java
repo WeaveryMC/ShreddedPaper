@@ -17,8 +17,10 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import org.slf4j.Logger;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.InputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -203,8 +205,30 @@ public final class LoomRegionCheckpoint {
         return target;
     }
 
+    public static byte[] encode(Capture capture) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        NbtIo.writeCompressed(capture.data(), output);
+        if (output.size() > MAX_CHECKPOINT_BYTES) {
+            throw new IOException("Loom Region checkpoint exceeds the size limit");
+        }
+        return output.toByteArray();
+    }
+
+    public static Capture read(byte[] payload) throws IOException {
+        if (payload == null || payload.length == 0 || payload.length > MAX_CHECKPOINT_BYTES) {
+            throw new IOException("Invalid checkpoint payload size");
+        }
+        return read(new ByteArrayInputStream(payload));
+    }
+
     public static Capture read(Path path) throws IOException {
-        CompoundTag root = NbtIo.readCompressed(path, NbtAccounter.create(MAX_CHECKPOINT_BYTES));
+        try (InputStream input = Files.newInputStream(path)) {
+            return read(input);
+        }
+    }
+
+    private static Capture read(InputStream input) throws IOException {
+        CompoundTag root = NbtIo.readCompressed(input, NbtAccounter.create(MAX_CHECKPOINT_BYTES));
         CompoundTag chunks = root.getCompound("Chunks").orElseThrow(() -> new IOException("Missing chunk map"));
         int regionShift = root.getIntOr("RegionShift", -1);
         int regionSize = regionShift >= 0 && regionShift <= 10 ? 1 << regionShift : 0;

@@ -27,6 +27,16 @@ final class LoomRegionCheckpointTest {
     }
 
     @Test
+    void byteStreamRoundTripUsesTheSameValidation() throws Exception {
+        LoomRegionCheckpoint.Capture original = new LoomRegionCheckpoint.Capture(validRoot(), 1);
+        byte[] encoded = LoomRegionCheckpoint.encode(original);
+        LoomRegionCheckpoint.Capture restored = LoomRegionCheckpoint.read(encoded);
+        assertEquals(original.data(), restored.data());
+        assertEquals(original.epoch(), restored.epoch());
+        assertEquals(original.world(), restored.world());
+    }
+
+    @Test
     void modifiedPayloadFailsChecksumValidation() throws Exception {
         LoomRegionCheckpoint.Capture original = new LoomRegionCheckpoint.Capture(validRoot(), 1);
         LoomRegionCheckpoint.write(original, temporary);

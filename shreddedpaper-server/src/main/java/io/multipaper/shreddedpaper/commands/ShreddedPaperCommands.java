@@ -13,7 +13,8 @@ public class ShreddedPaperCommands {
         for (Command command : new Command[] {
                 new MPMapCommand("mpmap"),
                 new LoomTickProbeCommand(),
-                new LoomCheckpointProbeCommand()
+                new LoomCheckpointProbeCommand(),
+                new LoomMigrationProbeCommand()
         }) {
             COMMANDS.put(command.getName(), command);
         }

@@ -101,7 +101,7 @@ public final class LoomCheckpointProbe {
                 })).thenCompose(future -> future);
     }
 
-    private static <T> CompletableFuture<T> scheduleCall(ServerLevel level, RegionPos region, Supplier<T> action) {
+    static <T> CompletableFuture<T> scheduleCall(ServerLevel level, RegionPos region, Supplier<T> action) {
         CompletableFuture<T> result = new CompletableFuture<>();
         level.chunkScheduler.schedule(region, () -> {
             try {
@@ -113,7 +113,7 @@ public final class LoomCheckpointProbe {
         return result;
     }
 
-    private static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
+    static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
         CompletableFuture<Void> result = new CompletableFuture<>();
         int expected = RegionPos.REGION_SIZE * RegionPos.REGION_SIZE;
         int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
@@ -139,7 +139,7 @@ public final class LoomCheckpointProbe {
         return result.orTimeout(30, TimeUnit.SECONDS);
     }
 
-    private static CompletableFuture<LoomWriteFence.CommitGate> injectStaleWrite(ServerLevel level,
+    static CompletableFuture<LoomWriteFence.CommitGate> injectStaleWrite(ServerLevel level,
                                                                                    LoomRegionCheckpoint.Capture capture) {
         return CompletableFuture.supplyAsync(() -> {
             LoomWriteFence.CommitGate gate;
@@ -168,7 +168,7 @@ public final class LoomCheckpointProbe {
     private record Session(LoomRegionCheckpoint.Capture capture, LoomCheckpointFixture fixture) {
     }
 
-    private static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
+    static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
         return level.chunkScheduler.schedule(region, () -> {
             LoomWriteFence.releaseProbeGate();
             int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);

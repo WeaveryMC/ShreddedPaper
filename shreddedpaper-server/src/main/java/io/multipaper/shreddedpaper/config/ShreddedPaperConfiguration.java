@@ -34,6 +34,8 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean tickProbeEnabled = false;
         @Comment("Isolated Region checkpoint experiment. Never enable on an existing world.")
         public boolean checkpointProbeEnabled = false;
+        @Comment("Two-JVM ordered checkpoint handoff experiment. Never enable on an existing world.")
+        public boolean migrationProbeEnabled = false;
         public String checkpointDirectory = "loom-checkpoints";
         public String nodeId = "";
         public String sidecarAddress = "127.0.0.1:50051";

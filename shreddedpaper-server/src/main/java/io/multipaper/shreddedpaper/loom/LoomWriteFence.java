@@ -13,6 +13,7 @@ public final class LoomWriteFence {
     private static final LoomEpochTable EPOCHS = new LoomEpochTable();
     private static final AtomicLong DISCARDED_WRITES = new AtomicLong();
     private static volatile CommitGate probeGate;
+    private static volatile CommitAuthorizer commitAuthorizer;
 
     private LoomWriteFence() {
     }
@@ -30,6 +31,20 @@ public final class LoomWriteFence {
         awaitProbeGate(chunkX, chunkZ);
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
         EPOCHS.require(WorldUtil.getWorldName(world), region.x, region.z, epoch);
+        CommitAuthorizer authorizer = commitAuthorizer;
+        if (authorizer != null) {
+            authorizer.authorize(WorldUtil.getWorldName(world), chunkX, chunkZ, epoch);
+        }
+    }
+
+    /** Enabled only by the explicit two-JVM migration probe. */
+    public static void configureCommitAuthorizer(CommitAuthorizer authorizer) {
+        commitAuthorizer = authorizer;
+    }
+
+    @FunctionalInterface
+    public interface CommitAuthorizer {
+        void authorize(String world, int chunkX, int chunkZ, long epoch);
     }
 
     public static void discarded() {
@@ -79,6 +94,7 @@ public final class LoomWriteFence {
         EPOCHS.clear();
         releaseProbeGate();
         probeGate = null;
+        commitAuthorizer = null;
     }
 
     public record CommitGate(int chunkX, int chunkZ, CountDownLatch entered, CountDownLatch release) {

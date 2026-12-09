@@ -52,6 +52,7 @@ public class ShreddedPaperTickThread extends TickThread {
         if (runtime != null) {
             runtime.close();
         }
+        io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();
         executor.shutdown();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);
