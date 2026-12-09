@@ -15,8 +15,13 @@
 #   LOOM_MIGRATION_COMMIT_PROBE {json}   current real commit-boundary rejection after authority
 #                                        loss: commit_outcome=AUTHORIZATION_FAILED,
 #                                        marker_absent=true, stale_metric_unchanged=true,
-#                                        authorization_failures>=1
+#                                        authorization_failures>=1, authorization_status is
+#                                        present, and authorization_lease_expired=false. A
+#                                        natural "region lease expired" result is rejected.
 #   LOOM_MIGRATION_COMMIT_REJECTED ...   planned/alternate rejection token accepted as well
+#   LOOM_MIGRATION_STALE_PROBE {json}    real current-local-epoch Moonrise write rejected at
+#                                        the stale fence: commit_outcome=STALE_DISCARDED,
+#                                        marker_absent=true, stale_writes_discarded>=1
 #
 # This is an integration harness only. It never touches an existing world, EasyTier,
 # or host network configuration: all servers use disposable directories, loopback
@@ -33,7 +38,9 @@ the target (node-b) accepts/restores it, the source completes the handoff, and a
 real commit probe must be rejected after the shared authority is stopped. The
 commit phase accepts either LOOM_MIGRATION_COMMIT_PROBE with
 commit_outcome=AUTHORIZATION_FAILED and marker_absent=true (current probe) or
-the planned LOOM_MIGRATION_COMMIT_REJECTED token.
+the planned LOOM_MIGRATION_COMMIT_REJECTED token, but rejects a natural Region
+lease expiry as proof of authority loss. A separate commit-stale probe proves
+the real stale-write fence on the stopped source and on the retired source.
 
 Options:
   --corrupt-checkpoint      Run the negative path instead: corrupt the source
@@ -47,7 +54,7 @@ Environment:
   LOOM_MIGRATION_CORRUPT_CHECKPOINT=1   Same as --corrupt-checkpoint.
   CORRUPT_CHECKPOINT=1                  Lower-precedence alias for the above.
   KEEP_TMP=1|0                          Same as --keep-tmp / --no-keep-tmp.
-                                        Default: preserve only on failure.
+                                        Default: always remove the temporary directory.
   JAVA, GO, PYTHON                      Tool overrides (java / go / python3).
   LOOM_MIGRATION_STARTUP_TIMEOUT        Per-server startup timeout in seconds (300).
   LOOM_MIGRATION_READY_TIMEOUT          Coordinator/sidecar readiness timeout (60).
@@ -55,9 +62,9 @@ Environment:
   LOOM_MIGRATION_FAILURE_TIMEOUT        Negative-outcome/reason timeout (90).
   LOOM_MIGRATION_SHUTDOWN_TIMEOUT       Graceful server shutdown timeout (60).
 
-The temporary directory is printed at startup. It is removed on success and
-preserved on failure (override with KEEP_TMP). All JSON and log processing uses
-`python -I` with file paths passed as arguments.
+The temporary directory is printed at startup and removed on both success and
+failure by default. Preserve it only with an explicit --keep-tmp / KEEP_TMP=1.
+All JSON and log processing uses `python -I` with file paths passed as arguments.
 USAGE
 }
 
@@ -96,7 +103,7 @@ canonical() {
 
 POSITIONAL=()
 CORRUPT=${LOOM_MIGRATION_CORRUPT_CHECKPOINT:-${CORRUPT_CHECKPOINT:-0}}
-KEEP_TMP=${KEEP_TMP:-auto}
+KEEP_TMP=${KEEP_TMP:-0}
 for argument in "$@"; do
   case "$argument" in
     --corrupt-checkpoint) CORRUPT=1 ;;
@@ -400,6 +407,32 @@ write_match_line() {
   printf '%s\n' "$MATCH_LINE" > "$1"
 }
 
+assert_stale_probe() {
+  local fd=$1 pid=$2 file=$3 label=$4 expected_epoch=$5 match_file=$6 json_file=$7 cursor
+  cursor=$(cursor_of "$file")
+  if ! send_command "$fd" "$pid" \
+    "loom-migration-probe commit-stale $REGION_X $REGION_Z" "$label"; then
+    return 1
+  fi
+  if ! wait_event "$file" "$cursor" "$COMMAND_TIMEOUT" "$label" "$pid" \
+    --ok LOOM_MIGRATION_STALE_PROBE \
+    --bad 'LOOM_MIGRATION_PROBE failed' \
+    --bad LOOM_MIGRATION_COMMITTED \
+    --bad LOOM_MIGRATION_AUTHORIZED; then
+    return 1
+  fi
+  write_match_line "$match_file"
+  extract_json "$match_file" LOOM_MIGRATION_STALE_PROBE "$json_file"
+  "$PYTHON" -I "$PY_DIR/verify.py" stale-probe \
+    "$json_file" "$expected_epoch" "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
+  sleep 0.5
+  if ! assert_no_tokens "$file" "$cursor" "$label" \
+    'LOOM_MIGRATION_PROBE failed' LOOM_MIGRATION_COMMITTED LOOM_MIGRATION_AUTHORIZED \
+    LOOM_MIGRATION_RESTORED LOOM_MIGRATION_COMPLETE; then
+    return 1
+  fi
+}
+
 extract_json() {
   local line_file=$1 token=$2 output=$3
   "$PYTHON" -I "$PY_DIR/extract_json.py" "$line_file" "$token" > "$output"
@@ -518,7 +551,9 @@ loom:
   migration-probe-enabled: true
   node-id: node-$node
   sidecar-address: $grpc
-  lease-duration-millis: 10000
+  # Long enough that the ordered accept/complete assertions cannot race a natural
+  # target-lease expiry; the real commit probe still fails only on authority loss.
+  lease-duration-millis: 30000
   rpc-timeout-millis: 3000
 YAML
 }
@@ -635,7 +670,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 def usage():
     print(
         "usage: verify.py <prepared|restored|complete|authorized|store|receipt|"
-        "corrupt|commit-outage|get|first> ...",
+        "corrupt|commit-outage|stale-probe|get|first> ...",
         file=sys.stderr,
     )
     return 2
@@ -976,6 +1011,7 @@ def command_commit_outage(args):
     z = parse_int(args[5], "region z")
     rejection = "LOOM_MIGRATION_COMMIT_REJECTED"
     probe = "LOOM_MIGRATION_COMMIT_PROBE"
+    lease_expired = "region lease expired"
     forbidden = (
         "LOOM_MIGRATION_PROBE failed",
         "LOOM_MIGRATION_COMMITTED",
@@ -986,6 +1022,9 @@ def command_commit_outage(args):
     accepted = []
     for record in read_records(path, start):
         cleaned = ANSI.sub("", record)
+        if lease_expired in cleaned.lower():
+            fail("commit outage was caused by a natural Region lease expiry, not lost authority: "
+                 + cleaned.strip())
         if rejection in cleaned:
             accepted.append("REJECTED")
         elif probe in cleaned:
@@ -1009,11 +1048,21 @@ def command_commit_outage(args):
             failures = payload.get("authorization_failures")
             if isinstance(failures, bool) or not isinstance(failures, int) or failures < 1:
                 fail("commit probe must report at least one authorization failure")
+            status = payload.get("authorization_status")
+            if not isinstance(status, str) or not status.strip():
+                fail("commit probe must report the authorization failure status")
+            detail = payload.get("authorization_detail")
+            if not isinstance(detail, str):
+                fail("commit probe must report the authorization failure detail")
+            if "lease expired" in detail.lower():
+                fail("commit probe authorization failed because the Region lease expired naturally")
+            if payload.get("authorization_lease_expired") is not False:
+                fail("commit probe must prove the failure was not a natural Region lease expiry")
             if payload.get("epoch") != expected_epoch:
                 fail("commit probe epoch does not match the prepared plan epoch")
             if payload.get("world") != world or payload.get("region_x") != x or payload.get("region_z") != z:
                 fail("commit probe region does not match the prepared Region")
-            accepted.append("AUTHORIZATION_FAILED")
+            accepted.append("AUTHORIZATION_FAILED/" + status)
         elif "LOOM_MIGRATION_COMMIT" in cleaned:
             fail("unexpected commit outcome: " + cleaned.strip())
         for token in forbidden:
@@ -1022,6 +1071,32 @@ def command_commit_outage(args):
     if not accepted:
         fail("missing " + rejection + " or " + probe + " after the outage cursor")
     print(json.dumps({"commit_outcomes": accepted, "log": path}, sort_keys=True))
+
+
+def command_stale_probe(args):
+    expect(args, 5)
+    path = args[0]
+    expected_epoch = parse_int(args[1], "expected stale epoch")
+    world = args[2]
+    x = parse_int(args[3], "region x")
+    z = parse_int(args[4], "region z")
+    data = load_json(path)
+    if int_field(data, "epoch", 1) != expected_epoch:
+        fail("stale probe epoch does not match the retired local epoch")
+    if string_field(data, "commit_outcome") != "STALE_DISCARDED":
+        fail("stale probe outcome must be STALE_DISCARDED")
+    if data.get("marker_absent") is not True:
+        fail("stale probe must prove the write marker is absent")
+    if int_field(data, "stale_writes_discarded", 1) < 1:
+        fail("stale probe must report at least one discarded write")
+    check_region_fields(data, world, x, z)
+    int_field(data, "chunk_x", -2147483648)
+    int_field(data, "chunk_z", -2147483648)
+    print(json.dumps({
+        "epoch": expected_epoch,
+        "commit_outcome": data["commit_outcome"],
+        "stale_writes_discarded": data["stale_writes_discarded"],
+    }, sort_keys=True))
 
 
 def command_get(args):
@@ -1055,6 +1130,7 @@ COMMANDS = {
     "receipt": command_receipt,
     "corrupt": command_corrupt,
     "commit-outage": command_commit_outage,
+    "stale-probe": command_stale_probe,
     "get": command_get,
     "first": command_first,
 }
@@ -1196,10 +1272,10 @@ fi
 # ---------------------------------------------------------------------------
 if (( CORRUPT == 1 )); then
   printf 'corruption mode enabled\n'
-  section "1/7 preparing the source Region"
+  section "1/8 preparing the source Region"
 else
   printf 'normal mode\n'
-  section "1/8 preparing the source Region"
+  section "1/9 preparing the source Region"
 fi
 
 CURSOR_A=$(cursor_of "$LOG_A")
@@ -1246,13 +1322,13 @@ if (( CORRUPT == 1 )); then
   CORRUPT_CURSOR_A=$(cursor_of "$LOG_A")
   CORRUPT_CURSOR_B=$(cursor_of "$LOG_B")
 
-  section "2/7 corrupting the source checkpoint payload"
+  section "2/8 corrupting the source checkpoint payload"
   "$PYTHON" -I "$PY_DIR/verify.py" corrupt "$PAYLOAD_A"
   "$PYTHON" -I "$PY_DIR/verify.py" store \
     "$META_A" "$PAYLOAD_A" "$CHECKPOINT_ID" "$PREV_EPOCH" "$NODE_A" "$NODE_B" 0 \
     "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
 
-  section "3/7 target accept must fail on the corrupted payload"
+  section "3/8 target accept must fail on the corrupted payload"
   CURSOR_B=$(cursor_of "$LOG_B")
   if ! send_command 4 "$PID_SERVER_B" \
     "loom-migration-probe accept $REGION_X $REGION_Z $PREPARED_SOURCE $PREPARED_SOURCE_ADDRESS $CHECKPOINT_ID $PREPARED_EPOCH $DRAIN_UNTIL_MS" \
@@ -1280,7 +1356,7 @@ if (( CORRUPT == 1 )); then
     die "target wrote a receipt for the corrupted checkpoint"
   fi
 
-  section "4/7 source complete must fail without a target receipt"
+  section "4/8 source complete must fail without a target receipt"
   CURSOR_A=$(cursor_of "$LOG_A")
   if ! send_command 3 "$PID_SERVER_A" \
     "loom-migration-probe complete $REGION_X $REGION_Z" "corrupt complete"; then
@@ -1307,10 +1383,10 @@ if (( CORRUPT == 1 )); then
     die "target checkpoint exists after the corrupted handoff"
   fi
 
-  section "5/7 source must not resume writes"
+  section "5/8 source must not resume writes"
   CURSOR_A=$(cursor_of "$LOG_A")
   if ! send_command 3 "$PID_SERVER_A" \
-    "loom-migration-probe authorize $REGION_X $REGION_Z $PREPARED_EPOCH" "source resumption check"; then
+    "loom-migration-probe authorize $REGION_X $REGION_Z $PREV_EPOCH" "source resumption check"; then
     exit 1
   fi
   if ! wait_event "$LOG_A" "$CURSOR_A" "$COMMAND_TIMEOUT" "source resumption check" "$PID_SERVER_A" \
@@ -1323,11 +1399,20 @@ if (( CORRUPT == 1 )); then
     exit 1
   fi
   if ! wait_for_text "$LOG_A" "$CURSOR_A" "$FAILURE_TIMEOUT" "source resumption rejection reason" \
-    'not the authoritative' 'ErrNotOwner'; then
+    'not the authoritative' 'ErrNotOwner' 'epoch is stale' 'FAILED_PRECONDITION'; then
     exit 1
   fi
 
-  section "6/7 checking that no completion or write success escaped"
+  section "6/8 real stale write fence on the stopped source"
+  if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "source stale commit" "$PREV_EPOCH" \
+    "$WORK/match-stale-source.txt" "$WORK/stale-source.json"; then
+    exit 1
+  fi
+  if ! kill -0 "$PID_SERVER_A" 2>/dev/null; then
+    die "source server exited during the stale commit probe"
+  fi
+
+  section "7/8 checking that no completion or write success escaped"
   if ! assert_no_tokens "$LOG_A" "$CORRUPT_CURSOR_A" "corrupted handoff" \
     LOOM_MIGRATION_RESTORED LOOM_MIGRATION_COMPLETE LOOM_MIGRATION_AUTHORIZED LOOM_MIGRATION_COMMITTED; then
     exit 1
@@ -1337,11 +1422,11 @@ if (( CORRUPT == 1 )); then
     exit 1
   fi
 
-  section "7/7 result"
+  section "8/8 result"
   printf 'Corrupted-checkpoint handoff rejected as expected.\n'
   printf '  checkpoint=%s prepared_epoch=%s checkpoint_epoch=%s\n' \
     "$CHECKPOINT_ID" "$PREPARED_EPOCH" "$PREV_EPOCH"
-  grep -nE 'LOOM_MIGRATION_(PREPARED|PROBE failed)|LOOM_MIGRATION_(RESTORED|COMPLETE|AUTHORIZED|COMMITTED|COMMIT_REJECTED)' \
+  grep -nE 'LOOM_MIGRATION_(PREPARED|PROBE failed)|LOOM_MIGRATION_(RESTORED|COMPLETE|AUTHORIZED|COMMITTED|COMMIT_REJECTED|STALE_PROBE)' \
     "$LOG_A" "$LOG_B" || true
   exit 0
 fi
@@ -1349,7 +1434,7 @@ fi
 # ---------------------------------------------------------------------------
 # Normal ordered handoff, including a premature complete and the outage probe.
 # ---------------------------------------------------------------------------
-section "2/8 premature source complete before accept must fail"
+section "2/9 premature source complete before accept must fail"
 CURSOR_A=$(cursor_of "$LOG_A")
 if ! send_command 3 "$PID_SERVER_A" \
   "loom-migration-probe complete $REGION_X $REGION_Z" "premature complete"; then
@@ -1372,7 +1457,7 @@ if [[ -e "$STORE_A/$CHECKPOINT_ID/receipt.json" ]]; then
   die "premature complete created a source receipt"
 fi
 
-section "3/8 target accept and restore"
+section "3/9 target accept and restore"
 CURSOR_B=$(cursor_of "$LOG_B")
 if ! send_command 4 "$PID_SERVER_B" \
   "loom-migration-probe accept $REGION_X $REGION_Z $PREPARED_SOURCE $PREPARED_SOURCE_ADDRESS $CHECKPOINT_ID $PREPARED_EPOCH $DRAIN_UNTIL_MS" \
@@ -1404,7 +1489,7 @@ CHECKSUM_B=$(json_get "$META_B" checksum)
   "$STORE_B/$CHECKPOINT_ID/receipt.json" "$CHECKPOINT_ID" "$NODE_A" "$NODE_B" \
   "$PREV_EPOCH" "$CHECKSUM_A" "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
 
-section "4/8 source complete transfers ownership"
+section "4/9 source complete transfers ownership"
 CURSOR_A=$(cursor_of "$LOG_A")
 if ! send_command 3 "$PID_SERVER_A" \
   "loom-migration-probe complete $REGION_X $REGION_Z" "complete"; then
@@ -1420,7 +1505,16 @@ extract_json "$WORK/match-complete.txt" LOOM_MIGRATION_COMPLETE "$WORK/complete.
 "$PYTHON" -I "$PY_DIR/verify.py" complete \
   "$WORK/complete.json" "$PREPARED_EPOCH" "$PREPARED_TARGET" "$REGION_X" "$REGION_Z" "$PREPARED_WORLD"
 
-section "5/8 target still owns the completed epoch"
+section "5/9 retired source write must be rejected at the real fence"
+if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "retired source stale commit" "$PREV_EPOCH" \
+  "$WORK/match-stale-retired.txt" "$WORK/stale-retired.json"; then
+  exit 1
+fi
+if ! kill -0 "$PID_SERVER_A" 2>/dev/null; then
+  die "retired source server exited during the stale commit probe"
+fi
+
+section "6/9 target still owns the completed epoch"
 CURSOR_B=$(cursor_of "$LOG_B")
 if ! send_command 4 "$PID_SERVER_B" \
   "loom-migration-probe authorize $REGION_X $REGION_Z $PREPARED_EPOCH" "authorize"; then
@@ -1436,7 +1530,7 @@ extract_json "$WORK/match-authorized.txt" LOOM_MIGRATION_AUTHORIZED "$WORK/autho
 "$PYTHON" -I "$PY_DIR/verify.py" authorized \
   "$WORK/authorized.json" "$PREPARED_EPOCH" "$PREPARED_TARGET" "$REGION_X" "$REGION_Z" "$PREPARED_WORLD"
 
-section "6/8 stopping the shared authority"
+section "7/9 stopping the shared authority"
 if ! kill -0 "$PID_SERVER_A" 2>/dev/null || ! kill -0 "$PID_SERVER_B" 2>/dev/null; then
   die "a Minecraft server exited before the outage test"
 fi
@@ -1446,7 +1540,7 @@ fi
 stop_coordinator
 sleep 1
 
-section "7/8 real commit probe must be rejected without a write success"
+section "8/9 real commit probe must be rejected without a write success"
 CURSOR_B=$(cursor_of "$LOG_B")
 if ! send_command 4 "$PID_SERVER_B" \
   "loom-migration-probe commit $REGION_X $REGION_Z" "commit outage"; then
@@ -1470,9 +1564,9 @@ if ! kill -0 "$PID_SIDECAR_B" 2>/dev/null; then
   die "target sidecar exited during the commit outage check"
 fi
 
-section "8/8 result"
+section "9/9 result"
 printf 'Two-JVM ordered checkpoint handoff passed with disposable worlds.\n'
 printf '  checkpoint=%s prepared_epoch=%s checkpoint_epoch=%s owner=%s\n' \
   "$CHECKPOINT_ID" "$PREPARED_EPOCH" "$PREV_EPOCH" "$PREPARED_TARGET"
-grep -nE 'LOOM_MIGRATION_(PREPARED|RESTORED|COMPLETE|AUTHORIZED|COMMIT_REJECTED|COMMIT_PROBE)' \
+grep -nE 'LOOM_MIGRATION_(PREPARED|RESTORED|COMPLETE|AUTHORIZED|COMMIT_REJECTED|COMMIT_PROBE|STALE_PROBE)' \
   "$LOG_A" "$LOG_B" || true

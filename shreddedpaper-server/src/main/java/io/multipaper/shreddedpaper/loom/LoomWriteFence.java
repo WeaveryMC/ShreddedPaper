@@ -121,12 +121,13 @@ public final class LoomWriteFence {
                             "shared authority rejected stale write epoch " + epoch + ": " + exception.getStatus());
                 }
                 throw new AuthorizationFailureException(
-                        "shared authority could not authorize write epoch " + epoch + ": " + exception.getStatus(), exception);
+                        "shared authority could not authorize write epoch " + epoch + ": " + exception.getStatus(),
+                        exception, exception.getStatus().getCode().name());
             } catch (LoomEpochTable.StaleWriteException | AuthorizationFailureException exception) {
                 throw exception;
             } catch (RuntimeException exception) {
                 throw new AuthorizationFailureException(
-                        "malformed shared authority response for write epoch " + epoch, exception);
+                        "malformed shared authority response for write epoch " + epoch, exception, "LOCAL");
             }
             return gate;
         } catch (LoomEpochTable.StaleWriteException exception) {
@@ -135,12 +136,14 @@ public final class LoomWriteFence {
             throw exception;
         } catch (AuthorizationFailureException exception) {
             AUTHORIZATION_FAILURES.incrementAndGet();
-            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED);
+            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, exception.status(), exception.getMessage());
             throw exception;
         } catch (RuntimeException exception) {
             AUTHORIZATION_FAILURES.incrementAndGet();
-            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED);
-            throw new AuthorizationFailureException("write authorization failed for epoch " + epoch, exception);
+            AuthorizationFailureException failure = new AuthorizationFailureException(
+                    "write authorization failed for epoch " + epoch, exception, "LOCAL");
+            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, failure.status(), failure.getMessage());
+            throw failure;
         }
     }
 
@@ -174,11 +177,18 @@ public final class LoomWriteFence {
         return gate;
     }
 
-    /** Releases a blocked gated write and atomically disarms the gate. */
+    /**
+     * Releases a blocked gated write and atomically disarms the unclaimed gate.
+     *
+     * <p>A claimed gate is left for its write to settle so the caller observes the actual
+     * commit outcome. An unclaimed gate can never be observed any more, so its outcome is
+     * completed exceptionally exactly once instead of stranding a waiter.</p>
+     */
     public static void releaseProbeGate() {
         CommitGate gate = PROBE_GATE.getAndSet(null);
         if (gate != null) {
             gate.release();
+            gate.abandonIfUnclaimed("checkpoint commit gate was released before its write was observed");
         }
     }
 
@@ -187,41 +197,52 @@ public final class LoomWriteFence {
         if (gate == null) {
             return;
         }
-        if (PROBE_GATE.compareAndSet(gate, null)) {
-            gate.release();
-            gate.outcome().completeExceptionally(new IllegalStateException("checkpoint commit gate was abandoned"));
-        }
+        // The CAS may race with releaseProbeGate(); the gate's own state makes exact-once
+        // settlement safe in either order.
+        PROBE_GATE.compareAndSet(gate, null);
+        gate.release();
+        gate.abandonIfUnclaimed("checkpoint commit gate was abandoned");
     }
 
     private static CommitGate awaitProbeGate(String worldName, int chunkX, int chunkZ, long epoch) {
         CommitGate gate = PROBE_GATE.get();
-        if (gate == null || !gate.matches(worldName, chunkX, chunkZ, epoch)) {
+        if (gate == null || !gate.matches(worldName, chunkX, chunkZ, epoch) || !gate.claim()) {
             return null;
         }
         gate.entered().countDown();
         try {
             if (!gate.releaseLatch().await(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 AUTHORIZATION_FAILURES.incrementAndGet();
-                finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED);
+                finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, "GATE_TIMEOUT",
+                        "timed out waiting for the checkpoint commit gate");
                 throw new AuthorizationFailureException("timed out waiting for the checkpoint commit gate");
             }
             return gate;
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             AUTHORIZATION_FAILURES.incrementAndGet();
-            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED);
+            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, "GATE_INTERRUPTED",
+                    "interrupted at the checkpoint commit gate");
             throw new AuthorizationFailureException("interrupted at the checkpoint commit gate", exception);
         }
     }
 
     private static void finishProbeGate(CommitGate gate, CommitOutcome outcome) {
+        finishProbeGate(gate, outcome, null, null);
+    }
+
+    private static void finishProbeGate(CommitGate gate, CommitOutcome outcome, String failureStatus,
+                                        String failureDetail) {
         if (gate == null) {
             return;
         }
-        // The write keeps its own gate reference, so completing the outcome is safe even when
+        // The write keeps its own gate reference, so settling the outcome is safe even when
         // releaseProbeGate() already disarmed the shared slot.
+        if (failureStatus != null) {
+            gate.recordAuthorizationFailure(failureStatus, failureDetail);
+        }
         PROBE_GATE.compareAndSet(gate, null);
-        gate.outcome().complete(outcome);
+        gate.settle(outcome);
     }
 
     public static void clear() {
@@ -230,7 +251,7 @@ public final class LoomWriteFence {
         CommitGate gate = PROBE_GATE.getAndSet(null);
         if (gate != null) {
             gate.release();
-            gate.outcome().completeExceptionally(new IllegalStateException("checkpoint commit gate was cleared"));
+            gate.abandonIfUnclaimed("checkpoint commit gate was cleared");
         }
     }
 
@@ -248,6 +269,12 @@ public final class LoomWriteFence {
 
     /** A single-use gate matched on world, chunk and captured epoch. */
     public static final class CommitGate {
+        private enum State {
+            AVAILABLE,
+            CLAIMED,
+            SETTLED
+        }
+
         private final String world;
         private final int chunkX;
         private final int chunkZ;
@@ -255,6 +282,8 @@ public final class LoomWriteFence {
         private final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
         private final CompletableFuture<CommitOutcome> outcome = new CompletableFuture<>();
+        private final AtomicReference<State> state = new AtomicReference<>(State.AVAILABLE);
+        private final AtomicReference<AuthorizationFailure> authorizationFailure = new AtomicReference<>();
 
         private CommitGate(String world, int chunkX, int chunkZ, long epoch) {
             this.world = world;
@@ -312,19 +341,79 @@ public final class LoomWriteFence {
             }
         }
 
+        /** The first non-stale failure observed for this gate, if any. */
+        public AuthorizationFailure authorizationFailure() {
+            return this.authorizationFailure.get();
+        }
+
         private boolean matches(String world, int chunkX, int chunkZ, long epoch) {
             return this.world.equals(world) && this.chunkX == chunkX && this.chunkZ == chunkZ && this.epoch == epoch;
+        }
+
+        private boolean claim() {
+            return this.state.compareAndSet(State.AVAILABLE, State.CLAIMED);
+        }
+
+        private void recordAuthorizationFailure(String status, String detail) {
+            this.authorizationFailure.compareAndSet(null, new AuthorizationFailure(status, detail));
+        }
+
+        /**
+         * Settles an unclaimed gate as abandoned. A claimed gate is left alone because its write
+         * owns the outcome and will settle it at the real commit boundary.
+         */
+        private void abandonIfUnclaimed(String reason) {
+            if (this.state.compareAndSet(State.AVAILABLE, State.SETTLED)) {
+                this.outcome.completeExceptionally(new IllegalStateException(reason));
+            }
+        }
+
+        private void settle(CommitOutcome result) {
+            State previous = this.state.getAndSet(State.SETTLED);
+            if (previous != State.SETTLED) {
+                this.outcome.complete(result);
+            }
+        }
+    }
+
+    /** The observed authorization failure attached to a gated write outcome. */
+    public record AuthorizationFailure(String status, String detail) {
+        public AuthorizationFailure {
+            if (status == null || status.isBlank()) {
+                throw new IllegalArgumentException("authorization failure status is required");
+            }
+            detail = detail == null ? "" : detail;
+        }
+
+        /** True only when the authority reported a naturally expired Region lease. */
+        public boolean leaseExpired() {
+            return this.detail.toLowerCase(java.util.Locale.ROOT).contains("lease expired");
         }
     }
 
     /** Non-stale authorization failure. The write must not be treated as discarded stale data. */
     public static final class AuthorizationFailureException extends IllegalStateException {
+        private final String status;
+
         public AuthorizationFailureException(String message) {
-            super(message);
+            this(message, null, "LOCAL");
         }
 
         public AuthorizationFailureException(String message, Throwable cause) {
+            this(message, cause, "LOCAL");
+        }
+
+        public AuthorizationFailureException(String message, Throwable cause, String status) {
             super(message, cause);
+            if (status == null || status.isBlank()) {
+                throw new IllegalArgumentException("authorization failure status is required");
+            }
+            this.status = status;
+        }
+
+        /** gRPC status code name, or a local marker such as LOCAL/GATE_TIMEOUT. */
+        public String status() {
+            return this.status;
         }
     }
 

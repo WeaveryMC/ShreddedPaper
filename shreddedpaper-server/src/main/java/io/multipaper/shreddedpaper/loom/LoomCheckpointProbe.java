@@ -24,6 +24,8 @@ import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -32,6 +34,16 @@ public final class LoomCheckpointProbe {
     static final String PROBE_MARKER_TAG = "LoomProbeMarker";
     private static final long PROBE_TIMEOUT_SECONDS = 30L;
     private static final long MAX_READ_BYTES = 256L * 1024L * 1024L;
+    /**
+     * Completes Region-scheduled futures from a daemon thread. Completing them on the Region
+     * scheduler thread would run dependent network calls and gate waits while the Region lock
+     * is still held.
+     */
+    private static final Executor COMPLETION_EXECUTOR = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "LoomCheckpointProbe-completion");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private LoomCheckpointProbe() {
     }
@@ -204,16 +216,55 @@ public final class LoomCheckpointProbe {
         }
     }
 
+    /**
+     * Runs the action on the Region scheduler and completes the returned future on a separate
+     * thread afterwards, including for exceptional completion. Callers may therefore perform
+     * blocking RPCs or probe gate waits in dependent stages without holding the Region lock.
+     */
     static <T> CompletableFuture<T> scheduleCall(ServerLevel level, RegionPos region, Supplier<T> action) {
         CompletableFuture<T> result = new CompletableFuture<>();
-        level.chunkScheduler.schedule(region, () -> {
-            try {
-                result.complete(action.get());
-            } catch (Throwable throwable) {
-                result.completeExceptionally(throwable);
-            }
-        });
+        try {
+            level.chunkScheduler.schedule(region, () -> {
+                T value = null;
+                Throwable failure = null;
+                try {
+                    value = action.get();
+                } catch (Throwable throwable) {
+                    failure = throwable;
+                }
+                completeOffRegion(result, value, failure);
+            });
+        } catch (Throwable throwable) {
+            completeOffRegion(result, null, throwable);
+        }
         return result;
+    }
+
+    private static <T> void completeOffRegion(CompletableFuture<T> result, T value, Throwable failure) {
+        T completedValue = value;
+        Throwable completedFailure = failure;
+        Runnable completion = () -> {
+            if (completedFailure != null) {
+                result.completeExceptionally(completedFailure);
+            } else {
+                result.complete(completedValue);
+            }
+        };
+        try {
+            COMPLETION_EXECUTOR.execute(completion);
+        } catch (Throwable rejection) {
+            // The dedicated executor is never shut down, but never fall back to completing on
+            // the Region scheduler thread if it is unexpectedly unavailable.
+            Thread fallback = new Thread(completion, "LoomCheckpointProbe-completion-fallback");
+            fallback.setDaemon(true);
+            try {
+                fallback.start();
+            } catch (Throwable fatal) {
+                rejection.addSuppressed(fatal);
+                // No thread can be started at all; fail the future instead of stranding it.
+                result.completeExceptionally(rejection);
+            }
+        }
     }
 
     static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
@@ -243,7 +294,7 @@ public final class LoomCheckpointProbe {
     }
 
     static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
-        return level.chunkScheduler.schedule(region, () -> {
+        return scheduleCall(level, region, () -> {
             LoomWriteFence.releaseProbeGate();
             int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
             ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
@@ -253,6 +304,7 @@ public final class LoomCheckpointProbe {
                 }
             }
             manager.processTicketUpdates();
+            return null;
         });
     }
 
