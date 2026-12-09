@@ -21,6 +21,7 @@ dependencies {
     implementation("io.grpc:grpc-netty-shaded:1.75.0")
     implementation("io.grpc:grpc-protobuf:1.75.0")
     implementation("io.grpc:grpc-stub:1.75.0")
+    implementation("com.google.protobuf:protobuf-java:3.25.8")
     compileOnly("javax.annotation:javax.annotation-api:1.3.2")
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
