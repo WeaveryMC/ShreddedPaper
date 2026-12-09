@@ -18,6 +18,7 @@ import mc.weavery.loom.region.v1.Transfer;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -73,7 +74,7 @@ public final class LoomMigrationProbe {
                 .thenCompose(captured -> CompletableFuture.supplyAsync(() -> {
                     Transfer plan = control.prepareTransfer(regionId, captured.lease().epoch(), target);
                     CheckpointMetadata checkpoint = checkpoints.putCheckpoint(regionId, captured.lease().epoch(), target,
-                            LoomRegionCheckpoint.encode(captured.capture()));
+                            encodeCheckpoint(captured.capture()));
                     return new Prepared(control, plan, checkpoint, captured.capture(), regionId, sourceAddress);
                 }))
                 .thenCompose(prepared -> {
@@ -168,7 +169,7 @@ public final class LoomMigrationProbe {
                                 LoomWriteFence.activate(level, region, accepted.plan().getEpoch());
                                 accepted.leaseKeeper().requireHealthy();
                                 LoomRegionCheckpoint.Capture capture =
-                                        LoomRegionCheckpoint.read(accepted.payload().getPayload().toByteArray());
+                                        readCheckpoint(accepted.payload().getPayload().toByteArray());
                                 LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, capture,
                                         ticket, accepted.plan().getEpoch(), null);
                                 if (restored.epoch() != accepted.plan().getEpoch()) {
@@ -570,6 +571,22 @@ public final class LoomMigrationProbe {
 
     private static String key(ServerLevel level, RegionPos region) {
         return WorldUtil.getWorldName(level) + ":" + region.x + ":" + region.z;
+    }
+
+    private static byte[] encodeCheckpoint(LoomRegionCheckpoint.Capture capture) {
+        try {
+            return LoomRegionCheckpoint.encode(capture);
+        } catch (IOException exception) {
+            throw new CompletionException(exception);
+        }
+    }
+
+    private static LoomRegionCheckpoint.Capture readCheckpoint(byte[] payload) {
+        try {
+            return LoomRegionCheckpoint.read(payload);
+        } catch (IOException exception) {
+            throw new CompletionException(exception);
+        }
     }
 
     private static LoomRegionCheckpoint.Capture captureFor(Prepared prepared) {
