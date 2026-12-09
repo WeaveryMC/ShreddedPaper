@@ -1,6 +1,7 @@
 package io.multipaper.shreddedpaper.loom;
 
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
+import com.mojang.logging.LogUtils;
 import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
 import io.multipaper.shreddedpaper.region.RegionPos;
@@ -14,6 +15,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
+import org.slf4j.Logger;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -30,6 +32,7 @@ import java.util.TreeMap;
 
 /** Explicit checkpoint probe for a fully loaded Region; never a live-world migration. */
 public final class LoomRegionCheckpoint {
+    private static final Logger LOGGER = LogUtils.getLogger();
     private static final int FORMAT = 1;
     private static final long MAX_CHECKPOINT_BYTES = 256L * 1024L * 1024L;
 
@@ -96,6 +99,8 @@ public final class LoomRegionCheckpoint {
             CompoundTag actualChunk = stableChunkNbt(SerializableChunkData.copyOf(level, chunk).write());
             CompoundTag expectedChunk = stableChunkNbt(entry.getCompound("Chunk").orElseThrow());
             if (!actualChunk.equals(expectedChunk)) {
+                LOGGER.warn("LOOM_CHECKPOINT_CHUNK_DIFFERENCE chunk={},{} difference={}", x, z,
+                        firstDifference(expectedChunk, actualChunk, ""));
                 throw new IllegalStateException("restored chunk NBT differs at " + x + "," + z);
             }
             CompoundTag actualEntities = holder.getEntityChunk() == null ? null : holder.getEntityChunk().save();
@@ -108,6 +113,42 @@ public final class LoomRegionCheckpoint {
                 throw new IllegalStateException("restored POI NBT differs at " + x + "," + z);
             }
         }
+    }
+
+    private static String firstDifference(Tag expected, Tag actual, String path) {
+        if (java.util.Objects.equals(expected, actual)) {
+            return "none";
+        }
+        if (expected instanceof CompoundTag expectedCompound && actual instanceof CompoundTag actualCompound) {
+            java.util.Set<String> keys = new java.util.TreeSet<>(expectedCompound.keySet());
+            keys.addAll(actualCompound.keySet());
+            for (String key : keys) {
+                Tag expectedValue = expectedCompound.get(key);
+                Tag actualValue = actualCompound.get(key);
+                if (expectedValue == null || actualValue == null) {
+                    return path + "/" + key + " presence differs";
+                }
+                String difference = firstDifference(expectedValue, actualValue, path + "/" + key);
+                if (!difference.equals("none")) {
+                    return difference;
+                }
+            }
+        }
+        if (expected instanceof ListTag expectedList && actual instanceof ListTag actualList) {
+            if (expectedList.size() != actualList.size()) {
+                return path + " list size " + expectedList.size() + " != " + actualList.size();
+            }
+            for (int i = 0; i < expectedList.size(); i++) {
+                String difference = firstDifference(expectedList.get(i), actualList.get(i), path + "[" + i + "]");
+                if (!difference.equals("none")) {
+                    return difference;
+                }
+            }
+        }
+        String expectedText = expected.toString();
+        String actualText = actual.toString();
+        return path + " expected=" + expectedText.substring(0, Math.min(240, expectedText.length()))
+                + " actual=" + actualText.substring(0, Math.min(240, actualText.length()));
     }
 
     private static CompoundTag stableChunkNbt(CompoundTag chunk) {
