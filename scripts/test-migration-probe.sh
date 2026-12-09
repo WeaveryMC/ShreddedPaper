@@ -540,6 +540,8 @@ online-mode=false
 enable-query=false
 enable-rcon=false
 level-name=world
+# One shared world model: this Region-only slice does not migrate level metadata/seeds.
+level-seed=848269240
 view-distance=2
 simulation-distance=2
 spawn-protection=0

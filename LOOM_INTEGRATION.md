@@ -23,11 +23,11 @@ The separate, default-off `loom.checkpoint-probe-enabled` setting enables a cons
 
 The standalone runner is `scripts/test-checkpoint-probe.sh /path/to/shreddedpaper-paperclip.jar /path/to/java`. It creates a temporary server directory, waits for bounded startup/probe results, and removes the process and files on exit.
 
-This experiment does not transfer data between JVMs, restore players or plugin state, provide a shared world-store commit fence, or prove automatic failover. `LastUpdate` and `InhabitedTime` are excluded from chunk comparison because normal ticking can change them. Dynamic block-entity configuration is checked through the controlled chest fixture rather than bytewise across the whole Region; entity verification checks type/UUID identity sets, while the named-entity fixture checks its detailed state.
+This experiment does not transfer data between JVMs, restore players or plugin state, provide a shared world-store commit fence, or prove automatic failover. `LastUpdate` and `InhabitedTime` are excluded from chunk comparison because normal ticking can change them. Starlight light arrays/state and light-only sections are normalized because neighboring chunks and load order can recompute them; `Heightmaps`, block states, biomes, structures, and other non-light fields remain strict. Dynamic block-entity configuration is checked through the controlled chest fixture rather than bytewise across the whole Region; entity verification checks type/UUID identity sets, while the named-entity fixture checks its detailed state.
 
 ## Ordered two-JVM checkpoint handoff
 
-The default-off `loom.migration-probe-enabled` setting enables a console-only, two-JVM ordered handoff experiment. It requires disposable worlds with no players, one shared coordinator, two sidecars with independent checkpoint stores, and loopback JVM-to-sidecar gRPC. The sidecars exchange checkpoint bytes over authenticated `/loom/checkpoint/0.2.0` libp2p streams; the coordinator remains metadata-only.
+The default-off `loom.migration-probe-enabled` setting enables a console-only, two-JVM ordered handoff experiment. It requires disposable worlds with no players, one shared coordinator, two sidecars with independent checkpoint stores, and loopback JVM-to-sidecar gRPC. The sidecars exchange checkpoint bytes over authenticated `/loom/checkpoint/0.2.0` libp2p streams; the coordinator remains metadata-only. Both disposable worlds use the same fixed seed because this Region-only slice does not migrate level metadata; structure NBT remains strict instead of being discarded as seed-dependent.
 
 `loom-migration-probe prepare` captures a source-epoch checkpoint, drains Moonrise, prepares the next authority epoch, exports the checkpoint, and injects a uniquely marked old-epoch write. Preparation succeeds only after the real commit boundary reports `STALE_DISCARDED` and the marker is absent from the Region file. `accept` uses the canonical joined authority plan, waits for its drain deadline plus a safety margin, activates the target, and renews the target lease during restore. It restores and verifies chunk/entity/POI state and the controlled fixture, renews once more off the Region thread, then requires a real new-epoch `COMMITTED` result and a unique marker read back from disk before sending a checksum-bound restore receipt. `complete` carries the checkpoint ID; the source sidecar requires the matching persisted target receipt before forwarding completion.
 
@@ -40,7 +40,7 @@ scripts/test-migration-probe.sh /path/to/shreddedpaper-paperclip.jar /path/to/lo
 scripts/test-migration-probe.sh --corrupt-checkpoint /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
-The normal mode also checks premature completion, a retired-source `commit-stale` at the real Moonrise fence, target ownership after completion, and a real `AUTHORIZATION_FAILED` commit with no disk marker after coordinator shutdown. The outage assertion rejects natural lease expiry as evidence. Corruption mode requires target restore and source completion to fail without a restore receipt, then injects a source write that must be stale-discarded without reaching disk. The integrated server build and both runtime modes are validation gates; do not claim them from the earlier single-JVM evidence.
+The normal mode also checks premature completion, a retired-source `commit-stale` at the real Moonrise fence, target ownership after completion, and a real `AUTHORIZATION_FAILED` commit with no disk marker after coordinator shutdown. The outage assertion rejects natural lease expiry as evidence. Corruption mode requires target restore and source completion to fail without a restore receipt, then injects a source write that must be stale-discarded without reaching disk. These are loopback, disposable-world integration checks, not public-network or production evidence.
 
 ## Limits
 
@@ -65,3 +65,13 @@ LOOM_CHECKPOINT_RESTORED world=minecraft:overworld region=RegionPos[100, 100] ch
 ```
 
 The runs verified chest/block state and contents, named entity restoration, POI, stable chunk data, entity identity sets, and rejection of the injected old-epoch write at the real Moonrise commit boundary. This is single-JVM, isolated-world evidence only, not a cross-JVM world handoff or production readiness claim.
+
+### Ordered two-JVM evidence (2026-12-10)
+
+Clean-runner build [48399501593](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48399501593) completed Apply Patches, Build, and paperclip Upload for commit `f55dcb8`. The inherited suite reported 114 tests with 107 failures from the known unbound `minecraft:max_health` registry initialization; `loom-control` tests ran, but the inherited suite is not claimed as passing.
+
+Multiple independent normal runs of `scripts/test-migration-probe.sh` on this paperclip completed the full handoff. The final fixed-seed run reported `chunks=64`, `fixture_verified=true`, `commit_outcome=COMMITTED`, and `commit_marker_present=true` on the target, followed by `LOOM_MIGRATION_COMPLETE` with `epoch=2 owner=node-b`. The retired source then reported `LOOM_MIGRATION_STALE_PROBE` with `commit_outcome=STALE_DISCARDED` and `marker_absent=true`. After the coordinator was stopped, the target's real write reported `LOOM_MIGRATION_COMMIT_PROBE` with `commit_outcome=AUTHORIZATION_FAILED`, `marker_absent=true`, and `authorization_lease_expired=false`.
+
+The final `--corrupt-checkpoint` run changed the source payload so its SHA-256 no longer matched metadata. The target rejected it with `DATA_LOSS`; the source could not complete because the target receipt was absent, and its old-epoch authorization failed as stale. A real marked source write was then stale-discarded without reaching disk. No restore, completion, receipt, or successful write was reported.
+
+These tests used independent temporary worlds with the same fixed seed to model one shared world, plus independent ports, binaries, and checkpoint stores. Processes and temporary files were cleaned on exit. The evidence does not cover public NAT paths, continuous replication, player/plugin state migration, automatic failover, zero RPO/RTO, or production readiness.
