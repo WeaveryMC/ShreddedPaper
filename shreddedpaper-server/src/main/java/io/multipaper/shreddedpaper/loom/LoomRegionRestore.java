@@ -163,7 +163,7 @@ public final class LoomRegionRestore {
                     LOGGER.warn("LOOM_RESTORE_HOLDER chunk={},{} ticket={} safe={} status={} chunk={} entity={} poi={} debug={}",
                             x, z, holder.getTicketLevel(), holder.isSafeToUnload(), holder.getChunkStatus(),
                             holder.getCurrentChunk() != null, holder.getEntityChunk() != null, holder.getPoiChunk() != null,
-                            holder.getDebugJson());
+                            manager.getTicketsAt(x, z));
                 }
             }
         }
