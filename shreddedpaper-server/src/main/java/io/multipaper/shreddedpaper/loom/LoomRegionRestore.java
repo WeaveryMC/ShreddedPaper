@@ -2,6 +2,7 @@ package io.multipaper.shreddedpaper.loom;
 
 import ca.spottedleaf.moonrise.common.util.TickThread;
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
+import com.mojang.logging.LogUtils;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager;
@@ -16,6 +17,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -28,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Restore through Moonrise's real unload and load lifecycle, inside one Region write lock. */
 public final class LoomRegionRestore {
+    private static final Logger LOGGER = LogUtils.getLogger();
     private static final long DRAIN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30);
 
     private LoomRegionRestore() {
@@ -67,6 +70,7 @@ public final class LoomRegionRestore {
                 break;
             }
             if (System.nanoTime() >= deadline) {
+                logUnloadedHolders(level, region, manager, tickingRegion);
                 throw new IllegalStateException("timed out unloading Region for checkpoint restore");
             }
             manager.processTicketUpdates();
@@ -144,6 +148,22 @@ public final class LoomRegionRestore {
             for (NewChunkHolder next : changed) {
                 if (queued.add(next)) {
                     pending.add(next);
+                }
+            }
+        }
+    }
+
+    private static void logUnloadedHolders(ServerLevel level, RegionPos region, ChunkHolderManager manager,
+                                           LevelChunkRegion tickingRegion) {
+        LOGGER.warn("LOOM_RESTORE_UNLOAD_TIMEOUT region={} unloadQueue={}", region, tickingRegion.unloadQueue.size());
+        for (int x = region.getLowerChunkX() - RegionPos.REGION_SIZE; x <= region.getUpperChunkX() + RegionPos.REGION_SIZE; x++) {
+            for (int z = region.getLowerChunkZ() - RegionPos.REGION_SIZE; z <= region.getUpperChunkZ() + RegionPos.REGION_SIZE; z++) {
+                NewChunkHolder holder = manager.getChunkHolder(x, z);
+                if (holder != null) {
+                    LOGGER.warn("LOOM_RESTORE_HOLDER chunk={},{} ticket={} safe={} status={} chunk={} entity={} poi={} debug={}",
+                            x, z, holder.getTicketLevel(), holder.isSafeToUnload(), holder.getChunkStatus(),
+                            holder.getCurrentChunk() != null, holder.getEntityChunk() != null, holder.getPoiChunk() != null,
+                            holder.getDebugJson());
                 }
             }
         }
