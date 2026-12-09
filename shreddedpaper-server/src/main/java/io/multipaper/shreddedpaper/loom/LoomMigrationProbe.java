@@ -42,7 +42,7 @@ public final class LoomMigrationProbe {
     private static final long DRAIN_SAFETY_MARGIN_MILLIS = 50L;
     private static final ConcurrentHashMap<String, Prepared> PREPARED = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RegionControlClient> ACCEPTED = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, RegionControlClient> RETIRED = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Prepared> RETIRED = new ConcurrentHashMap<>();
 
     private LoomMigrationProbe() {
     }
@@ -277,9 +277,9 @@ public final class LoomMigrationProbe {
                 // Keep the source client and its Region-scoped authorizer registered. The source
                 // is no longer the leader, so any late write receives FAILED_PRECONDITION and is
                 // discarded as stale instead of silently becoming a local-only write.
-                RegionControlClient previousRetired = RETIRED.put(key(level, region), prepared.control());
-                if (previousRetired != null && previousRetired != prepared.control()) {
-                    closeQuietly(previousRetired);
+                Prepared previousRetired = RETIRED.put(key(level, region), prepared);
+                if (previousRetired != null && previousRetired != prepared) {
+                    closeQuietly(previousRetired.control());
                 }
                 Map<String, Object> result = new LinkedHashMap<>();
                 result.put("world", prepared.region().world());
@@ -375,19 +375,24 @@ public final class LoomMigrationProbe {
             return CompletableFuture.failedFuture(new IllegalStateException(
                     "Region has no registered shared-authority authorizer; prepare or accept a migration first"));
         }
+        String key = key(level, region);
+        Prepared prepared = PREPARED.get(key);
+        if (prepared == null) {
+            prepared = RETIRED.get(key);
+        }
+        if (prepared == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("no prepared or retired checkpoint capture for this Region"));
+        }
+        LoomRegionCheckpoint.Capture capture = prepared.capture();
         return LoomCheckpointProbe.scheduleCall(level, region, () -> {
-            ChunkOnDisk chunk = firstChunkOnDisk(level, region);
-            int chunkX = chunk.chunkX();
-            int chunkZ = chunk.chunkZ();
-            long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
-            if (epoch <= 0) {
-                throw new IllegalStateException("Region has no positive local epoch");
+            long epoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
+            if (epoch != capture.epoch()) {
+                throw new IllegalStateException("local epoch " + epoch + " does not match retired checkpoint epoch " + capture.epoch());
             }
-            CompoundTag chunkData = chunk.data();
+            LoomRegionRestore.drain(level);
             String marker = UUID.randomUUID().toString();
             long staleBefore = LoomWriteFence.discardedWrites();
-            LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectWrite(
-                    level, chunkX, chunkZ, chunkData, epoch, marker);
+            LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectCaptureWrite(level, capture, marker);
             injected.gate().release();
             LoomWriteFence.CommitOutcome outcome = injected.gate()
                     .awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -398,18 +403,18 @@ public final class LoomMigrationProbe {
             if (discarded < 1) {
                 throw new IllegalStateException("stale write rejection did not increment the discard metric");
             }
-            long currentEpoch = LoomWriteFence.capture(level, chunkX, chunkZ);
+            long currentEpoch = LoomWriteFence.capture(level, injected.chunkX(), injected.chunkZ());
             if (currentEpoch != epoch) {
                 throw new IllegalStateException("local epoch changed from " + epoch + " to " + currentEpoch
                         + " during the stale commit probe");
             }
-            LoomCheckpointProbe.verifyProbeMarker(level, chunkX, chunkZ, marker, false);
+            LoomCheckpointProbe.verifyProbeMarker(level, injected.chunkX(), injected.chunkZ(), marker, false);
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("world", WorldUtil.getWorldName(level));
             result.put("region_x", region.x);
             result.put("region_z", region.z);
-            result.put("chunk_x", chunkX);
-            result.put("chunk_z", chunkZ);
+            result.put("chunk_x", injected.chunkX());
+            result.put("chunk_z", injected.chunkZ());
             result.put("epoch", epoch);
             result.put("commit_outcome", outcome.name());
             result.put("marker_absent", true);
@@ -567,9 +572,9 @@ public final class LoomMigrationProbe {
 
     private static void registerAuthorizer(ServerLevel level, RegionPos region, RegionControlClient control) {
         RegionId id = regionId(level, region);
-        RegionControlClient retired = RETIRED.remove(key(level, region));
-        if (retired != null && retired != control) {
-            closeQuietly(retired);
+        Prepared retired = RETIRED.remove(key(level, region));
+        if (retired != null && retired.control() != control) {
+            closeQuietly(retired.control());
         }
         LoomWriteFence.registerAuthorizer(level, region,
                 (world, chunkX, chunkZ, epoch) -> control.authorizeWrite(id, epoch));
@@ -738,7 +743,7 @@ public final class LoomMigrationProbe {
         PREPARED.clear();
         ACCEPTED.values().forEach(LoomMigrationProbe::closeQuietly);
         ACCEPTED.clear();
-        RETIRED.values().forEach(LoomMigrationProbe::closeQuietly);
+        RETIRED.values().forEach(prepared -> closeQuietly(prepared.control()));
         RETIRED.clear();
         LoomWriteFence.clear();
     }

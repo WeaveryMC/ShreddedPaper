@@ -98,8 +98,11 @@ public final class LoomRegionCheckpoint {
                 throw new IllegalStateException("restored chunk is not loaded " + x + "," + z);
             }
             CompoundTag entry = chunks.getCompound(key).orElseThrow();
-            CompoundTag actualChunk = stableChunkNbt(SerializableChunkData.copyOf(level, chunk).write());
-            CompoundTag expectedChunk = stableChunkNbt(entry.getCompound("Chunk").orElseThrow());
+            CompoundTag actual = SerializableChunkData.copyOf(level, chunk).write();
+            CompoundTag expected = entry.getCompound("Chunk").orElseThrow();
+            logLightDifference(x, z, expected, actual);
+            CompoundTag actualChunk = stableChunkNbt(actual);
+            CompoundTag expectedChunk = stableChunkNbt(expected);
             if (!actualChunk.equals(expectedChunk)) {
                 LOGGER.warn("LOOM_CHECKPOINT_CHUNK_DIFFERENCE chunk={},{} difference={}", x, z,
                         firstDifference(expectedChunk, actualChunk, ""));
@@ -179,7 +182,104 @@ public final class LoomRegionCheckpoint {
         // Block entities can update their configuration while loading or ticking.
         // The controlled fixture verifies the chest and its contents explicitly.
         stable.remove("block_entities");
+        stable.put("sections", stableSections(chunk.getListOrEmpty("sections")));
         return stable;
+    }
+
+    /**
+     * Starlight corrects light caches against neighbors while chunks load. Those caches and
+     * light-only sections are derived, not authoritative checkpoint content. Keep every
+     * block/biome section and every non-light field, including Heightmaps, strictly comparable.
+     */
+    private static ListTag stableSections(ListTag sections) {
+        java.util.List<CompoundTag> normalized = new java.util.ArrayList<>();
+        java.util.Set<String> known = java.util.Set.of("Y", "block_states", "biomes", "BlockLight", "SkyLight", "starlight");
+        for (Tag tag : sections) {
+            if (!(tag instanceof CompoundTag section)) {
+                throw new IllegalStateException("invalid chunk section in checkpoint verification");
+            }
+            for (String key : section.keySet()) {
+                if (!known.contains(key)) {
+                    throw new IllegalStateException("unexpected chunk section field in checkpoint verification: " + key);
+                }
+            }
+            validateLightArray(section, "BlockLight");
+            validateLightArray(section, "SkyLight");
+            CompoundTag stable = section.copy();
+            stable.remove("BlockLight");
+            stable.remove("SkyLight");
+            CompoundTag starlight = stable.getCompound("starlight").orElse(null);
+            if (starlight != null) {
+                for (String key : starlight.keySet()) {
+                    if (!key.equals("blocklight_state") && !key.equals("skylight_state")) {
+                        throw new IllegalStateException("unexpected starlight state in checkpoint verification: " + key);
+                    }
+                    int state = starlight.getIntOr(key, -1);
+                    if (state < 0 || state > 3) {
+                        throw new IllegalStateException("invalid starlight state in checkpoint verification: " + key + "=" + state);
+                    }
+                }
+                stable.remove("starlight");
+            }
+            if (stable.contains("block_states") || stable.contains("biomes")) {
+                normalized.add(stable);
+            }
+        }
+        normalized.sort(java.util.Comparator.comparingInt(section -> {
+            if (!section.contains("Y")) {
+                throw new IllegalStateException("chunk section is missing its Y coordinate");
+            }
+            return section.getIntOr("Y", Integer.MIN_VALUE);
+        }));
+        int previousY = Integer.MIN_VALUE;
+        ListTag result = new ListTag();
+        for (CompoundTag section : normalized) {
+            int y = section.getIntOr("Y", Integer.MIN_VALUE);
+            if (y == previousY) {
+                throw new IllegalStateException("duplicate chunk section Y in checkpoint verification: " + y);
+            }
+            previousY = y;
+            result.add(section);
+        }
+        return result;
+    }
+
+    private static void validateLightArray(CompoundTag section, String key) {
+        byte[] values = section.getByteArray(key).orElse(null);
+        if (values != null && values.length != 2048) {
+            throw new IllegalStateException("invalid " + key + " length in checkpoint verification: " + values.length);
+        }
+    }
+
+    private static void logLightDifference(int chunkX, int chunkZ, CompoundTag expected, CompoundTag actual) {
+        java.util.Map<Integer, CompoundTag> expectedSections = sectionsByY(expected);
+        java.util.Map<Integer, CompoundTag> actualSections = sectionsByY(actual);
+        for (Map.Entry<Integer, CompoundTag> entry : expectedSections.entrySet()) {
+            CompoundTag actualSection = actualSections.get(entry.getKey());
+            if (actualSection == null) {
+                continue;
+            }
+            for (String layer : new String[]{"BlockLight", "SkyLight"}) {
+                byte[] before = entry.getValue().getByteArray(layer).orElse(null);
+                byte[] after = actualSection.getByteArray(layer).orElse(null);
+                if (!java.util.Arrays.equals(before, after)) {
+                    LOGGER.info("LOOM_CHECKPOINT_LIGHT_RECOMPUTED chunk={},{} section={} layer={} expectedBytes={} actualBytes={}",
+                            chunkX, chunkZ, entry.getKey(), layer, before == null ? 0 : before.length, after == null ? 0 : after.length);
+                }
+            }
+        }
+    }
+
+    private static java.util.Map<Integer, CompoundTag> sectionsByY(CompoundTag chunk) {
+        java.util.Map<Integer, CompoundTag> sections = new java.util.HashMap<>();
+        for (Tag tag : chunk.getListOrEmpty("sections")) {
+            if (tag instanceof CompoundTag section && section.contains("Y")) {
+                if (sections.put(section.getIntOr("Y", Integer.MIN_VALUE), section) != null) {
+                    throw new IllegalStateException("duplicate chunk section Y in light verification");
+                }
+            }
+        }
+        return sections;
     }
 
     public static Path write(Capture capture, Path directory) throws IOException {
