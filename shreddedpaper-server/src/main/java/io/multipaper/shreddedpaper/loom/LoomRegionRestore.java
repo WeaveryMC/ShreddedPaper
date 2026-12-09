@@ -18,6 +18,12 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /** Restore through Moonrise's real unload and load lifecycle, inside one Region write lock. */
@@ -51,6 +57,7 @@ public final class LoomRegionRestore {
         LevelChunkRegion tickingRegion = level.getChunkSource().tickingRegions.getOrCreate(region);
         removeProbeTickets(level, region, manager, probeTicket);
         manager.processTicketUpdates();
+        processFullStatusChanges(level, region, manager);
 
         long deadline = deadline();
         while (true) {
@@ -63,6 +70,7 @@ public final class LoomRegionRestore {
                 throw new IllegalStateException("timed out unloading Region for checkpoint restore");
             }
             manager.processTicketUpdates();
+            processFullStatusChanges(level, region, manager);
             sleepBriefly();
         }
 
@@ -110,6 +118,33 @@ public final class LoomRegionRestore {
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                 manager.removeTicketAtLevel(ChunkTaskScheduler.CHUNK_LOAD, new ChunkPos(x, z), ticketLevel, ticket);
+            }
+        }
+    }
+
+    private static void processFullStatusChanges(ServerLevel level, RegionPos region, ChunkHolderManager manager) {
+        ArrayDeque<NewChunkHolder> pending = new ArrayDeque<>();
+        Set<NewChunkHolder> queued = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int x = region.getLowerChunkX() - RegionPos.REGION_SIZE; x <= region.getUpperChunkX() + RegionPos.REGION_SIZE; x++) {
+            for (int z = region.getLowerChunkZ() - RegionPos.REGION_SIZE; z <= region.getUpperChunkZ() + RegionPos.REGION_SIZE; z++) {
+                NewChunkHolder holder = manager.getChunkHolder(x, z);
+                if (holder != null && queued.add(holder)) {
+                    pending.add(holder);
+                }
+            }
+        }
+        int processed = 0;
+        while (!pending.isEmpty()) {
+            if (++processed > 4096) {
+                throw new IllegalStateException("too many full-status changes during checkpoint unload");
+            }
+            NewChunkHolder holder = pending.removeFirst();
+            List<NewChunkHolder> changed = new ArrayList<>();
+            holder.handleFullStatusChange(changed);
+            for (NewChunkHolder next : changed) {
+                if (queued.add(next)) {
+                    pending.add(next);
+                }
             }
         }
     }
