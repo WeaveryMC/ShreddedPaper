@@ -140,6 +140,27 @@ public final class LoomMigrationProbe {
         return cleanup(operation, level, region, ticket, control, checkpoints, true);
     }
 
+    public static CompletableFuture<String> authorize(ServerLevel level, RegionPos region, long epoch) {
+        RegionControlClient control = PREPARED.get(key(level, region));
+        if (control == null) {
+            control = ACCEPTED.get(key(level, region));
+        }
+        if (control == null || epoch <= 0) {
+            return CompletableFuture.failedFuture(new IllegalStateException("no active migration client for this Region"));
+        }
+        RegionId id = regionId(level, region);
+        return CompletableFuture.supplyAsync(() -> {
+            Lease lease = control.authorizeWrite(id, epoch);
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("world", id.world());
+            result.put("region_x", region.x);
+            result.put("region_z", region.z);
+            result.put("epoch", lease.epoch());
+            result.put("owner", lease.owner());
+            return "LOOM_MIGRATION_AUTHORIZED " + GSON.toJson(result);
+        });
+    }
+
     public static CompletableFuture<String> complete(ServerLevel level, RegionPos region) {
         Prepared prepared = PREPARED.get(key(level, region));
         if (prepared == null) {

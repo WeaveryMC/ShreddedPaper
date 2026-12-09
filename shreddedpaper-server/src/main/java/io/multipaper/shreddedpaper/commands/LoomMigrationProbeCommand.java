@@ -42,6 +42,12 @@ public final class LoomMigrationProbeCommand extends Command {
                         Long.parseLong(args[6]), Long.parseLong(args[7])).whenComplete((result, error) -> log(level, region, result, error));
                 return true;
             }
+            if (args.length == 4 && args[0].equals("authorize")) {
+                RegionPos region = new RegionPos(Integer.parseInt(args[1]), Integer.parseInt(args[2]));
+                LoomMigrationProbe.authorize(level, region, Long.parseLong(args[3]))
+                        .whenComplete((result, error) -> log(level, region, result, error));
+                return true;
+            }
             if (args.length == 3 && args[0].equals("complete")) {
                 RegionPos region = new RegionPos(Integer.parseInt(args[1]), Integer.parseInt(args[2]));
                 LoomMigrationProbe.complete(level, region).whenComplete((result, error) -> log(level, region, result, error));
@@ -51,7 +57,7 @@ public final class LoomMigrationProbeCommand extends Command {
             sender.sendMessage("Region coordinates, epoch, and drain time must be numeric");
             return true;
         }
-        sender.sendMessage("Usage: prepare <x> <z> <target> <source-address> | accept <x> <z> <source> <source-address> <checkpoint-id> <epoch> <drain-ms> | complete <x> <z>");
+        sender.sendMessage("Usage: prepare <x> <z> <target> <source-address> | accept <x> <z> <source> <source-address> <checkpoint-id> <epoch> <drain-ms> | authorize <x> <z> <epoch> | complete <x> <z>");
         return true;
     }
 
