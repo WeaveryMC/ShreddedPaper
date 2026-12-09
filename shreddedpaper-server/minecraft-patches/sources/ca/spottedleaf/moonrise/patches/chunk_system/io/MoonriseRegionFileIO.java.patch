@@ -19,7 +19,7 @@
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1305,11 +_,54 @@
+@@ -1305,12 +_,55 @@
              RegionDataController.WriteData writeData = this.writeData;
              this.writeData = null;
  
