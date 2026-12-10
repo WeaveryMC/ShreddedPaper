@@ -84,13 +84,9 @@
              }
  
              this.waitUntilNextTick();
-@@ -1099,5 +_,6 @@
+@@ -1099,1 +_,2 @@
          MoonriseRegionFileIO.flush(this);
-         LOGGER.info("All RegionFile I/O tasks to complete");
 +        ShreddedPaperTickThread.closeLoom(); // ShreddedPaper
-         if (this instanceof DedicatedServer) {
-             MoonriseCommon.haltExecutors();
-         }
 @@ -1275,7 +_,9 @@
              // Paper start
              LOGGER.info("Running delayed init tasks");
