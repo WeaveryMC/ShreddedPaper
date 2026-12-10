@@ -15,13 +15,16 @@ import org.slf4j.Logger;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
+import mc.weavery.loom.region.Lease;
+import mc.weavery.loom.region.RegionId;
+
 /** Explicit operator-only smoke test for the actual Region tick path. */
 public final class LoomTickProbeCommand extends Command {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicLong COMPLETED_TICKS = new AtomicLong();
 
     public LoomTickProbeCommand() {
-        super("loom-tick-probe", "Exercise the Loom Region tick guard", "/loom-tick-probe", List.of());
+        super("loom-tick-probe", "Exercise the Loom Region tick guard", "/loom-tick-probe [region-x region-z [iterations]]", List.of());
         setPermission("shreddedpaper.command.loom-tick-probe");
     }
 
@@ -35,20 +38,60 @@ public final class LoomTickProbeCommand extends Command {
             sender.sendMessage("Only the server console may run this integration test");
             return true;
         }
-        ServerLevel level = ((CraftServer) console.getServer()).getServer().overworld();
-        LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(new RegionPos(0, 0));
-        io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
-        java.util.concurrent.CompletableFuture<Void> tick = ticker.tickRegionForTest(level, region)
-                .thenRun(() -> {
-                    long count = COMPLETED_TICKS.incrementAndGet();
-                    LOGGER.info("LOOM_TICK_PROBE completed world={} region={} count={}", WorldUtil.getWorldName(level), region.getRegionPos(), count);
-                });
-        tick.whenComplete((ignored, error) -> {
-            if (error != null) {
-                LOGGER.error("LOOM_TICK_PROBE failed: {}", error.toString());
+        int regionX = 0;
+        int regionZ = 0;
+        int iterations = 1;
+        try {
+            if (args.length >= 2) {
+                regionX = Integer.parseInt(args[0]);
+                regionZ = Integer.parseInt(args[1]);
             }
-        });
-        sender.sendMessage("Scheduled a real Region tick probe for " + WorldUtil.getWorldName(level));
+            if (args.length >= 3) {
+                iterations = Integer.parseInt(args[2]);
+            }
+        } catch (NumberFormatException exception) {
+            sender.sendMessage("Region coordinates and iteration count must be integers");
+            return true;
+        }
+        if (args.length > 3 || iterations < 1 || iterations > 1000) {
+            sender.sendMessage("Usage: loom-tick-probe [region-x region-z [iterations 1..1000]]");
+            return true;
+        }
+        ServerLevel level = ((CraftServer) console.getServer()).getServer().overworld();
+        RegionPos position = new RegionPos(regionX, regionZ);
+        LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(position);
+        io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
+        for (int iteration = 1; iteration <= iterations; iteration++) {
+            final int currentIteration = iteration;
+            long started = System.nanoTime();
+            Lease lease = currentLease(level, position);
+            LOGGER.info("LOOM_TICK_PROBE started world={} region={} iteration={} owner={} epoch={} nanoTime={}",
+                    WorldUtil.getWorldName(level), position, currentIteration,
+                    lease == null ? "pending" : lease.owner(), lease == null ? 0L : lease.epoch(), started);
+            java.util.concurrent.CompletableFuture<Void> tick = ticker.tickRegionForTest(level, region)
+                    .thenRun(() -> {
+                        long count = COMPLETED_TICKS.incrementAndGet();
+                        Lease completedLease = currentLease(level, position);
+                        LOGGER.info("LOOM_TICK_PROBE completed world={} region={} iteration={} count={} owner={} epoch={} nanoTime={}",
+                                WorldUtil.getWorldName(level), position, currentIteration, count,
+                                completedLease == null ? "pending" : completedLease.owner(),
+                                completedLease == null ? 0L : completedLease.epoch(), System.nanoTime());
+                    });
+            tick.whenComplete((ignored, error) -> {
+                if (error != null) {
+                    LOGGER.error("LOOM_TICK_PROBE failed world={} region={} iteration={} nanoTime={}: {}",
+                            WorldUtil.getWorldName(level), position, currentIteration, started, error.toString());
+                }
+            });
+        }
+        sender.sendMessage("Scheduled " + iterations + " real Region tick probe(s) for " + WorldUtil.getWorldName(level)
+                + " " + position);
         return true;
+    private static Lease currentLease(ServerLevel level, RegionPos position) {
+        io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+        if (runtime == null) {
+            return null;
+        }
+        return runtime.leases().snapshot().get(new RegionId(WorldUtil.getWorldName(level), position.x, position.z));
     }
 }
