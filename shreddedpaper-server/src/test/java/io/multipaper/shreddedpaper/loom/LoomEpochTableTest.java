@@ -342,4 +342,72 @@ final class LoomEpochTableTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+    void closeIfRequiresTheExpectedEpoch() {
+        LoomEpochTable table = new LoomEpochTable();
+        table.activate("world", 0, 0, 3);
+        AtomicBoolean uninstalled = new AtomicBoolean();
+
+        assertFalse(table.closeIf("world", 0, 0, 2, null, () -> uninstalled.set(true)));
+        assertEquals(3, table.current("world", 0, 0));
+        assertFalse(table.isClosed("world", 0, 0));
+        assertEquals(0, table.generation("world", 0, 0));
+        assertFalse(uninstalled.get());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> table.closeIf("world", 0, 0, 0, null, () -> uninstalled.set(true)));
+        assertEquals(3, table.current("world", 0, 0));
+        assertEquals(0, table.generation("world", 0, 0));
+
+        assertTrue(table.closeIf("world", 0, 0, 3, null, () -> uninstalled.set(true)));
+        assertTrue(uninstalled.get());
+        assertTrue(table.isClosed("world", 0, 0));
+        assertEquals(0, table.current("world", 0, 0));
+        assertEquals(1, table.generation("world", 0, 0));
+    }
+
+    @Test
+    void closeIfRequiresTheCondition() {
+        LoomEpochTable table = new LoomEpochTable();
+        table.activate("world", 0, 0, 4);
+        AtomicBoolean evaluated = new AtomicBoolean();
+        AtomicBoolean uninstalled = new AtomicBoolean();
+
+        assertFalse(table.closeIf("world", 0, 0, 4, () -> {
+            evaluated.set(true);
+            return false;
+        }, () -> uninstalled.set(true)));
+        assertTrue(evaluated.get());
+        assertFalse(uninstalled.get());
+        assertEquals(4, table.current("world", 0, 0));
+        assertFalse(table.isClosed("world", 0, 0));
+        assertEquals(0, table.generation("world", 0, 0));
+
+        assertTrue(table.closeIf("world", 0, 0, 4, () -> true, () -> uninstalled.set(true)));
+        assertTrue(uninstalled.get());
+        assertTrue(table.isClosed("world", 0, 0));
+        assertEquals(0, table.current("world", 0, 0));
+        assertEquals(1, table.generation("world", 0, 0));
+    }
+
+    @Test
+    void closeFailsFastWhenCallerHoldsTheRegionReadFence() {
+        LoomEpochTable table = new LoomEpochTable();
+        table.activate("world", 0, 0, 2);
+        try (LoomEpochTable.ReadFence ignored = table.acquireRead("world", 0, 0, 2)) {
+            assertThrows(IllegalStateException.class, () -> table.close("world", 0, 0));
+            assertThrows(IllegalStateException.class,
+                    () -> table.closeIf("world", 0, 0, 2, null, () -> { }));
+            assertEquals(2, table.current("world", 0, 0));
+            assertFalse(table.isClosed("world", 0, 0));
+            assertEquals(0, table.generation("world", 0, 0));
+        }
+
+        // Once the read fence is released the same close succeeds.
+        assertTrue(table.closeIf("world", 0, 0, 2, null, null));
+        assertTrue(table.isClosed("world", 0, 0));
+        assertEquals(0, table.current("world", 0, 0));
+        assertEquals(1, table.generation("world", 0, 0));
+    }
 }

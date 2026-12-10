@@ -274,6 +274,13 @@ public final class LoomCheckpointProbe {
     }
 
     public static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
+        // moonrise$loadChunksAsync is Level-main-thread-only. Keep the thread hop inside this API
+        // so console callers and asynchronous lease/RPC completions cannot violate that contract.
+        return CompletableFuture.supplyAsync(() -> startLoadAndHold(level, region, ticket), level.levelThread)
+                .thenCompose(loading -> loading);
+    }
+
+    private static CompletableFuture<Void> startLoadAndHold(ServerLevel level, RegionPos region, long ticket) {
         CompletableFuture<Void> result = new CompletableFuture<>();
         int expected = RegionPos.REGION_SIZE * RegionPos.REGION_SIZE;
         int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);

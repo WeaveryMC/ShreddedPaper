@@ -45,6 +45,7 @@ import java.util.function.Supplier;
  */
 public final class LoomWriteFence {
     private static final long PROBE_TIMEOUT_SECONDS = 30L;
+    private static final long OUTSIDE_TICK_FOOTPRINT = -1L;
 
     private static final LoomEpochTable EPOCHS = new LoomEpochTable();
     private static final ConcurrentHashMap<RegionKey, AuthorizerRegistration> AUTHORIZERS = new ConcurrentHashMap<>();
@@ -53,7 +54,7 @@ public final class LoomWriteFence {
     private static final AtomicLong AUTHORIZATION_FAILURES = new AtomicLong();
     private static final AtomicReference<CommitGate> PROBE_GATE = new AtomicReference<>();
     private static final ThreadLocal<Long> PROBE_WRITE_EPOCH = new ThreadLocal<>();
-    private static final ThreadLocal<Map<RegionKey, Long>> TICK_WRITE_EPOCHS = new ThreadLocal<>();
+    private static final ThreadLocal<TickEpochBinding> TICK_WRITE_EPOCHS = new ThreadLocal<>();
 
     private LoomWriteFence() {
     }
@@ -187,15 +188,15 @@ public final class LoomWriteFence {
             return probeEpoch;
         }
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
-        Map<RegionKey, Long> tickEpochs = TICK_WRITE_EPOCHS.get();
-        if (tickEpochs != null) {
-            Long admittedEpoch = tickEpochs.get(new RegionKey(worldName, region.x, region.z));
-            if (admittedEpoch == null) {
-                throw new AuthorizationFailureException(
-                        "tick attempted to write outside its admitted Region footprint", null, "UNFENCED_WRITE");
-            }
-            return admittedEpoch;
+        TickEpochBinding tickBinding = TICK_WRITE_EPOCHS.get();
+        if (tickBinding != null && tickBinding.worldName().equals(worldName)) {
+            Long admittedEpoch = tickBinding.epochs().get(new RegionKey(worldName, region.x, region.z));
+            // Do not throw out of Moonrise.scheduleSave: the tagged write must reach the normal
+            // commit failure path, which retains its data and reports AUTHORIZATION_FAILED.
+            return admittedEpoch == null ? OUTSIDE_TICK_FOOTPRINT : admittedEpoch;
         }
+        // A cross-dimension save on this thread is unrelated to the current tick's world scope.
+        // Its own fence/epoch state decides whether it is allowed; this tick cannot pin it.
         return EPOCHS.current(worldName, region.x, region.z);
     }
 
@@ -213,8 +214,8 @@ public final class LoomWriteFence {
             }
             bindings.put(new RegionKey(worldName, region.x, region.z), epoch);
         }
-        Map<RegionKey, Long> previous = TICK_WRITE_EPOCHS.get();
-        TICK_WRITE_EPOCHS.set(Map.copyOf(bindings));
+        TickEpochBinding previous = TICK_WRITE_EPOCHS.get();
+        TICK_WRITE_EPOCHS.set(new TickEpochBinding(worldName, Map.copyOf(bindings)));
         return new TickEpochScope(previous);
     }
 
@@ -315,6 +316,21 @@ public final class LoomWriteFence {
         EPOCHS.close(worldName, regionX, regionZ, () -> AUTHORIZERS.remove(key));
     }
 
+    /** Closes only the exact runtime-owned epoch; newer/foreign fences are left untouched. */
+    public static boolean closeSharedRegionIfCurrent(String worldName, int regionX, int regionZ,
+                                                     long expectedEpoch, Object owner) {
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        AtomicReference<AuthorizerRegistration> expectedRegistration = new AtomicReference<>();
+        return EPOCHS.closeIf(worldName, regionX, regionZ, expectedEpoch, () -> {
+            AuthorizerRegistration current = AUTHORIZERS.get(key);
+            if (current == null || current.kind() != AuthorizerKind.SHARED_AUTHORITY || current.owner() != owner) {
+                return false;
+            }
+            expectedRegistration.set(current);
+            return true;
+        }, () -> AUTHORIZERS.remove(key, expectedRegistration.get()));
+    }
+
     /**
      * True when a storage-layer runtime failure must be treated as a failed write so the task
      * retains its data instead of disappearing as if the write had succeeded. Ordinary
@@ -363,6 +379,12 @@ public final class LoomWriteFence {
     static CommitGuard beginCommit(String worldName, int chunkX, int chunkZ, long epoch) {
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
         CommitGate gate = awaitProbeGate(worldName, chunkX, chunkZ, epoch);
+        if (epoch < 0) {
+            AuthorizationFailureException failure = new AuthorizationFailureException(
+                    "tick attempted to write outside its admitted Region footprint", null, "UNFENCED_WRITE");
+            recordAuthorizationFailure(gate, failure.status(), failure.getMessage());
+            throw failure;
+        }
 
         final LoomEpochTable.ReadFence readFence;
         try {
@@ -576,12 +598,15 @@ public final class LoomWriteFence {
         return EPOCHS;
     }
 
+    private record TickEpochBinding(String worldName, Map<RegionKey, Long> epochs) {
+    }
+
     /** Thread-owned, LIFO scope for the epochs admitted by one ordinary Region tick. */
     public static final class TickEpochScope implements AutoCloseable {
-        private final Map<RegionKey, Long> previous;
+        private final TickEpochBinding previous;
         private final AtomicBoolean closed = new AtomicBoolean();
 
-        private TickEpochScope(Map<RegionKey, Long> previous) {
+        private TickEpochScope(TickEpochBinding previous) {
             this.previous = previous;
         }
 

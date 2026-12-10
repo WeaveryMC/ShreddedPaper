@@ -272,8 +272,9 @@ public final class LoomRegionRuntime implements AutoCloseable {
                 owned.put(region, epoch);
             }
         }
-        for (RegionId region : owned.keySet()) {
-            LoomWriteFence.closeRegion(region.world(), region.x(), region.z());
+        for (Map.Entry<RegionId, Long> entry : owned.entrySet()) {
+            RegionId region = entry.getKey();
+            LoomWriteFence.closeSharedRegionIfCurrent(region.world(), region.x(), region.z(), entry.getValue(), this);
         }
         for (Map.Entry<RegionId, Long> entry : owned.entrySet()) {
             this.coordinator.invalidate(entry.getKey(), entry.getValue());
@@ -292,8 +293,9 @@ public final class LoomRegionRuntime implements AutoCloseable {
         // Shutdown is not permission to bypass the shared authority. Close every Region armed by
         // this runtime before closing its client, so queued shutdown writes fail closed and retain
         // their data instead of becoming unauthenticated local commits.
-        for (RegionId region : this.armedLeaseEpochs.keySet()) {
-            LoomWriteFence.closeRegion(region.world(), region.x(), region.z());
+        for (Map.Entry<RegionId, Long> armed : this.armedLeaseEpochs.entrySet()) {
+            RegionId region = armed.getKey();
+            LoomWriteFence.closeSharedRegionIfCurrent(region.world(), region.x(), region.z(), armed.getValue(), this);
         }
         this.armedLeaseEpochs.clear();
         try {

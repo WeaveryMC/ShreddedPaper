@@ -32,6 +32,17 @@ cleanup() {
   done
   for pid in "${PIDS[@]}"; do kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done
   exec 3>&- 4>&- 2>/dev/null || true
+  if (( status != 0 )); then
+    for file in "$WORK/coordinator.err" "$WORK/sidecar-a.err" "$WORK/sidecar-b.err"; do
+      if [[ -f $file ]]; then printf '\n--- %s ---\n' "${file##*/}" >&2; tail -120 "$file" >&2; fi
+    done
+    for file in "$WORK/server-a.log" "$WORK/server-b.log"; do
+      if [[ -f $file ]]; then
+        printf '\n--- %s diagnostics ---\n' "${file##*/}" >&2
+        rg 'LOOM|Loom|ERROR|WARN|Exception|Crash|crash|DEADLINE|UNAVAILABLE' "$file" | tail -140 >&2 || true
+      fi
+    done
+  fi
   rm -rf -- "$WORK"
   exit "$status"
 }

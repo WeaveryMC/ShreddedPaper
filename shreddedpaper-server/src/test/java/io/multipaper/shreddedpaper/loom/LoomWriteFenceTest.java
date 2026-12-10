@@ -220,12 +220,37 @@ final class LoomWriteFenceTest {
             LoomWriteFence.armRegion(world, 1, 1, 4, (writeWorld, cx, cz, epoch) -> { });
             assertEquals(4, LoomWriteFence.currentEpoch(world, 1, 1));
             assertEquals(3, LoomWriteFence.capture(world, chunkX, chunkZ));
+            int foreignChunkX = 2 << RegionPos.REGION_SHIFT;
+            assertEquals(-1, LoomWriteFence.capture(world, foreignChunkX, chunkZ));
+            assertEquals(0, LoomWriteFence.capture("another_world", foreignChunkX, chunkZ));
             LoomWriteFence.AuthorizationFailureException failure = assertThrows(
                     LoomWriteFence.AuthorizationFailureException.class,
-                    () -> LoomWriteFence.capture(world, 2 << RegionPos.REGION_SHIFT, chunkZ));
+                    () -> LoomWriteFence.beginCommit(world, foreignChunkX, chunkZ, -1));
             assertEquals("UNFENCED_WRITE", failure.status());
         }
         assertEquals(4, LoomWriteFence.capture(world, chunkX, chunkZ));
         LoomWriteFence.closeRegion(world, 1, 1);
+    }
+
+    @Test
+    void conditionalRuntimeClosePreservesNewerAndForeignFences() {
+        String world = "conditional-runtime-close-world";
+        Object runtime = new Object();
+        LoomWriteFence.armSharedRegion(world, 9, 9, 1, 0, runtime, null,
+                (writeWorld, cx, cz, epoch) -> { });
+        LoomWriteFence.armRegion(world, 9, 9, 2, (writeWorld, cx, cz, epoch) -> { });
+
+        assertFalse(LoomWriteFence.closeSharedRegionIfCurrent(world, 9, 9, 1, runtime));
+        assertFalse(LoomWriteFence.closeSharedRegionIfCurrent(world, 9, 9, 2, runtime));
+        assertEquals(2, LoomWriteFence.currentEpoch(world, 9, 9));
+        assertTrue(LoomWriteFence.hasAuthorizer(world, 9, 9));
+        assertFalse(LoomWriteFence.isClosed(world, 9, 9));
+
+        LoomWriteFence.armSharedRegion(world, 9, 9, 2,
+                LoomWriteFence.fenceGeneration(world, 9, 9), runtime, null,
+                (writeWorld, cx, cz, epoch) -> { });
+        assertTrue(LoomWriteFence.closeSharedRegionIfCurrent(world, 9, 9, 2, runtime));
+        assertTrue(LoomWriteFence.isClosed(world, 9, 9));
+        assertFalse(LoomWriteFence.hasAuthorizer(world, 9, 9));
     }
 }

@@ -5,6 +5,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Thread-safe local epoch state, deliberately independent of Minecraft objects.
@@ -180,19 +181,72 @@ public final class LoomEpochTable {
      */
     public void close(String world, int regionX, int regionZ, Runnable uninstall) {
         Key key = new Key(world, regionX, regionZ);
-        Lock writeLock = this.fence(key).writeLock();
+        RegionFence fence = this.fence(key);
+        rejectHeldReadFence(fence);
+        Lock writeLock = fence.writeLock();
         writeLock.lock();
         try {
-            epochs.remove(key);
-            closed.add(key);
-            // Publish the generation before uninstall so a stale arm can never win this close,
-            // even when the uninstall callback throws.
-            closeGenerations.merge(key, 1L, Long::sum);
-            if (uninstall != null) {
-                uninstall.run();
-            }
+            closeLocked(key, uninstall);
         } finally {
             writeLock.unlock();
+        }
+    }
+
+    /**
+     * Closes the Region only if it is still at {@code expectedEpoch} and {@code condition} (when
+     * present) accepts it. Both checks run under the Region write fence before any mutation, so a
+     * failed check leaves the epoch, the closed marker, the generation and the uninstall callback
+     * untouched. A successful close performs exactly the same state changes as
+     * {@link #close(String, int, int, Runnable)}.
+     *
+     * <p>This method rejects a caller that already holds the Region read fence, matching
+     * {@code arm}; upgrading a read fence to the write fence would self-deadlock.</p>
+     *
+     * @param expectedEpoch the exact current epoch required to close; must be positive
+     * @param condition optional additional predicate evaluated under the write fence
+     * @return true when the Region was closed, false when the epoch or condition did not match
+     */
+    public boolean closeIf(String world, int regionX, int regionZ, long expectedEpoch,
+                           BooleanSupplier condition, Runnable uninstall) {
+        if (expectedEpoch <= 0) {
+            throw new IllegalArgumentException("expected epoch must be positive");
+        }
+        Key key = new Key(world, regionX, regionZ);
+        RegionFence fence = this.fence(key);
+        rejectHeldReadFence(fence);
+        Lock writeLock = fence.writeLock();
+        writeLock.lock();
+        try {
+            long currentEpoch = epochs.getOrDefault(key, 0L);
+            if (currentEpoch != expectedEpoch) {
+                return false;
+            }
+            if (condition != null && !condition.getAsBoolean()) {
+                return false;
+            }
+            closeLocked(key, uninstall);
+            return true;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    /** Applies the close state changes; the caller must hold the Region write lock. */
+    private void closeLocked(Key key, Runnable uninstall) {
+        epochs.remove(key);
+        closed.add(key);
+        // Publish the generation before uninstall so a stale arm can never win this close, even
+        // when the uninstall callback throws.
+        closeGenerations.merge(key, 1L, Long::sum);
+        if (uninstall != null) {
+            uninstall.run();
+        }
+    }
+
+    /** Fail fast instead of self-deadlocking when a caller holds the Region read fence. */
+    private static void rejectHeldReadFence(RegionFence fence) {
+        if (fence.readHoldCount() > 0) {
+            throw new IllegalStateException("cannot close Region fence while holding its commit read lock");
         }
     }
 
