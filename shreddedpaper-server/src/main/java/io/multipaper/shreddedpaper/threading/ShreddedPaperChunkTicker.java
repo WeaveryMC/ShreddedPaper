@@ -54,9 +54,16 @@ public class ShreddedPaperChunkTicker {
 
         CompletableFuture<Void> future = CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
 
-        if (ShreddedPaperConfiguration.get().optimizations.processTrackQueueInParallel) future = future.thenCompose(v -> this.processTrackQueueInParallel(level));
+        // Lease/tick futures may complete on loom-region-io. mainThreadProcessor.managedBlock is
+        // Level-main-thread-only, so restore thread affinity explicitly instead of inheriting the
+        // arbitrary thread that completed the last Region future.
+        if (ShreddedPaperConfiguration.get().optimizations.processTrackQueueInParallel) {
+            future = future.thenComposeAsync(v -> this.processTrackQueueInParallel(level), level.levelThread);
+        }
 
-        if (ShreddedPaperConfiguration.get().optimizations.flushQueueInParallel) future = future.thenCompose(v -> this.flushQueueInParallel(level));
+        if (ShreddedPaperConfiguration.get().optimizations.flushQueueInParallel) {
+            future = future.thenComposeAsync(v -> this.flushQueueInParallel(level), level.levelThread);
+        }
 
         return future;
     }
