@@ -6,10 +6,12 @@ The optional `loom` configuration in `shreddedpaper.yml` connects ShreddedPaper 
 
 ## Implemented scope
 
-- Acquire and renew leases for the complete 3×3 Region footprint of a tick, off tick threads.
-- Recheck the exact locked Region set immediately before the real `_tickRegion` body.
-- Reject missing, expired, standby, migrating, wrong-owner, and stale-epoch leases.
-- Preserve failed tick futures instead of treating them as successful completion.
+- Acquire and renew leases for the complete 3×3 Region footprint of a tick, off tick threads, with no partially published footprint.
+- Restrict assigned Region centers through `loom.owned-regions`; ownership failures are isolated per Region instead of crashing the global chunk system.
+- Arm each Region's shared authorizer and epoch atomically, using close generations and authorizer ownership to reject stale rearming and foreign cleanup.
+- Recheck the exact locked Region set immediately before the real `_tickRegion` body, pin the admitted epochs for all writes created by that tick, and revalidate before successful completion. Restore ShreddedPaperTickThread-worker affinity for track/flush follow-up work after asynchronous tick futures.
+- Fence actual Moonrise commits through authorization and `finishWrite`; positive epochs without an authorizer, closed fences, and writes outside the admitted footprint fail closed.
+- Stop new tick/probe admissions and tick executors before the final save, but close Loom clients and fences only after the final Moonrise RegionFile I/O flush.
 - Support namespaced world IDs such as `minecraft:overworld`; storage paths escape the namespace separator.
 - A disabled-by-default, console-only `loom-tick-probe` command for isolated tick integration tests.
 
@@ -19,7 +21,7 @@ Start the development sidecar from the pinned Loom protocol repository, then con
 
 The separate, default-off `loom.checkpoint-probe-enabled` setting enables a console-only checkpoint experiment without enabling the tick guard or requiring a sidecar. Use it only in a disposable world with no players.
 
-`/loom-checkpoint-probe restore <region-x> <region-z>` loads a complete 8×8 Region, captures chunk/block-entity, entity-slice, and POI NBT with a versioned SHA-256 checkpoint file, changes a deterministic chest/named-entity/POI fixture, and restores through Moonrise's real unload, ordered save, and reload lifecycle. The probe also pauses an injected old-epoch write at the Moonrise commit boundary and requires it to be discarded after the epoch advances. The commit hook is used only by this explicit probe.
+`/loom-checkpoint-probe restore <region-x> <region-z>` loads a complete 8×8 Region, captures chunk/block-entity, entity-slice, and POI NBT with a versioned SHA-256 checkpoint file, changes a deterministic chest/named-entity/POI fixture, and restores through Moonrise's real unload, ordered save, and reload lifecycle. The probe also pauses an injected old-epoch write at the Moonrise commit boundary and requires it to be discarded after the epoch advances. Its explicitly local-probe authorizer cannot satisfy ordinary runtime tick admission or replace a shared/closed fence; ordinary online Regions use separate shared-authority registrations.
 
 The standalone runner is `scripts/test-checkpoint-probe.sh /path/to/shreddedpaper-paperclip.jar /path/to/java`. It creates a temporary server directory, waits for bounded startup/probe results, and removes the process and files on exit.
 
@@ -42,9 +44,23 @@ scripts/test-migration-probe.sh --corrupt-checkpoint /path/to/shreddedpaper-pape
 
 The normal mode also checks premature completion, a retired-source `commit-stale` at the real Moonrise fence, target ownership after completion, and a real `AUTHORIZATION_FAILED` commit with no disk marker after coordinator shutdown. The outage assertion rejects natural lease expiry as evidence. Corruption mode requires target restore and source completion to fail without a restore receipt, then injects a source write that must be stale-discarded without reaching disk. These are loopback, disposable-world integration checks, not public-network or production evidence.
 
+## Online disjoint Region tick prototype
+
+`loom.owned-regions` is an optional list of Region centers in `x,z` form and applies to every dimension. The disposable online runner assigns Region `100,100` to node A and `104,100` to node B; their 3×3 lock footprints and Moonrise `.mca` files do not overlap. Node A is also allowed to attempt `104,100` later so the harness can prove that the shared authority rejects an overlapping acquisition before chunk loading or a tick-start callback.
+
+`loom-tick-probe <region-x> <region-z> [iterations [run-id]]` starts only after the complete lease footprint and local write fences are ready, then loads real chunks on the Level executor. Start/completion records include the run ID, owner, epoch, lease expiry, monotonic timestamp, and wall-clock timestamp. The runner also verifies lease renewal, unassigned-Region isolation, sidecar/coordinator outage behavior, and marked Moonrise writes that must not reach disk after failure.
+
+For deterministic concurrency evidence, the runner sets `LOOM_TICK_PROBE_BARRIER_DIR`, `LOOM_TICK_PROBE_BARRIER_RUN=baseline`, and `LOOM_TICK_PROBE_BARRIER_PARTIES=2` only inside its temporary test environment. Both JVMs must report post-admission arrival in that directory before either baseline tick body continues. This is a test-only rendezvous proving overlapping guarded intervals, not a performance benchmark or a production barrier.
+
+The command is:
+
+```bash
+scripts/test-online-region-ticks.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
 ## Limits
 
-This is **not yet a distributed world implementation**. It does not replicate live chunks, entities, block entities, players, or plugin state. It does not fence all asynchronous Minecraft storage I/O, and a local Region store is not a cluster-wide authority. Do not tick the same world on two JVMs with this prototype.
+This is **not yet a distributed world implementation**. It does not replicate live chunks, entities, block entities, players, level metadata, or plugin state. Independent world directories do not become a shared world-store merely because two JVMs tick disjoint Regions. Two JVMs must not tick the same Region or overlapping tick footprints concurrently, and cross-Region consistency is not provided. Ownership cleanup can wait for active commit RPCs bounded by the configured RPC timeout; this prototype does not guarantee world-tick latency or production watchdog behavior during outages.
 
 The tick-probe setting is for isolated tests only and must remain disabled on public or production servers.
 
@@ -53,6 +69,14 @@ The tick-probe setting is for isolated tests only and must remain disabled on pu
 The Loom repository's Go and Java integration tests cover lease acquisition, renewal, release, epoch fencing, concurrent writes, and control-plane transfer state. The ShreddedPaper smoke test launches a real paperclip in a temporary world, executes a real Region tick with nine leases, stops the sidecar, and verifies that a subsequent tick fails without a false completion notification.
 
 The inherited Paper registry test suites currently fail during initialization on the unchanged upstream baseline as well. That failure remains visible in CI and is not represented as a Loom test pass.
+
+### Online disjoint-tick evidence (2026-12-10)
+
+Clean-runner build [48572305237](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48572305237) completed Apply Patches, Build, and paperclip upload for commit `80f3cd9`. Its inherited suite reported 147 tests with 107 known registry initialization failures; no Loom-focused test failed. The acceptance paperclip had SHA-256 `a78da4942094ba89559e41908f11e9668052f7a0f48f472b6e4bbe7c2f788898`.
+
+The full `scripts/test-online-region-ticks.sh` run matched 24 real post-admission tick pairs across disjoint Regions `100,100` and `104,100`, with a two-process barrier proving overlap. Both nodes extended their lease expiry without changing epoch 1. The contended Region was rejected before loading/start, and the unassigned Region did not crash the chunk system. After sidecar and coordinator outages, real queued-epoch Moonrise writes at chunks 832,800 and 800,800 returned `AUTHORIZATION_FAILED/REGION_CLOSED`, with no disk marker, no stale-metric increase, and `authorization_lease_expired=false`. No main-thread dispatch error or pre-outage epoch-0 closed write was found, and cleanup returned 0 after removing processes and temporary files.
+
+This is disjoint-footprint loopback evidence only. It does not establish a shared world-store, same-Region concurrency, cross-Region consistency, public/NAT behavior, production performance, or automatic failover.
 
 ### Checkpoint evidence (2026-12-09)
 
@@ -73,5 +97,7 @@ Clean-runner build [48399501593](https://github.com/WeaveryMC/ShreddedPaper/acti
 Multiple independent normal runs of `scripts/test-migration-probe.sh` on this paperclip completed the full handoff. The final fixed-seed run reported `chunks=64`, `fixture_verified=true`, `commit_outcome=COMMITTED`, and `commit_marker_present=true` on the target, followed by `LOOM_MIGRATION_COMPLETE` with `epoch=2 owner=node-b`. The retired source then reported `LOOM_MIGRATION_STALE_PROBE` with `commit_outcome=STALE_DISCARDED` and `marker_absent=true`. After the coordinator was stopped, the target's real write reported `LOOM_MIGRATION_COMMIT_PROBE` with `commit_outcome=AUTHORIZATION_FAILED`, `marker_absent=true`, and `authorization_lease_expired=false`.
 
 The final `--corrupt-checkpoint` run changed the source payload so its SHA-256 no longer matched metadata. The target rejected it with `DATA_LOSS`; the source could not complete because the target receipt was absent, and its old-epoch authorization failed as stale. A real marked source write was then stale-discarded without reaching disk. No restore, completion, receipt, or successful write was reported.
+
+A later regression using the `85a859b` paperclip repeated the full A→B→A→B sequence. Plans advanced through epochs 2, 3, and 4 with alternating owners; every target restored 64 chunks with `fixture_verified=true` and a real `COMMITTED` marker, checkpoint checksums matched, and each retired source reported `STALE_DISCARDED` with no marker. The independent corruption regression again produced `DATA_LOSS`, no restore receipt, no source completion, and a real stale source write rejection.
 
 These tests used independent temporary worlds with the same fixed seed to model one shared world, plus independent ports, binaries, and checkpoint stores. Processes and temporary files were cleaned on exit. The evidence does not cover public NAT paths, continuous replication, player/plugin state migration, automatic failover, zero RPO/RTO, or production readiness.

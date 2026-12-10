@@ -17,6 +17,7 @@ PIDS=()
 CLEANED=0
 cleanup() {
   status=$?
+  printf 'Loom online test cleanup entry status=%d\n' "$status"
   if (( CLEANED )); then return 0; fi
   CLEANED=1
   trap - EXIT INT TERM
@@ -32,18 +33,44 @@ cleanup() {
   done
   for pid in "${PIDS[@]}"; do kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done
   exec 3>&- 4>&- 2>/dev/null || true
+  if rg -q 'Cannot execute main thread task off-main' "$WORK/server-a.log" "$WORK/server-b.log" 2>/dev/null; then
+    printf 'Forbidden main-thread dispatch failure detected\n'
+    rg -A 50 -B 8 -m 2 'Cannot execute main thread task off-main' "$WORK/server-a.log" "$WORK/server-b.log" || true
+    status=1
+  fi
+  if ! "$PYTHON" -I -c '
+import sys
+for path, outage_marker in ((sys.argv[1], "probe=outage-coordinator"), (sys.argv[2], "probe=outage-sidecar")):
+    text = open(path, errors="replace").read()
+    marker = text.find(outage_marker)
+    if marker < 0:
+        raise SystemExit(f"missing outage phase marker {outage_marker} in {path}")
+    early = text[:marker]
+    failures = [line for line in early.splitlines() if "write epoch 0 reached a closed Region fence" in line]
+    if failures:
+        print(f"epoch-0 write reached a closed fence before intentional outage in {path}:")
+        print("\n".join(failures[:20]))
+        raise SystemExit(1)
+' "$WORK/server-a.log" "$WORK/server-b.log"; then
+    status=1
+  fi
+  printf 'Loom online test cleanup diagnostics status=%d\n' "$status"
   if (( status != 0 )); then
     for file in "$WORK/coordinator.err" "$WORK/sidecar-a.err" "$WORK/sidecar-b.err"; do
-      if [[ -f $file ]]; then printf '\n--- %s ---\n' "${file##*/}" >&2; tail -120 "$file" >&2; fi
+      if [[ -f $file ]]; then printf '\n--- %s ---\n' "${file##*/}"; tail -120 "$file"; fi
     done
     for file in "$WORK/server-a.log" "$WORK/server-b.log"; do
       if [[ -f $file ]]; then
-        printf '\n--- %s diagnostics ---\n' "${file##*/}" >&2
-        rg 'LOOM|Loom|ERROR|WARN|Exception|Crash|crash|DEADLINE|UNAVAILABLE' "$file" | tail -140 >&2 || true
+        printf '\n--- %s diagnostics ---\n' "${file##*/}"
+        rg 'LOOM|Loom|ERROR|WARN|Exception|Crash|crash|DEADLINE|UNAVAILABLE' "$file" | tail -140 || true
+        printf '\n--- %s full tail ---\n' "${file##*/}"
+        tail -160 "$file"
       fi
     done
   fi
   rm -rf -- "$WORK"
+  printf 'Loom online test after-rm status=%d rm_exit=%d\n' "$status" "$?"
+  printf 'Loom online test cleanup status=%d\n' "$status"
   exit "$status"
 }
 trap cleanup EXIT INT TERM
@@ -132,7 +159,7 @@ wait_for() {
   done
   printf 'timed out waiting for %s in %s\n' "$pattern" "$file" >&2
   if [[ -f $file ]]; then
-    rg -n 'LOOM|ERROR|Exception|Crash|crash|FAILED' "$file" | tail -80 >&2 || true
+    rg -n 'LOOM|ERROR|Exception|Crash|crash|FAILED' "$file" | tail -80 || true
   fi
   return 1
 }
