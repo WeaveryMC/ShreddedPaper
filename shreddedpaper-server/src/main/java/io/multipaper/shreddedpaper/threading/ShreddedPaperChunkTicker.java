@@ -29,6 +29,7 @@ public class ShreddedPaperChunkTicker {
     private static final Logger LOGGER = LogUtils.getClassLogger();
 
     private static final ThreadLocal<LevelChunkRegion> currentlyTickingRegion = new ThreadLocal<>();
+    private static final Runnable NO_TICK_PROBE = () -> {};
 
     private final ServerChunkCache serverChunkCache;
 
@@ -41,10 +42,15 @@ public class ShreddedPaperChunkTicker {
     public CompletableFuture<Void> tickChunks(final List<MobCategory> filteredSpawningCategories, final NaturalSpawner.SpawnState spawnState) {
         ServerLevel level = this.serverChunkCache.chunkMap.level;
         List<CompletableFuture<Void>> futures = new ArrayList<>();
+        io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
 
-        level.getChunkSource().tickingRegions.forEach(
-                region -> futures.add(this.tickRegion(level, region, filteredSpawningCategories, spawnState))
-        );
+        level.getChunkSource().tickingRegions.forEach(region -> {
+            if (loom != null && !loom.owns(region.getRegionPos())) {
+                // An allowlisted node must not tick, load or spawn for a Region it does not own.
+                return;
+            }
+            futures.add(this.tickRegion(level, region, filteredSpawningCategories, spawnState, true));
+        });
 
         CompletableFuture<Void> future = CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
 
@@ -61,10 +67,16 @@ public class ShreddedPaperChunkTicker {
         CompletableFuture<Void> allFuture = CompletableFuture.completedFuture(null);
         try {
             List<CompletableFuture<Void>> futures = new ArrayList<>();
+            io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
 
             trackedEntitiesWorkerList.clear();
             level.getChunkSource().tickingRegions.forEach(
-                    region -> region.forEachTrackedEntity(trackedEntitiesWorkerList::add)
+                    region -> {
+                        if (loom != null && !loom.owns(region.getRegionPos())) {
+                            return;
+                        }
+                        region.forEachTrackedEntity(trackedEntitiesWorkerList::add);
+                    }
             );
 
             List<List<Entity>> trackedEntitiesTasks = Lists.partition(trackedEntitiesWorkerList, Math.max(1, trackedEntitiesWorkerList.size() / ShreddedPaperTickThread.THREAD_COUNT / 3));
@@ -92,22 +104,80 @@ public class ShreddedPaperChunkTicker {
         return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
     }
 
-    private CompletableFuture<Void> tickRegion(final ServerLevel level, final LevelChunkRegion region, final List<MobCategory> filteredSpawningCategories, final NaturalSpawner.SpawnState spawnState) {
+    /**
+     * Runs one Region tick behind the Loom lease and write fence.
+     *
+     * <p>Ownership and acquisition failures are per-Region outcomes: they are logged, the Region
+     * is skipped and the chunk system is never marked crashed. Every other failure (including an
+     * unexpected exception from the tick body itself) keeps the existing crash semantics.</p>
+     *
+     * @param isolateOwnershipFailure true for the chunk tick batch, where a skipped Region must
+     *                               not fail the whole world tick; false for direct probes, which
+     *                               must observe the typed failure
+     */
+    private CompletableFuture<Void> tickRegion(final ServerLevel level, final LevelChunkRegion region, final List<MobCategory> filteredSpawningCategories, final NaturalSpawner.SpawnState spawnState, final boolean isolateOwnershipFailure) {
+        return this.tickRegion(level, region, filteredSpawningCategories, spawnState, isolateOwnershipFailure,
+                NO_TICK_PROBE, NO_TICK_PROBE);
+    }
+
+    private CompletableFuture<Void> tickRegion(final ServerLevel level, final LevelChunkRegion region,
+                                               final List<MobCategory> filteredSpawningCategories,
+                                               final NaturalSpawner.SpawnState spawnState,
+                                               final boolean isolateOwnershipFailure,
+                                               final Runnable tickStarted, final Runnable tickCompleted) {
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
-        CompletableFuture<Void> ready = loom == null
-                ? CompletableFuture.completedFuture(null)
-                : loom.awaitWritable(WorldUtil.getWorldName(level), region.getRegionPos());
-        return ready.thenCompose(unused -> level.chunkScheduler.schedule(region.getRegionPos(), () -> this._tickRegion(level, region, filteredSpawningCategories, spawnState))).whenComplete((ignored, e) -> {
-            if (e != null) {
-                LogUtils.getClassLogger().error("Exception ticking region {}", region.getRegionPos(), e);
-                MinecraftServer.getServer().moonrise$setChunkSystemCrash(new RuntimeException("Ticking thread crash while ticking region " + region.getRegionPos(), e));
+        final String worldName = WorldUtil.getWorldName(level);
+        final CompletableFuture<Void> ready;
+        if (loom == null) {
+            ready = ShreddedPaperConfiguration.get().loom.enabled
+                    ? CompletableFuture.failedFuture(new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
+                            worldName, region.getRegionPos().x, region.getRegionPos().z,
+                            "Loom is enabled but its Region runtime is unavailable"))
+                    : CompletableFuture.completedFuture(null);
+        } else if (!loom.owns(region.getRegionPos())) {
+            ready = CompletableFuture.failedFuture(new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
+                    worldName, region.getRegionPos().x, region.getRegionPos().z,
+                    "Region center is not listed in loom.owned-regions"));
+        } else {
+            ready = loom.awaitWritable(worldName, region.getRegionPos());
+        }
+        return ready.thenCompose(unused -> level.chunkScheduler.schedule(region.getRegionPos(),
+                () -> this._tickRegion(level, region, filteredSpawningCategories, spawnState, tickStarted, tickCompleted)))
+                .handle((ignored, error) -> {
+            if (error == null) {
+                return null;
             }
+            io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException ownershipFailure =
+                    io.multipaper.shreddedpaper.loom.LoomRegionRuntime.ownershipFailure(error);
+            if (ownershipFailure != null) {
+                // Expected control-plane outcome. Isolate it to this Region: the world tick, the
+                // other Regions and the JVM must all keep running.
+                LOGGER.warn("Skipping Loom Region tick for {}: {}", region.getRegionPos(), ownershipFailure.getMessage());
+                if (isolateOwnershipFailure) {
+                    return null;
+                }
+                throw ownershipFailure;
+            }
+            LOGGER.error("Exception ticking region {}", region.getRegionPos(), error);
+            MinecraftServer.getServer().moonrise$setChunkSystemCrash(new RuntimeException("Ticking thread crash while ticking region " + region.getRegionPos(), error));
+            throw error instanceof java.util.concurrent.CompletionException completion
+                    ? completion : new java.util.concurrent.CompletionException(error);
         });
     }
 
     /** Test hook: use the same lease wait, lock, guard, and body as tickChunks(). */
     public CompletableFuture<Void> tickRegionForTest(ServerLevel level, LevelChunkRegion region) {
-        return this.tickRegion(level, region, java.util.List.of(), null);
+        return this.tickRegionForTest(level, region, NO_TICK_PROBE, NO_TICK_PROBE);
+    }
+
+    /**
+     * Test-only observation inside the real Region lock. {@code tickStarted} runs only after every
+     * ownership check and immediately before the first tick-body operation; {@code tickCompleted}
+     * runs after the successful body, before the Region lock is released.
+     */
+    public CompletableFuture<Void> tickRegionForTest(ServerLevel level, LevelChunkRegion region,
+                                                     Runnable tickStarted, Runnable tickCompleted) {
+        return this.tickRegion(level, region, java.util.List.of(), null, false, tickStarted, tickCompleted);
     }
 
     public static boolean isCurrentlyTickingRegion(Level level, RegionPos regionPos) {
@@ -115,7 +185,10 @@ public class ShreddedPaperChunkTicker {
         return region != null && level.equals(region.getLevel()) && regionPos.equals(region.getRegionPos());
     }
 
-    private void _tickRegion(final ServerLevel level, final LevelChunkRegion region, final List<MobCategory> filteredSpawningCategories, final NaturalSpawner.SpawnState spawnState) {
+    private void _tickRegion(final ServerLevel level, final LevelChunkRegion region,
+                             final List<MobCategory> filteredSpawningCategories,
+                             final NaturalSpawner.SpawnState spawnState,
+                             final Runnable tickStarted, final Runnable tickCompleted) {
         try {
             currentlyTickingRegion.set(region);
 
@@ -125,9 +198,20 @@ public class ShreddedPaperChunkTicker {
 
             io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
             if (loom != null) {
-                loom.requireWritable(WorldUtil.getWorldName(level), level.chunkScheduler.getRegionLocker().getLockedRegions());
+                if (!loom.owns(region.getRegionPos())) {
+                    throw new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
+                            WorldUtil.getWorldName(level), region.getRegionPos().x, region.getRegionPos().z,
+                            "Region center is not listed in loom.owned-regions");
+                }
+                loom.requireWritable(WorldUtil.getWorldName(level), region.getRegionPos(),
+                        level.chunkScheduler.getRegionLocker().getLockedRegions());
+            } else if (ShreddedPaperConfiguration.get().loom.enabled) {
+                throw new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
+                        WorldUtil.getWorldName(level), region.getRegionPos().x, region.getRegionPos().z,
+                        "Loom is enabled but its Region runtime is unavailable");
             }
 
+            tickStarted.run();
             ShreddedPaperChangesBroadcaster.setAsWorkerThread();
 
             while (region.getInternalTaskQueue().executeTask()) ;
@@ -171,6 +255,7 @@ public class ShreddedPaperChunkTicker {
             if (region.isEmpty()) {
                 level.getChunkSource().tickingRegions.remove(region.getRegionPos());
             }
+            tickCompleted.run();
         } finally {
             currentlyTickingRegion.remove();
         }

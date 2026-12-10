@@ -65,7 +65,7 @@ json_value() { "$PYTHON" -I -c 'import json,sys; print(json.load(open(sys.argv[1
 GRPC_A=$(json_value "$WORK/sidecar-a.json" grpc_address)
 GRPC_B=$(json_value "$WORK/sidecar-b.json" grpc_address)
 write_server() {
-  local name=$1 node=$2 grpc=$3
+  local name=$1 node=$2 grpc=$3 region=$4
   mkdir -p "$WORK/server-$name"
   printf 'eula=true\n' > "$WORK/server-$name/eula.txt"
   cat > "$WORK/server-$name/server.properties" <<PROPERTIES
@@ -76,6 +76,7 @@ enable-query=false
 enable-rcon=false
 level-name=world
 level-seed=848269240
+spawn-chunk-radius=0
 view-distance=2
 simulation-distance=2
 spawn-protection=0
@@ -86,6 +87,7 @@ loom:
   enabled: true
   tick-probe-enabled: true
   migration-probe-enabled: true
+  owned-regions: ["$region,100"]
   node-id: node-$node
   sidecar-address: $grpc
   lease-duration-millis: 30000
@@ -95,8 +97,8 @@ loom:
   rpc-timeout-millis: 3000
 YAML
 }
-write_server a a "$GRPC_A"
-write_server b b "$GRPC_B"
+write_server a a "$GRPC_A" 100
+write_server b b "$GRPC_B" 104
 mkfifo "$WORK/a.fifo" "$WORK/b.fifo"
 exec 3<>"$WORK/a.fifo"
 exec 4<>"$WORK/b.fifo"
@@ -112,48 +114,70 @@ wait_for() {
     elapsed=$((elapsed + 1))
   done
   printf 'timed out waiting for %s in %s\n' "$pattern" "$file" >&2
+  if [[ -f $file ]]; then
+    rg -n 'LOOM|ERROR|Exception|Crash|crash|FAILED' "$file" | tail -80 >&2 || true
+  fi
   return 1
 }
 wait_for "$WORK/server-a.log" 'Done \(' 180
 wait_for "$WORK/server-b.log" 'Done \(' 180
 cat > "$WORK/py/verify.py" <<'PY'
 import json, re, sys
-records = []
-for path in sys.argv[1:3]:
+expected = ((sys.argv[1], 100, "node-a"), (sys.argv[2], 104, "node-b"))
+intervals = []
+pattern = re.compile(
+    r"LOOM_TICK_PROBE (started|completed) .*?region=RegionPos\[(-?\d+), (-?\d+)\].*?"
+    r"iteration=(\d+).*?owner=(\S+).*?epoch=(\d+).*?nanoTime=(\d+) unixTimeNanos=(\d+)"
+)
+for path, expected_x, expected_owner in expected:
+    pending = {}
+    completed = set()
     for line in open(path, errors="replace"):
         if "LOOM_TICK_PROBE " not in line:
             continue
-        match = re.search(r"LOOM_TICK_PROBE (started|completed) .*?region=RegionPos\[(-?\d+), (-?\d+)\].*?iteration=(\d+).*?nanoTime=(\d+)", line)
-        if match:
-            records.append((match.group(1), int(match.group(2)), int(match.group(3)), int(match.group(4)), int(match.group(5)), line))
-if not records:
-    raise SystemExit("no tick probe records in " + ", ".join(sys.argv[1:]))
-left = [r for r in records if r[1] == 100]
-right = [r for r in records if r[1] == 104]
-if len(left) < 12 or len(right) < 12:
-    raise SystemExit("expected at least 12 records for both disjoint Regions")
-if any(r[0] == "completed" and r[2] != 100 for r in left + right):
-    raise SystemExit("tick completed for an unexpected Region")
-intervals = []
-for kind, x, z, iteration, nano, line in records:
-    if kind == "started":
-        intervals.append([nano, None, x, z, iteration])
-    else:
-        for interval in reversed(intervals):
-            if interval[1] is None and interval[2] == x and interval[3] == z and interval[4] == iteration:
-                interval[1] = nano
-                break
-complete = [i for i in intervals if i[1] is not None]
-if len(complete) < 6:
-    raise SystemExit("not enough started/completed pairs")
+        match = pattern.search(line)
+        if not match:
+            continue
+        kind, x, z, iteration, owner, epoch, nano, wall = match.groups()
+        x, z, iteration, epoch, nano, wall = map(int, (x, z, iteration, epoch, nano, wall))
+        if (x, z) != (expected_x, 100):
+            raise SystemExit(f"unexpected Region {x},{z} in {path}")
+        if owner != expected_owner or epoch <= 0:
+            raise SystemExit(f"invalid owner/epoch {owner}/{epoch} in {path}: {line.strip()}")
+        key = (expected_x, iteration)
+        if kind == "started":
+            if key in pending:
+                raise SystemExit(f"duplicate started record for {key} in {path}")
+            pending[key] = (wall, epoch)
+        else:
+            if key not in pending or key in completed:
+                raise SystemExit(f"unmatched/duplicate completed record for {key} in {path}")
+            started_wall, started_epoch = pending[key]
+            if started_epoch != epoch:
+                raise SystemExit(f"epoch changed inside tick {key}: {started_epoch} -> {epoch}")
+            if wall < started_wall:
+                raise SystemExit(f"non-monotonic wall clock inside tick {key}")
+            intervals.append((expected_x, iteration, started_wall, wall, nano, epoch, owner))
+            completed.add(key)
+    expected_iterations = set(range(1, 13))
+    if set(pending) != {(expected_x, i) for i in expected_iterations} or completed != set(pending):
+        raise SystemExit(f"missing started/completed pairs in {path}: started={len(pending)}, completed={len(completed)}")
+
 overlap = False
-for a in complete:
-    for b in complete:
-        if a[2:] != b[2:] and a[0] < b[1] and b[0] < a[1]:
+for a in intervals:
+    for b in intervals:
+        if a[0] != b[0] and a[2] < b[3] and b[2] < a[3]:
             overlap = True
 if not overlap:
-    raise SystemExit("no overlapping real tick intervals")
-print(json.dumps({"records": len(records), "completed_pairs": len(complete), "overlap": True}))
+    raise SystemExit("no overlapping actual post-admission Region tick intervals")
+print(json.dumps({
+    "records": len(intervals) * 2,
+    "completed_pairs": len(intervals),
+    "overlap": True,
+    "regions": sorted({i[0] for i in intervals}),
+    "owners": sorted({i[6] for i in intervals}),
+    "epochs": {str(x): sorted({i[5] for i in intervals if i[0] == x}) for x in (100, 104)},
+}))
 PY
 printf 'loom-tick-probe 100 100 12\n' >&3
 printf 'loom-tick-probe 104 100 12\n' >&4

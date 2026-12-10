@@ -70,8 +70,7 @@ public final class LoomMigrationProbe {
                         }
                     }
                     LoomCheckpointFixture.prepare(level, region);
-                    LoomWriteFence.activate(level, region, lease.epoch());
-                    registerAuthorizer(level, region, control);
+                    armAuthorizer(level, region, control, lease.epoch());
                     LoomRegionCheckpoint.Capture capture = LoomRegionCheckpoint.capture(level, region, lease.epoch());
                     LoomRegionRestore.drain(level);
                     return new Captured(lease, capture);
@@ -166,8 +165,7 @@ public final class LoomMigrationProbe {
                                         // Fail closed from the moment the shared authority activates this
                                         // target. Cleanup may close the client but never removes the
                                         // authorizer, so later writes fail instead of reverting to local-only.
-                                        registerAuthorizer(level, region, control);
-                                        LoomWriteFence.activate(level, region, activatedPlan.getEpoch());
+                                        armAuthorizer(level, region, control, activatedPlan.getEpoch());
                                         // A restore can outlive the short authority lease. Keep the
                                         // activated target lease alive for the whole restore; any failed
                                         // renewal aborts this accept instead of masking an outage.
@@ -183,8 +181,7 @@ public final class LoomMigrationProbe {
                                 // Register and activate before decoding or restoring the checkpoint so
                                 // any failure after activation leaves the Region failing closed. Cleanup
                                 // may close the client but never removes the registered authorizer.
-                                registerAuthorizer(level, region, control);
-                                LoomWriteFence.activate(level, region, accepted.plan().getEpoch());
+                                armAuthorizer(level, region, control, accepted.plan().getEpoch());
                                 accepted.leaseKeeper().requireHealthy();
                                 LoomRegionCheckpoint.Capture capture =
                                         readCheckpoint(accepted.payload().getPayload().toByteArray());
@@ -590,14 +587,25 @@ public final class LoomMigrationProbe {
         // Ordinary Regions that never registered an authorizer are unaffected.
     }
 
+    private static void armAuthorizer(ServerLevel level, RegionPos region, RegionControlClient control, long epoch) {
+        RegionId id = prepareAuthorizerRegistration(level, region, control);
+        LoomWriteFence.armRegion(WorldUtil.getWorldName(level), region.x, region.z, epoch,
+                (world, chunkX, chunkZ, writeEpoch) -> control.authorizeWrite(id, writeEpoch));
+    }
+
     private static void registerAuthorizer(ServerLevel level, RegionPos region, RegionControlClient control) {
-        RegionId id = regionId(level, region);
+        RegionId id = prepareAuthorizerRegistration(level, region, control);
+        LoomWriteFence.registerAuthorizer(level, region,
+                (world, chunkX, chunkZ, epoch) -> control.authorizeWrite(id, epoch));
+    }
+
+    private static RegionId prepareAuthorizerRegistration(ServerLevel level, RegionPos region,
+                                                           RegionControlClient control) {
         Prepared retired = RETIRED.remove(key(level, region));
         if (retired != null && retired.control() != control) {
             closeQuietly(retired.control());
         }
-        LoomWriteFence.registerAuthorizer(level, region,
-                (world, chunkX, chunkZ, epoch) -> control.authorizeWrite(id, epoch));
+        return regionId(level, region);
     }
 
     private static RegionId regionId(ServerLevel level, RegionPos region) {

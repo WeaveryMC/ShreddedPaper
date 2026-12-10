@@ -4,6 +4,7 @@ import io.papermc.paper.configuration.ConfigurationPart;
 import org.spongepowered.configurate.objectmapping.meta.Comment;
 
 import java.util.List;
+import java.util.Set;
 
 @SuppressWarnings({ "InnerClassMayBeStatic" })
 public class ShreddedPaperConfiguration extends ConfigurationPart {
@@ -36,6 +37,14 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean checkpointProbeEnabled = false;
         @Comment("Two-JVM ordered checkpoint handoff experiment. Never enable on an existing world.")
         public boolean migrationProbeEnabled = false;
+        @Comment("""
+                Optional Region ownership allowlist. Each entry is a Region center formatted as 'x,z'.
+                Empty keeps the default behavior of ticking every Region. When non-empty, only the
+                listed Region centers may tick, in every dimension (Overworld, Nether and End), and
+                every other Region is treated as not assigned to this node: it never ticks, ticks
+                never load or spawn for it, and a direct tick probe for it fails without crashing.
+                This is a local tick guard, not a world-store replication mechanism.""")
+        public Set<String> ownedRegions = Set.of();
         public String checkpointDirectory = "loom-checkpoints";
         public String nodeId = "";
         public String sidecarAddress = "127.0.0.1:50051";

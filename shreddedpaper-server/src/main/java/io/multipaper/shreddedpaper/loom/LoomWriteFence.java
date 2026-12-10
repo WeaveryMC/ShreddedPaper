@@ -20,9 +20,18 @@ import java.util.function.Supplier;
 /**
  * JVM-local write epochs plus explicitly region-scoped remote commit authorization.
  *
- * <p>Local epoch consistency is checked for every captured write. Remote authorization is only
- * attempted for a Region that has a registered authorizer and only for a positive epoch, so
- * Regions that are not part of a migration never talk to the shared authority.</p>
+ * <p>Local epoch consistency is checked for every captured write. A positive epoch means the
+ * Region is fenced and therefore requires a registered Region-scoped authorizer: a positive-epoch
+ * write with no authorizer fails closed as {@link AuthorizationFailureException} instead of
+ * committing locally. An epoch-0 write that reaches a Region with a registered authorizer is a
+ * fail-closed error too; it must never bypass the authorization that was installed for that
+ * Region.</p>
+ *
+ * <p>Closing a Region ({@link #closeRegion(String, int, int)}) removes its authorizer and marks
+ * its local fence closed. Queued writes, including writes that captured epoch 0 before the fence
+ * existed, then fail closed until {@link #activate(String, int, int, long)} installs a new epoch.
+ * This is what keeps an ownership loss from silently downgrading a queued write to a local-only
+ * commit.</p>
  *
  * <p>A commit is fenced by the Region's read/write lock. {@link #beginCommit} takes the read lock
  * after any probe-gate wait and validates the captured epoch while holding it; the returned
@@ -52,7 +61,41 @@ public final class LoomWriteFence {
      * outcome before this returns. Commits that start afterwards observe the advanced epoch.</p>
      */
     public static long activate(ServerLevel world, RegionPos region, long epoch) {
-        return EPOCHS.activate(WorldUtil.getWorldName(world), region.x, region.z, epoch);
+        return activate(WorldUtil.getWorldName(world), region, epoch);
+    }
+
+    /** Version-independent activation used by the tick path before it takes any Minecraft lock. */
+    public static long activate(String worldName, RegionPos region, long epoch) {
+        return activate(worldName, region.x, region.z, epoch);
+    }
+
+    public static long activate(String worldName, int regionX, int regionZ, long epoch) {
+        return EPOCHS.activate(worldName, regionX, regionZ, epoch);
+    }
+
+    /**
+     * Installs the Region authorizer and activates its epoch under one Region write fence, so a
+     * commit can never observe the new epoch without the authorizer (and therefore never bypass
+     * remote authorization). The authorizer itself performs no RPC until a later commit boundary.
+     */
+    public static long armRegion(String worldName, int regionX, int regionZ, long epoch, CommitAuthorizer authorizer) {
+        if (authorizer == null) {
+            throw new IllegalArgumentException("authorizer is required");
+        }
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        return EPOCHS.arm(worldName, regionX, regionZ, epoch, () -> AUTHORIZERS.put(key, authorizer));
+    }
+
+    public static long currentEpoch(String worldName, int regionX, int regionZ) {
+        return EPOCHS.current(worldName, regionX, regionZ);
+    }
+
+    public static long currentEpoch(ServerLevel world, int regionX, int regionZ) {
+        return currentEpoch(WorldUtil.getWorldName(world), regionX, regionZ);
+    }
+
+    public static boolean isClosed(String worldName, int regionX, int regionZ) {
+        return EPOCHS.isClosed(worldName, regionX, regionZ);
     }
 
     public static long capture(ServerLevel world, int chunkX, int chunkZ) {
@@ -93,18 +136,63 @@ public final class LoomWriteFence {
 
     /** Registers a remote authorizer for exactly one Region; other Regions stay local-only. */
     public static void registerAuthorizer(ServerLevel world, RegionPos region, CommitAuthorizer authorizer) {
+        registerAuthorizer(WorldUtil.getWorldName(world), region, authorizer);
+    }
+
+    /** Region-scoped authorizer registration used by the tick path without a {@link ServerLevel}. */
+    public static void registerAuthorizer(String worldName, RegionPos region, CommitAuthorizer authorizer) {
+        registerAuthorizer(worldName, region.x, region.z, authorizer);
+    }
+
+    public static void registerAuthorizer(String worldName, int regionX, int regionZ, CommitAuthorizer authorizer) {
         if (authorizer == null) {
             throw new IllegalArgumentException("authorizer is required");
         }
-        AUTHORIZERS.put(new RegionKey(WorldUtil.getWorldName(world), region.x, region.z), authorizer);
+        AUTHORIZERS.put(new RegionKey(worldName, regionX, regionZ), authorizer);
     }
 
     public static void unregisterAuthorizer(ServerLevel world, RegionPos region) {
-        AUTHORIZERS.remove(new RegionKey(WorldUtil.getWorldName(world), region.x, region.z));
+        unregisterAuthorizer(WorldUtil.getWorldName(world), region);
+    }
+
+    public static void unregisterAuthorizer(String worldName, RegionPos region) {
+        AUTHORIZERS.remove(new RegionKey(worldName, region.x, region.z));
     }
 
     public static boolean hasAuthorizer(ServerLevel world, RegionPos region) {
-        return AUTHORIZERS.containsKey(new RegionKey(WorldUtil.getWorldName(world), region.x, region.z));
+        return hasAuthorizer(WorldUtil.getWorldName(world), region);
+    }
+
+    public static boolean hasAuthorizer(String worldName, RegionPos region) {
+        return hasAuthorizer(worldName, region.x, region.z);
+    }
+
+    public static boolean hasAuthorizer(String worldName, int regionX, int regionZ) {
+        return AUTHORIZERS.containsKey(new RegionKey(worldName, regionX, regionZ));
+    }
+
+    /**
+     * Fences a Region closed after an ownership loss: every queued write, including an epoch-0
+     * write captured before any activation, fails closed until a new epoch is activated.
+     *
+     * <p>Authorizer removal and closing happen under the same Region write fence. Removing the
+     * authorizer first would let a positive-epoch commit acquire its read fence in between and
+     * take the no-authorizer path, so both steps are published atomically instead. Closing is
+     * monotonic with respect to activation: a concurrent
+     * {@link #armRegion(String, int, int, long, CommitAuthorizer)} that wins afterwards
+     * legitimately reopens the Region.</p>
+     */
+    public static void closeRegion(ServerLevel world, RegionPos region) {
+        closeRegion(WorldUtil.getWorldName(world), region);
+    }
+
+    public static void closeRegion(String worldName, RegionPos region) {
+        closeRegion(worldName, region.x, region.z);
+    }
+
+    public static void closeRegion(String worldName, int regionX, int regionZ) {
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        EPOCHS.close(worldName, regionX, regionZ, () -> AUTHORIZERS.remove(key));
     }
 
     /**
@@ -120,6 +208,7 @@ public final class LoomWriteFence {
             RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
             String worldName = WorldUtil.getWorldName(world);
             return EPOCHS.current(worldName, region.x, region.z) > 0
+                    || EPOCHS.isClosed(worldName, region.x, region.z)
                     || AUTHORIZERS.containsKey(new RegionKey(worldName, region.x, region.z));
         } catch (RuntimeException exception) {
             // A metadata failure must not make a storage failure look like a successful write.
@@ -141,13 +230,18 @@ public final class LoomWriteFence {
      *
      * <p>Only a gRPC {@code FAILED_PRECONDITION} from the shared authority is a stale write.
      * Identity/permission/malformed responses, UNAVAILABLE/DEADLINE and gate timeouts are
-     * authorization failures and must not delete data as if the epoch were stale.</p>
+     * authorization failures and must not delete data as if the epoch were stale. A missing
+     * Region authorizer for a positive epoch is also an authorization failure.</p>
      *
      * @return a guard holding the Region read lock and the optional consumed probe gate
      */
     public static CommitGuard beginCommit(ServerLevel world, int chunkX, int chunkZ, long epoch) {
+        return beginCommit(WorldUtil.getWorldName(world), chunkX, chunkZ, epoch);
+    }
+
+    /** Version-independent commit entry shared by the Moonrise hook and focused fencing tests. */
+    static CommitGuard beginCommit(String worldName, int chunkX, int chunkZ, long epoch) {
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
-        String worldName = WorldUtil.getWorldName(world);
         CommitGate gate = awaitProbeGate(worldName, chunkX, chunkZ, epoch);
 
         final LoomEpochTable.ReadFence readFence;
@@ -156,6 +250,20 @@ public final class LoomWriteFence {
         } catch (LoomEpochTable.StaleWriteException exception) {
             recordStale(gate);
             throw exception;
+        } catch (LoomEpochTable.RegionClosedException exception) {
+            // Ownership was lost or the runtime shut down. Retain the queued data and fail the
+            // write instead of discarding it as a superseded epoch.
+            AuthorizationFailureException failure = new AuthorizationFailureException(
+                    "write epoch " + epoch + " reached a closed Region fence", exception, "REGION_CLOSED");
+            recordAuthorizationFailure(gate, failure.status(), failure.getMessage());
+            throw failure;
+        } catch (LoomEpochTable.UnfencedWriteException exception) {
+            // The write was captured before the Region was fenced. Fail it closed and retain the
+            // data instead of letting it bypass authorization or dropping it as stale.
+            AuthorizationFailureException failure = new AuthorizationFailureException(
+                    "untagged write reached a Region that is now fenced", exception, "UNFENCED_WRITE");
+            recordAuthorizationFailure(gate, failure.status(), failure.getMessage());
+            throw failure;
         } catch (RuntimeException exception) {
             AuthorizationFailureException failure = new AuthorizationFailureException(
                     "write authorization failed for epoch " + epoch, exception, "LOCAL");
@@ -167,16 +275,30 @@ public final class LoomWriteFence {
         boolean handedOff = false;
         try {
             if (epoch <= 0) {
-                // An untagged Region is local-only by definition, but the read lock still orders
-                // this write against a later activation.
+                // acquireRead just proved the local epoch is still 0. A Region can nevertheless be
+                // fenced by an authorizer that was registered before its activation (the migration
+                // target path does exactly that). Allowing this write would silently bypass the
+                // authorization, so an untagged write in such a Region fails closed.
+                if (AUTHORIZERS.containsKey(new RegionKey(worldName, region.x, region.z))) {
+                    throw new AuthorizationFailureException(
+                            "epoch-0 write reached a Region with a registered authorizer; refusing to bypass authorization",
+                            null, "UNFENCED_WRITE");
+                }
+                // An untagged Region without any fence is local-only by definition, but the read
+                // lock still orders this write against a later activation.
                 handedOff = true;
                 return guard;
             }
             CommitAuthorizer authorizer = AUTHORIZERS.get(new RegionKey(worldName, region.x, region.z));
             if (authorizer == null) {
-                // Unregistered Regions never remote-authorize.
-                handedOff = true;
-                return guard;
+                // A positive local epoch means the Region is fenced. Committing locally without
+                // the authorizer would silently bypass authorization (for example if an
+                // authorizer were removed before the Region was closed), so this fails closed
+                // and retains the queued data.
+                throw new AuthorizationFailureException(
+                        "no Region authorizer is installed for write epoch " + epoch
+                                + "; refusing a local-only commit",
+                        null, "NO_AUTHORIZER");
             }
             try {
                 authorizer.authorize(worldName, chunkX, chunkZ, epoch);
@@ -313,14 +435,25 @@ public final class LoomWriteFence {
         gate.settle(outcome);
     }
 
+    /**
+     * Releases the outstanding checkpoint probe gate. This deliberately does not touch Region
+     * epochs or authorizers: removing an authorizer globally would let a positive-epoch commit
+     * fall through to a local-only commit after an ownership loss or shutdown. Region lifecycle
+     * owners remove an authorizer and close the Region together through
+     * {@link #closeRegion(String, int, int)}. Direct unregistration leaves the positive epoch in
+     * place, so subsequent commits still fail closed with {@code NO_AUTHORIZER}.
+     */
     public static void clear() {
-        EPOCHS.clear();
-        AUTHORIZERS.clear();
         CommitGate gate = PROBE_GATE.getAndSet(null);
         if (gate != null) {
             gate.release();
             gate.abandonIfUnclaimed("checkpoint commit gate was cleared");
         }
+    }
+
+    /** Test seam: the shared epoch table, used to assert fence and authorizer atomicity. */
+    static LoomEpochTable epochTableForTesting() {
+        return EPOCHS;
     }
 
     @FunctionalInterface

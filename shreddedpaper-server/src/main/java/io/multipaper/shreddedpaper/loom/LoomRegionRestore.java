@@ -73,9 +73,20 @@ public final class LoomRegionRestore {
                 throw new IllegalStateException("local epoch " + oldEpoch
                         + " is ahead of the authority epoch " + targetEpoch);
             }
+            if (!LoomWriteFence.hasAuthorizer(level, region)) {
+                throw new IllegalStateException("shared-authority restore requires an armed Region authorizer");
+            }
             newEpoch = LoomWriteFence.activate(level, region, targetEpoch);
         } else {
-            newEpoch = LoomWriteFence.activate(level, region, Math.max(oldEpoch, checkpoint.epoch()) + 1);
+            long restoreEpoch = Math.max(oldEpoch, checkpoint.epoch()) + 1;
+            if (LoomWriteFence.hasAuthorizer(level, region)) {
+                newEpoch = LoomWriteFence.activate(level, region, restoreEpoch);
+            } else {
+                // Standalone checkpoint restores are explicitly local-only. Shared restores always
+                // take the targetEpoch branch above and require a remote authorizer.
+                newEpoch = LoomWriteFence.armRegion(WorldUtil.getWorldName(level), region.x, region.z, restoreEpoch,
+                        (writeWorld, chunkX, chunkZ, writeEpoch) -> { });
+            }
         }
         LoomWriteFence.releaseProbeGate();
         if (afterProbeGateRelease != null) {

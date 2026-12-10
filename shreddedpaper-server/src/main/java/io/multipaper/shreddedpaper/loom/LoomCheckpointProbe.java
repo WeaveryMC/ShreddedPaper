@@ -77,7 +77,11 @@ public final class LoomCheckpointProbe {
                     LoomCheckpointFixture fixture = restore ? LoomCheckpointFixture.prepare(level, region) : null;
                     long epoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
                     if (epoch == 0) {
-                        epoch = LoomWriteFence.activate(level, region, 1);
+                        // The standalone checkpoint probe has no shared authority by design. Install
+                        // an explicit local-only authorizer rather than abusing a missing-authorizer
+                        // bypass; shared-authority writes never use this callback.
+                        epoch = LoomWriteFence.armRegion(WorldUtil.getWorldName(level), region.x, region.z, 1,
+                                (writeWorld, chunkX, chunkZ, writeEpoch) -> { });
                     }
                     return new Session(LoomRegionCheckpoint.capture(level, region, epoch), fixture);
                 }))

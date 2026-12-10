@@ -1,5 +1,7 @@
 package io.multipaper.shreddedpaper.loom;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
@@ -25,12 +27,35 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * <p>Locks are never removed while this table is alive. A Region fence is a small object and a
  * bounded world has a bounded number of Regions, so retaining it avoids unsafe reuse races and
  * keeps activation and commit ordering valid for the lifetime of the process.</p>
+ *
+ * <p>A Region fence can also be <em>closed</em>. Closing removes the active epoch and marks the
+ * Region fail-closed: every commit for it, including an epoch-0 commit captured before any
+ * activation, is rejected until a later {@link #activate(String, int, int, long)} installs a new
+ * epoch. Ownership loss closes a Region fence so queued writes cannot silently revert to
+ * local-only commits. Closing accepts an uninstall callback that runs under the same Region write
+ * fence, which makes authorizer removal atomic with the close instead of racing a commit that
+ * already acquired the read fence.</p>
  */
 public final class LoomEpochTable {
     private final ConcurrentHashMap<Key, Long> epochs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Key, RegionFence> fences = new ConcurrentHashMap<>();
+    private final Set<Key> closed = ConcurrentHashMap.newKeySet();
 
     public long activate(String world, int regionX, int regionZ, long epoch) {
+        return this.arm(world, regionX, regionZ, epoch, null);
+    }
+
+    /**
+     * Activates the epoch and runs {@code install} while the Region write fence is held, so a
+     * Region authorizer becomes visible atomically with the epoch advance. No commit can execute
+     * between the authorizer installation and the new epoch, and no commit can observe the new
+     * epoch without the authorizer.
+     *
+     * <p>The backwards-epoch check runs before {@code install}: a rejected arming must never
+     * replace the authorizer of the epoch that is still active. If {@code install} itself throws,
+     * the epoch and the closed marker are left untouched.</p>
+     */
+    public long arm(String world, int regionX, int regionZ, long epoch, Runnable install) {
         if (epoch <= 0) {
             throw new IllegalArgumentException("epoch must be positive");
         }
@@ -44,12 +69,19 @@ public final class LoomEpochTable {
         Lock writeLock = fence.writeLock();
         writeLock.lock();
         try {
-            return epochs.compute(key, (ignored, current) -> {
-                if (current != null && current > epoch) {
-                    throw new IllegalArgumentException("epoch cannot go backwards");
-                }
-                return epoch;
-            });
+            long current = epochs.getOrDefault(key, 0L);
+            if (current > epoch) {
+                // Reject before install so the live epoch's authorizer is never replaced.
+                throw new IllegalArgumentException("epoch cannot go backwards");
+            }
+            if (install != null) {
+                install.run();
+            }
+            epochs.put(key, epoch);
+            // Reopening clears the fail-closed marker only after the epoch and the authorizer are
+            // both installed; a reader cannot observe an armed epoch without its authorizer.
+            closed.remove(key);
+            return epoch;
         } finally {
             writeLock.unlock();
         }
@@ -62,6 +94,48 @@ public final class LoomEpochTable {
     public void require(String world, int regionX, int regionZ, long epoch) {
         Key key = new Key(world, regionX, regionZ);
         require(epoch, epochs.getOrDefault(key, 0L));
+    }
+
+    /** Closes a Region fence: no commit is allowed until a new epoch is activated. */
+    public void close(String world, int regionX, int regionZ) {
+        this.close(world, regionX, regionZ, null);
+    }
+
+    /**
+     * Closes the Region and runs {@code uninstall} while the Region write fence is held.
+     *
+     * <p>This is the only safe way to remove a Region authorizer: a positive-epoch commit that
+     * already holds the read fence keeps the authorizer until it releases, and a commit that
+     * starts later observes the Region as closed. The epoch is removed and the closed marker is
+     * set before {@code uninstall}; a failure inside {@code uninstall} therefore leaves the
+     * Region fail-closed, never silently downgraded.</p>
+     */
+    public void close(String world, int regionX, int regionZ, Runnable uninstall) {
+        Key key = new Key(world, regionX, regionZ);
+        Lock writeLock = this.fence(key).writeLock();
+        writeLock.lock();
+        try {
+            epochs.remove(key);
+            closed.add(key);
+            if (uninstall != null) {
+                uninstall.run();
+            }
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    /** Closes every Region that has ever been fenced by this table. */
+    public void closeAll() {
+        Set<Key> keys = new HashSet<>(this.epochs.keySet());
+        keys.addAll(this.closed);
+        for (Key key : keys) {
+            this.close(key.world(), key.regionX(), key.regionZ());
+        }
+    }
+
+    public boolean isClosed(String world, int regionX, int regionZ) {
+        return closed.contains(new Key(world, regionX, regionZ));
     }
 
     private static void require(long epoch, long current) {
@@ -82,7 +156,17 @@ public final class LoomEpochTable {
         Lock readLock = this.fence(key).readLock();
         readLock.lock();
         try {
-            require(epoch, epochs.getOrDefault(key, 0L));
+            if (closed.contains(key)) {
+                throw new RegionClosedException("Region fence is closed for " + key);
+            }
+            long current = epochs.getOrDefault(key, 0L);
+            if (epoch == 0 && current > 0) {
+                // An untagged write was captured before this Region was fenced. It is not a
+                // superseded epoch that may be dropped: retain its data and fail the write.
+                throw new UnfencedWriteException(
+                        "untagged write reached a fenced Region (current epoch " + current + ")");
+            }
+            require(epoch, current);
             return new ReadFence(readLock);
         } catch (RuntimeException | Error throwable) {
             readLock.unlock();
@@ -96,6 +180,7 @@ public final class LoomEpochTable {
         writeLock.lock();
         try {
             epochs.remove(key);
+            closed.remove(key);
         } finally {
             writeLock.unlock();
         }
@@ -103,6 +188,7 @@ public final class LoomEpochTable {
 
     public void clear() {
         epochs.clear();
+        closed.clear();
     }
 
     private RegionFence fence(Key key) {
@@ -156,6 +242,27 @@ public final class LoomEpochTable {
 
     public static final class StaleWriteException extends IllegalStateException {
         public StaleWriteException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * An epoch-0 write captured before the Region was fenced reached the commit boundary. It is
+     * rejected and its data is retained, never treated as a superseded epoch.
+     */
+    public static final class UnfencedWriteException extends IllegalStateException {
+        public UnfencedWriteException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * The Region fence was closed by an ownership loss or runtime shutdown. This is deliberately
+     * not a {@link StaleWriteException}: a closed fence must retain the queued data and fail the
+     * write, not discard it as a superseded epoch.
+     */
+    public static final class RegionClosedException extends IllegalStateException {
+        public RegionClosedException(String message) {
             super(message);
         }
     }
