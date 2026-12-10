@@ -1,0 +1,5 @@
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1099,1 +_,2 @@
+         MoonriseRegionFileIO.flush(this);
++        ShreddedPaperTickThread.closeLoom(); // ShreddedPaper

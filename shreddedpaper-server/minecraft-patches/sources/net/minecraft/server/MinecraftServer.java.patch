@@ -84,9 +84,6 @@
              }
  
              this.waitUntilNextTick();
-@@ -1099,1 +_,2 @@
-         MoonriseRegionFileIO.flush(this);
-+        ShreddedPaperTickThread.closeLoom(); // ShreddedPaper
 @@ -1275,7 +_,9 @@
              // Paper start
              LOGGER.info("Running delayed init tasks");
