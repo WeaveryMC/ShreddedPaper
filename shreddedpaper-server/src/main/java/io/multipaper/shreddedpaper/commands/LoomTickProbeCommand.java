@@ -64,10 +64,11 @@ public final class LoomTickProbeCommand extends Command {
         RegionPos position = new RegionPos(regionX, regionZ);
         LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(position);
         io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
+        final int iterationCount = iterations;
         long ticket = ChunkTaskScheduler.getNextChunkLoadId();
         List<java.util.concurrent.CompletableFuture<Void>> ticks = new ArrayList<>();
         LoomCheckpointProbe.loadAndHold(level, position, ticket).thenRun(() -> {
-            for (int iteration = 1; iteration <= iterations; iteration++) {
+            for (int iteration = 1; iteration <= iterationCount; iteration++) {
                 final int currentIteration = iteration;
                 long started = System.nanoTime();
                 Lease lease = currentLease(level, position);
@@ -102,7 +103,7 @@ public final class LoomTickProbeCommand extends Command {
                                         WorldUtil.getWorldName(level), position, releaseError);
                             }
                         }));
-        sender.sendMessage("Scheduled " + iterations + " real Region tick probe(s) for " + WorldUtil.getWorldName(level)
+        sender.sendMessage("Scheduled " + iterationCount + " real Region tick probe(s) for " + WorldUtil.getWorldName(level)
                 + " " + position);
         return true;
     }
