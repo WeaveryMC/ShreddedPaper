@@ -48,6 +48,24 @@ public class ShreddedPaperTickThread extends TickThread {
     }
 
     public static void stopServer() {
+        // Stop Region work first, but keep Loom leases and authorizers alive for the server's final
+        // save. closeLoom() is called only after MoonriseRegionFileIO.flush() has completed.
+        executor.shutdown();
+        try {
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            executor.shutdownNow();
+            throw new RuntimeException("Interrupted while stopping ShreddedPaper tick threads", exception);
+        }
+        if (!executor.isTerminated()) {
+            LOGGER.warn("Failed to stop tick threads after 5 seconds. Terminating...");
+            executor.shutdownNow();
+        }
+    }
+
+    /** Called by MinecraftServer after the final save and Moonrise RegionFile I/O flush. */
+    public static void closeLoom() {
         Throwable failure = null;
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
         try {
@@ -65,24 +83,6 @@ public class ShreddedPaperTickThread extends TickThread {
             } else {
                 failure.addSuppressed(throwable);
             }
-        }
-
-        // Client/fence cleanup failures must never leave the tick executor running.
-        executor.shutdown();
-        try {
-            executor.awaitTermination(5, TimeUnit.SECONDS);
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            if (failure == null) {
-                failure = exception;
-            } else {
-                failure.addSuppressed(exception);
-            }
-            executor.shutdownNow();
-        }
-        if (!executor.isTerminated()) {
-            LOGGER.warn("Failed to stop tick threads after 5 seconds. Terminating...");
-            executor.shutdownNow();
         }
         if (failure instanceof RuntimeException runtimeException) {
             throw runtimeException;

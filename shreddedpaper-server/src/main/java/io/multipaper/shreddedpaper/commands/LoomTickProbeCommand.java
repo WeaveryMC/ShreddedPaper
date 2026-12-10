@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import mc.weavery.loom.region.Lease;
@@ -86,8 +87,12 @@ public final class LoomTickProbeCommand extends Command {
         final int iterationCount = iterations;
         long ticket = ChunkTaskScheduler.getNextChunkLoadId();
         List<java.util.concurrent.CompletableFuture<Void>> ticks = new ArrayList<>();
+        AtomicBoolean loadStarted = new AtomicBoolean();
         runtime.awaitWritable(WorldUtil.getWorldName(level), position)
-                .thenCompose(ignored -> LoomCheckpointProbe.loadAndHold(level, position, ticket)).thenRun(() -> {
+                .thenCompose(ignored -> {
+                    loadStarted.set(true);
+                    return LoomCheckpointProbe.loadAndHold(level, position, ticket);
+                }).thenRun(() -> {
             for (int iteration = 1; iteration <= iterationCount; iteration++) {
                 final int currentIteration = iteration;
                 Runnable tickStarted = () -> {
@@ -120,23 +125,29 @@ public final class LoomTickProbeCommand extends Command {
                 ticks.add(tick);
             }
         }).thenCompose(ignored -> java.util.concurrent.CompletableFuture.allOf(ticks.toArray(java.util.concurrent.CompletableFuture[]::new)))
-                .whenComplete((ignored, error) -> LoomCheckpointProbe.release(level, position, ticket)
-                        .whenComplete((releaseIgnored, releaseError) -> {
-                            if (error != null) {
-                                try {
-                                    runtime.stopTicking(WorldUtil.getWorldName(level), position);
-                                    level.getChunkSource().tickingRegions.remove(position);
-                                } catch (RuntimeException cleanupError) {
-                                    error.addSuppressed(cleanupError);
-                                }
-                                LOGGER.error("LOOM_TICK_PROBE failed world={} region={} probe={}: {}",
-                                        WorldUtil.getWorldName(level), position, probeId, error);
+                .whenComplete((ignored, error) -> {
+                    // An admission failure before load owns no ticket. In particular, never queue a
+                    // release on an unassigned Region whose scheduler may intentionally never tick.
+                    java.util.concurrent.CompletableFuture<Void> release = loadStarted.get()
+                            ? LoomCheckpointProbe.release(level, position, ticket)
+                            : java.util.concurrent.CompletableFuture.completedFuture(null);
+                    release.whenComplete((releaseIgnored, releaseError) -> {
+                        if (error != null) {
+                            try {
+                                runtime.stopTicking(WorldUtil.getWorldName(level), position);
+                                level.getChunkSource().tickingRegions.remove(position);
+                            } catch (RuntimeException cleanupError) {
+                                error.addSuppressed(cleanupError);
                             }
-                            if (releaseError != null) {
-                                LOGGER.error("LOOM_TICK_PROBE ticket release failed world={} region={} probe={}: {}",
-                                        WorldUtil.getWorldName(level), position, probeId, releaseError);
-                            }
-                        }));
+                            LOGGER.error("LOOM_TICK_PROBE failed world={} region={} probe={}: {}",
+                                    WorldUtil.getWorldName(level), position, probeId, error);
+                        }
+                        if (releaseError != null) {
+                            LOGGER.error("LOOM_TICK_PROBE ticket release failed world={} region={} probe={}: {}",
+                                    WorldUtil.getWorldName(level), position, probeId, releaseError);
+                        }
+                    });
+                });
         sender.sendMessage("Submitted " + iterationCount + " asynchronous Region tick probe(s) for "
                 + WorldUtil.getWorldName(level) + " " + position + " probe=" + probeId
                 + "; wait for post-admission completion logs");
