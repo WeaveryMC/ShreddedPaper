@@ -56,7 +56,7 @@ public class ShreddedPaperTickThread extends TickThread {
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             executor.shutdownNow();
-            throw new RuntimeException("Interrupted while stopping ShreddedPaper tick threads", exception);
+            LOGGER.warn("Interrupted while stopping ShreddedPaper tick threads", exception);
         }
         if (!executor.isTerminated()) {
             LOGGER.warn("Failed to stop tick threads after 5 seconds. Terminating...");
@@ -84,14 +84,10 @@ public class ShreddedPaperTickThread extends TickThread {
                 failure.addSuppressed(throwable);
             }
         }
-        if (failure instanceof RuntimeException runtimeException) {
-            throw runtimeException;
-        }
-        if (failure instanceof Error error) {
-            throw error;
-        }
         if (failure != null) {
-            throw new RuntimeException("Loom shutdown cleanup failed", failure);
+            // This runs immediately before DedicatedServer exits the JVM. Cleanup failures are
+            // visible, but must not prevent the already-completed final save and process exit.
+            LOGGER.warn("Loom shutdown cleanup failed", failure);
         }
     }
 }

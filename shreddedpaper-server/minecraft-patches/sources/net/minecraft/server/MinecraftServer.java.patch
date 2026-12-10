@@ -95,7 +95,7 @@
              // everything is init before watchdog tick.
              // anything at 3+ won't be caught here but also will trip watchdog....
 @@ -1606,7 +_,9 @@
-                    this.autoSave();
+                     this.autoSave();
                  }
  
 +                MinecraftServer.isBukkitSchedulerHearbeat = true; // ShreddedPaper
