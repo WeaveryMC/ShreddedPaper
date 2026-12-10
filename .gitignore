@@ -57,6 +57,7 @@ run/
 
 *.sh
 !scripts/test-migration-probe.sh
+!scripts/test-online-region-ticks.sh
 shreddedpaper.jar
 
 !gradle/wrapper/gradle-wrapper.jar
