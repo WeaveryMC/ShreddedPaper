@@ -53,9 +53,10 @@ public final class LoomMigrationProbeCommand extends Command {
                 LoomMigrationProbe.complete(level, region).whenComplete((result, error) -> log(level, region, result, error));
                 return true;
             }
-            if (args.length == 3 && args[0].equals("commit")) {
+            if ((args.length == 3 || args.length == 4) && args[0].equals("commit")) {
                 RegionPos region = new RegionPos(Integer.parseInt(args[1]), Integer.parseInt(args[2]));
-                LoomMigrationProbe.probeCommitFailure(level, region)
+                long queuedEpoch = args.length == 4 ? Long.parseLong(args[3]) : 0;
+                LoomMigrationProbe.probeCommitFailure(level, region, queuedEpoch)
                         .whenComplete((result, error) -> log(level, region, result, error));
                 return true;
             }
@@ -69,7 +70,7 @@ public final class LoomMigrationProbeCommand extends Command {
             sender.sendMessage("Region coordinates, epoch, and drain time must be numeric");
             return true;
         }
-        sender.sendMessage("Usage: prepare <x> <z> <target> <source-address> | accept <x> <z> <source> <source-address> <checkpoint-id> <epoch> <drain-ms> | authorize <x> <z> <epoch> | complete <x> <z> | commit <x> <z> | commit-stale <x> <z>");
+        sender.sendMessage("Usage: prepare <x> <z> <target> <source-address> | accept <x> <z> <source> <source-address> <checkpoint-id> <epoch> <drain-ms> | authorize <x> <z> <epoch> | complete <x> <z> | commit <x> <z> [queued-epoch] | commit-stale <x> <z>");
         return true;
     }
 

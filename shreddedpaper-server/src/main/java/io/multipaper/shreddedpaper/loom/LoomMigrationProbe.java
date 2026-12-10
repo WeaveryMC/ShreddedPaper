@@ -318,13 +318,26 @@ public final class LoomMigrationProbe {
      * not leak its marker to disk.
      */
     public static CompletableFuture<String> probeCommitFailure(ServerLevel level, RegionPos region) {
+        return probeCommitFailure(level, region, 0);
+    }
+
+    /**
+     * Uses the current epoch, or an explicitly supplied positive queued-write epoch after an
+     * ownership fence has closed. The latter models a write queued before the outage; it must
+     * still reach Moonrise and fail closed rather than being rejected only by this probe's entry.
+     */
+    public static CompletableFuture<String> probeCommitFailure(ServerLevel level, RegionPos region, long queuedEpoch) {
         if (!ShreddedPaperConfiguration.get().loom.migrationProbeEnabled) {
             return CompletableFuture.failedFuture(new IllegalStateException("migration probe is disabled"));
         }
         if (!level.players().isEmpty()) {
             return CompletableFuture.failedFuture(new IllegalStateException("commit probe requires no online players"));
         }
-        if (!LoomWriteFence.hasAuthorizer(level, region)) {
+        if (queuedEpoch < 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("queued epoch must be positive or zero"));
+        }
+        if (queuedEpoch == 0 && !LoomWriteFence.hasSharedAuthorizer(
+                WorldUtil.getWorldName(level), region.x, region.z)) {
             return CompletableFuture.failedFuture(new IllegalStateException(
                     "Region has no registered shared-authority authorizer; accept or prepare a migration first"));
         }
@@ -332,7 +345,7 @@ public final class LoomMigrationProbe {
             ChunkOnDisk chunk = firstChunkOnDisk(level, region);
             int chunkX = chunk.chunkX();
             int chunkZ = chunk.chunkZ();
-            long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
+            long epoch = queuedEpoch > 0 ? queuedEpoch : LoomWriteFence.capture(level, chunkX, chunkZ);
             if (epoch <= 0) {
                 throw new IllegalStateException("Region has no positive local epoch");
             }

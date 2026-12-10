@@ -29,7 +29,8 @@ public final class LoomTickProbeCommand extends Command {
     private static final AtomicLong COMPLETED_TICKS = new AtomicLong();
 
     public LoomTickProbeCommand() {
-        super("loom-tick-probe", "Exercise the Loom Region tick guard", "/loom-tick-probe [region-x region-z [iterations]]", List.of());
+        super("loom-tick-probe", "Exercise the Loom Region tick guard",
+                "/loom-tick-probe [region-x region-z [iterations [run-id]]]", List.of());
         setPermission("shreddedpaper.command.loom-tick-probe");
     }
 
@@ -58,8 +59,13 @@ public final class LoomTickProbeCommand extends Command {
             sender.sendMessage("Region coordinates and iteration count must be integers");
             return true;
         }
-        if (args.length > 3 || iterations < 1 || iterations > 1000) {
-            sender.sendMessage("Usage: loom-tick-probe [region-x region-z [iterations 1..1000]]");
+        final String probeId = args.length == 4 ? args[3] : "default";
+        if (args.length > 4 || iterations < 1 || iterations > 1000) {
+            sender.sendMessage("Usage: loom-tick-probe [region-x region-z [iterations 1..1000 [run-id]]]");
+            return true;
+        }
+        if (!probeId.matches("[A-Za-z0-9._-]{1,32}")) {
+            sender.sendMessage("run-id must contain only letters, digits, dot, underscore or dash (max 32 chars)");
             return true;
         }
         ServerLevel level = ((CraftServer) console.getServer()).getServer().overworld();
@@ -80,27 +86,27 @@ public final class LoomTickProbeCommand extends Command {
                 final int currentIteration = iteration;
                 Runnable tickStarted = () -> {
                     Lease lease = currentLease(level, position);
-                    LOGGER.info("LOOM_TICK_PROBE started world={} region={} iteration={} owner={} epoch={} "
-                                    + "nanoTime={} unixTimeNanos={}",
-                            WorldUtil.getWorldName(level), position, currentIteration,
+                    LOGGER.info("LOOM_TICK_PROBE started world={} region={} probe={} iteration={} owner={} epoch={} "
+                                    + "expiresAtMs={} nanoTime={} unixTimeNanos={}",
+                            WorldUtil.getWorldName(level), position, probeId, currentIteration,
                             lease == null ? "pending" : lease.owner(), lease == null ? 0L : lease.epoch(),
-                            System.nanoTime(), wallTimeNanos());
+                            lease == null ? 0L : lease.expiresAt().toEpochMilli(), System.nanoTime(), wallTimeNanos());
                 };
                 Runnable tickCompleted = () -> {
                     long count = COMPLETED_TICKS.incrementAndGet();
                     Lease lease = currentLease(level, position);
-                    LOGGER.info("LOOM_TICK_PROBE completed world={} region={} iteration={} count={} owner={} epoch={} "
-                                    + "nanoTime={} unixTimeNanos={}",
-                            WorldUtil.getWorldName(level), position, currentIteration, count,
+                    LOGGER.info("LOOM_TICK_PROBE completed world={} region={} probe={} iteration={} count={} owner={} "
+                                    + "epoch={} expiresAtMs={} nanoTime={} unixTimeNanos={}",
+                            WorldUtil.getWorldName(level), position, probeId, currentIteration, count,
                             lease == null ? "pending" : lease.owner(), lease == null ? 0L : lease.epoch(),
-                            System.nanoTime(), wallTimeNanos());
+                            lease == null ? 0L : lease.expiresAt().toEpochMilli(), System.nanoTime(), wallTimeNanos());
                 };
                 java.util.concurrent.CompletableFuture<Void> tick =
                         ticker.tickRegionForTest(level, region, tickStarted, tickCompleted);
                 tick.whenComplete((ignored, error) -> {
                     if (error != null) {
-                        LOGGER.error("LOOM_TICK_PROBE failed world={} region={} iteration={} nanoTime={}: {}",
-                                WorldUtil.getWorldName(level), position, currentIteration, System.nanoTime(),
+                        LOGGER.error("LOOM_TICK_PROBE failed world={} region={} probe={} iteration={} nanoTime={}: {}",
+                                WorldUtil.getWorldName(level), position, probeId, currentIteration, System.nanoTime(),
                                 error.toString());
                     }
                 });
@@ -116,15 +122,17 @@ public final class LoomTickProbeCommand extends Command {
                                 } catch (RuntimeException cleanupError) {
                                     error.addSuppressed(cleanupError);
                                 }
-                                LOGGER.error("LOOM_TICK_PROBE failed world={} region={}: {}", WorldUtil.getWorldName(level), position, error);
+                                LOGGER.error("LOOM_TICK_PROBE failed world={} region={} probe={}: {}",
+                                        WorldUtil.getWorldName(level), position, probeId, error);
                             }
                             if (releaseError != null) {
-                                LOGGER.error("LOOM_TICK_PROBE ticket release failed world={} region={}: {}",
-                                        WorldUtil.getWorldName(level), position, releaseError);
+                                LOGGER.error("LOOM_TICK_PROBE ticket release failed world={} region={} probe={}: {}",
+                                        WorldUtil.getWorldName(level), position, probeId, releaseError);
                             }
                         }));
         sender.sendMessage("Submitted " + iterationCount + " asynchronous Region tick probe(s) for "
-                + WorldUtil.getWorldName(level) + " " + position + "; wait for post-admission completion logs");
+                + WorldUtil.getWorldName(level) + " " + position + " probe=" + probeId
+                + "; wait for post-admission completion logs");
         return true;
     }
 
