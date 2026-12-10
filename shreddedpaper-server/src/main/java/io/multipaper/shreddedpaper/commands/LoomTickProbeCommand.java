@@ -87,6 +87,8 @@ public final class LoomTickProbeCommand extends Command {
         sender.sendMessage("Scheduled " + iterations + " real Region tick probe(s) for " + WorldUtil.getWorldName(level)
                 + " " + position);
         return true;
+    }
+
     private static Lease currentLease(ServerLevel level, RegionPos position) {
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
         if (runtime == null) {
