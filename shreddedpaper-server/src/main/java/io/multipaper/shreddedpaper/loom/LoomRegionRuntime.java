@@ -287,6 +287,11 @@ public final class LoomRegionRuntime implements AutoCloseable {
         this.invalidateOwned(new RegionId(world, center.x, center.z).lockFootprint());
     }
 
+    /** Stops new tick/probe admission while keeping leases and authorizers alive for the final save. */
+    public synchronized void stopAdmissions() {
+        this.closed = true;
+    }
+
     @Override
     public synchronized void close() {
         this.closed = true;

@@ -50,6 +50,10 @@ public class ShreddedPaperTickThread extends TickThread {
     public static void stopServer() {
         // Stop Region work first, but keep Loom leases and authorizers alive for the server's final
         // save. closeLoom() is called only after MoonriseRegionFileIO.flush() has completed.
+        io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+        if (runtime != null) {
+            runtime.stopAdmissions();
+        }
         executor.shutdown();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);
