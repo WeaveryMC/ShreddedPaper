@@ -21,7 +21,7 @@
                  if (taskRunning == null || taskRunning.failedWrite) {
 @@ -1307,20 +_,62 @@
  
-            boolean failedWrite = false;
+             boolean failedWrite = false;
  
 -            try {
 -                this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
