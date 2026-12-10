@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * JVM-local write epochs plus explicitly region-scoped remote commit authorization.
@@ -30,6 +31,7 @@ public final class LoomWriteFence {
     private static final AtomicLong DISCARDED_WRITES = new AtomicLong();
     private static final AtomicLong AUTHORIZATION_FAILURES = new AtomicLong();
     private static final AtomicReference<CommitGate> PROBE_GATE = new AtomicReference<>();
+    private static final ThreadLocal<Long> PROBE_WRITE_EPOCH = new ThreadLocal<>();
 
     private LoomWriteFence() {
     }
@@ -39,8 +41,30 @@ public final class LoomWriteFence {
     }
 
     public static long capture(ServerLevel world, int chunkX, int chunkZ) {
+        Long probeEpoch = PROBE_WRITE_EPOCH.get();
+        if (probeEpoch != null) {
+            return probeEpoch;
+        }
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
         return EPOCHS.current(WorldUtil.getWorldName(world), region.x, region.z);
+    }
+
+    /** Test-only queued-write epoch override. Never set by the ordinary tick/save path. */
+    public static <T> T withProbeWriteEpoch(long epoch, Supplier<T> action) {
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("probe write epoch must be positive");
+        }
+        Long previous = PROBE_WRITE_EPOCH.get();
+        PROBE_WRITE_EPOCH.set(epoch);
+        try {
+            return action.get();
+        } finally {
+            if (previous == null) {
+                PROBE_WRITE_EPOCH.remove();
+            } else {
+                PROBE_WRITE_EPOCH.set(previous);
+            }
+        }
     }
 
     /**
@@ -131,8 +155,7 @@ public final class LoomWriteFence {
             }
             return gate;
         } catch (LoomEpochTable.StaleWriteException exception) {
-            DISCARDED_WRITES.incrementAndGet();
-            finishProbeGate(gate, CommitOutcome.STALE_DISCARDED);
+            stale(gate);
             throw exception;
         } catch (AuthorizationFailureException exception) {
             AUTHORIZATION_FAILURES.incrementAndGet();
@@ -150,6 +173,12 @@ public final class LoomWriteFence {
     /** Records that the gated write reached the storage commit successfully. */
     public static void committed(CommitGate gate) {
         finishProbeGate(gate, CommitOutcome.COMMITTED);
+    }
+
+    /** Records a stale rejection exactly once, including the last-moment local check. */
+    public static void stale(CommitGate gate) {
+        DISCARDED_WRITES.incrementAndGet();
+        finishProbeGate(gate, CommitOutcome.STALE_DISCARDED);
     }
 
     /** Records that the gated write failed in the ordinary storage layer. */

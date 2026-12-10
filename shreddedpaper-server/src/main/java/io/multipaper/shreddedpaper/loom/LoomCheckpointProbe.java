@@ -147,26 +147,28 @@ public final class LoomCheckpointProbe {
         int chunkX = ChunkPos.getX(packed);
         int chunkZ = ChunkPos.getZ(packed);
         CompoundTag chunk = chunks.getCompound(Long.toString(packed)).orElseThrow().getCompound("Chunk").orElseThrow();
-        long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
-        if (epoch != expectedEpoch) {
-            throw new IllegalStateException("captured write epoch " + epoch + " does not match expected epoch " + expectedEpoch);
+        long currentEpoch = LoomWriteFence.capture(level, chunkX, chunkZ);
+        if (currentEpoch <= 0 || expectedEpoch <= 0) {
+            throw new IllegalStateException("probe requires an active local epoch and a positive queued-write epoch");
         }
-        return injectWrite(level, chunkX, chunkZ, chunk, epoch, marker);
+        return injectWrite(level, chunkX, chunkZ, chunk, expectedEpoch, marker);
     }
 
     static InjectedWrite injectWrite(ServerLevel level, int chunkX, int chunkZ, CompoundTag chunk,
                                      long epoch, String marker) {
-        long current = LoomWriteFence.capture(level, chunkX, chunkZ);
-        if (current != epoch) {
-            throw new IllegalStateException("probe epoch " + epoch + " is not the current Region epoch " + current);
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("probe write epoch must be positive");
         }
         LoomWriteFence.CommitGate gate = LoomWriteFence.armProbeGate(level, chunkX, chunkZ, epoch);
         boolean observed = false;
         try {
             CompoundTag stale = chunk.copy();
             stale.putString(PROBE_MARKER_TAG, marker);
-            MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, stale,
-                    MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL);
+            LoomWriteFence.withProbeWriteEpoch(epoch, () -> {
+                MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, stale,
+                        MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL);
+                return null;
+            });
             if (!gate.awaitEntered(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("probe write did not reach the Moonrise commit boundary");
             }

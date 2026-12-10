@@ -433,6 +433,117 @@ assert_stale_probe() {
   fi
 }
 
+run_handoff() {
+  local source=$1 target=$2
+  local source_fd source_pid source_log source_store source_address
+  local target_pid target_log target_store
+  if [[ $source == "$NODE_A" ]]; then
+    source_fd=3
+    source_pid=$PID_SERVER_A
+    source_log=$LOG_A
+    source_store=$STORE_A
+    source_address=$SOURCE_ADDRESS
+    target_pid=$PID_SERVER_B
+    target_log=$LOG_B
+    target_store=$STORE_B
+  else
+    source_fd=4
+    source_pid=$PID_SERVER_B
+    source_log=$LOG_B
+    source_store=$STORE_B
+    source_address=$SOURCE_ADDRESS_B
+    target_pid=$PID_SERVER_A
+    target_log=$LOG_A
+    target_store=$STORE_A
+  fi
+
+  section "handoff $source -> $target"
+  local cursor=$(cursor_of "$source_log")
+  if ! send_command "$source_fd" "$source_pid" \
+    "loom-migration-probe prepare $REGION_X $REGION_Z $target $source_address" "prepare $source"; then
+    return 1
+  fi
+  if ! wait_event "$source_log" "$cursor" "$COMMAND_TIMEOUT" "prepare $source" "$source_pid" \
+    --ok LOOM_MIGRATION_PREPARED \
+    --bad 'LOOM_MIGRATION_PROBE failed'; then
+    return 1
+  fi
+  write_match_line "$WORK/match-prepared-$source.txt"
+  extract_json "$WORK/match-prepared-$source.txt" LOOM_MIGRATION_PREPARED "$WORK/prepared.json"
+  CHECKPOINT_ID=$(json_get "$WORK/prepared.json" checkpoint_id)
+  PREPARED_EPOCH=$(json_get "$WORK/prepared.json" epoch)
+  DRAIN_UNTIL_MS=$(json_get "$WORK/prepared.json" drain_until_ms)
+  PREPARED_SOURCE=$(json_get "$WORK/prepared.json" source_node_id)
+  PREPARED_TARGET=$(json_get "$WORK/prepared.json" target_node_id)
+  PREPARED_SOURCE_ADDRESS=$(json_get "$WORK/prepared.json" source_address)
+  PREV_EPOCH=$((PREPARED_EPOCH - 1))
+  [[ $PREPARED_SOURCE == "$source" && $PREPARED_TARGET == "$target" ]] \
+    || die "handoff participants differ from the requested $source -> $target"
+  cp "$WORK/prepared.json" "$WORK/prepared-epoch-$PREPARED_EPOCH.json"
+  "$PYTHON" -I "$PY_DIR/verify.py" prepared \
+    "$WORK/prepared.json" "$source" "$target" "$source_address" "$REGION_X" "$REGION_Z"
+  local meta_source="$source_store/$CHECKPOINT_ID/metadata.json"
+  local payload_source="$source_store/$CHECKPOINT_ID/payload.nbt"
+  local meta_target="$target_store/$CHECKPOINT_ID/metadata.json"
+  local payload_target="$target_store/$CHECKPOINT_ID/payload.nbt"
+  "$PYTHON" -I "$PY_DIR/verify.py" store \
+    "$meta_source" "$payload_source" "$CHECKPOINT_ID" "$PREV_EPOCH" "$source" "$target" 1 \
+    "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
+  local checksum_source
+  checksum_source=$(json_get "$meta_source" checksum)
+
+  cursor=$(cursor_of "$target_log")
+  local target_fd=3
+  [[ $target == "$NODE_A" ]] || target_fd=4
+  if ! send_command "$target_fd" "$target_pid" \
+    "loom-migration-probe accept $REGION_X $REGION_Z $PREPARED_SOURCE $PREPARED_SOURCE_ADDRESS $CHECKPOINT_ID $PREPARED_EPOCH $DRAIN_UNTIL_MS" \
+    "accept $target"; then
+    return 1
+  fi
+  if ! wait_event "$target_log" "$cursor" "$COMMAND_TIMEOUT" "accept $target" "$target_pid" \
+    --ok LOOM_MIGRATION_RESTORED \
+    --bad 'LOOM_MIGRATION_PROBE failed'; then
+    return 1
+  fi
+  write_match_line "$WORK/match-restored-$target.txt"
+  extract_json "$WORK/match-restored-$target.txt" LOOM_MIGRATION_RESTORED "$WORK/restored.json"
+  cp "$WORK/restored.json" "$WORK/restored-epoch-$PREPARED_EPOCH.json"
+  "$PYTHON" -I "$PY_DIR/verify.py" restored \
+    "$WORK/restored.json" "$PREPARED_EPOCH" "$target" "$REGION_X" "$REGION_Z" "$PREPARED_WORLD"
+  [[ -f $meta_target && -f $payload_target ]] || die "target checkpoint copy is missing after accept"
+  "$PYTHON" -I "$PY_DIR/verify.py" store \
+    "$meta_target" "$payload_target" "$CHECKPOINT_ID" "$PREV_EPOCH" "$source" "$target" 1 \
+    "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
+  [[ $(json_get "$meta_target" checksum) == "$checksum_source" ]] || die "source/target checkpoint checksums differ"
+  [[ -f $source_store/$CHECKPOINT_ID/receipt.json ]] || die "source receipt is missing after accept"
+  [[ -f $target_store/$CHECKPOINT_ID/receipt.json ]] || die "target receipt is missing after accept"
+  "$PYTHON" -I "$PY_DIR/verify.py" receipt \
+    "$source_store/$CHECKPOINT_ID/receipt.json" "$CHECKPOINT_ID" "$source" "$target" \
+    "$PREV_EPOCH" "$checksum_source" "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
+  "$PYTHON" -I "$PY_DIR/verify.py" receipt \
+    "$target_store/$CHECKPOINT_ID/receipt.json" "$CHECKPOINT_ID" "$source" "$target" \
+    "$PREV_EPOCH" "$checksum_source" "$PREPARED_WORLD" "$REGION_X" "$REGION_Z"
+
+  cursor=$(cursor_of "$source_log")
+  if ! send_command "$source_fd" "$source_pid" "loom-migration-probe complete $REGION_X $REGION_Z" "complete $source"; then
+    return 1
+  fi
+  if ! wait_event "$source_log" "$cursor" "$COMMAND_TIMEOUT" "complete $source" "$source_pid" \
+    --ok LOOM_MIGRATION_COMPLETE \
+    --bad 'LOOM_MIGRATION_PROBE failed'; then
+    return 1
+  fi
+  write_match_line "$WORK/match-complete-$source.txt"
+  extract_json "$WORK/match-complete-$source.txt" LOOM_MIGRATION_COMPLETE "$WORK/complete.json"
+  cp "$WORK/complete.json" "$WORK/complete-epoch-$PREPARED_EPOCH.json"
+  "$PYTHON" -I "$PY_DIR/verify.py" complete \
+    "$WORK/complete.json" "$PREPARED_EPOCH" "$target" "$REGION_X" "$REGION_Z" "$PREPARED_WORLD"
+  if ! assert_stale_probe "$source_fd" "$source_pid" "$source_log" "retired source stale commit $source" \
+    "$PREV_EPOCH" "$WORK/match-stale-$source.txt" "$WORK/stale-$source.json"; then
+    return 1
+  fi
+}
+
 extract_json() {
   local line_file=$1 token=$2 output=$3
   "$PYTHON" -I "$PY_DIR/extract_json.py" "$line_file" "$token" > "$output"
@@ -1223,10 +1334,13 @@ done
 GRPC_A=$(json_get "$NODE_JSON_A" grpc_address)
 GRPC_B=$(json_get "$NODE_JSON_B" grpc_address)
 SOURCE_ADDRESS=$(json_first "$NODE_JSON_A" listen_addresses)
+SOURCE_ADDRESS_B=$(json_first "$NODE_JSON_B" listen_addresses)
 [[ $GRPC_A == 127.0.0.1:* ]] || die "sidecar-a gRPC address is not loopback: $GRPC_A"
 [[ $GRPC_B == 127.0.0.1:* ]] || die "sidecar-b gRPC address is not loopback: $GRPC_B"
 [[ $SOURCE_ADDRESS == /ip4/127.0.0.1/udp/* ]] || die "sidecar-a listen address is not loopback: $SOURCE_ADDRESS"
 [[ $SOURCE_ADDRESS == *"/p2p/"* ]] || die "sidecar-a listen address has no peer ID: $SOURCE_ADDRESS"
+[[ $SOURCE_ADDRESS_B == /ip4/127.0.0.1/udp/* ]] || die "sidecar-b listen address is not loopback: $SOURCE_ADDRESS_B"
+[[ $SOURCE_ADDRESS_B == *"/p2p/"* ]] || die "sidecar-b listen address has no peer ID: $SOURCE_ADDRESS_B"
 printf 'authority: %s\nsidecar-a: %s (%s)\nsidecar-b: %s\n' \
   "$AUTHORITY" "$GRPC_A" "$SOURCE_ADDRESS" "$GRPC_B"
 
@@ -1506,6 +1620,9 @@ write_match_line "$WORK/match-complete.txt"
 extract_json "$WORK/match-complete.txt" LOOM_MIGRATION_COMPLETE "$WORK/complete.json"
 "$PYTHON" -I "$PY_DIR/verify.py" complete \
   "$WORK/complete.json" "$PREPARED_EPOCH" "$PREPARED_TARGET" "$REGION_X" "$REGION_Z" "$PREPARED_WORLD"
+
+run_handoff "$NODE_B" "$NODE_A"
+run_handoff "$NODE_A" "$NODE_B"
 
 section "5/9 retired source write must be rejected at the real fence"
 if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "retired source stale commit" "$PREV_EPOCH" \

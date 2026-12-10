@@ -19,7 +19,7 @@
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1305,26 +_,69 @@
+@@ -1305,6 +_,63 @@
              RegionDataController.WriteData writeData = this.writeData;
              this.writeData = null;
  
@@ -63,15 +63,27 @@
 +            }
 +            // ShreddedPaper end
 +
++            // Recheck the local epoch at the last moment. Prepare may have advanced it after
++            // beginCommit succeeded; such a write must never reach finishWrite.
++            try {
++                LoomWriteFence.require(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch);
++            } catch (final LoomEpochTable.StaleWriteException exception) {
++                LoomWriteFence.stale(loomGate);
++                LOGGER.warn("Discarding stale Loom Region write at the final commit check for task: " + this, exception);
++                try {
++                    if (!this.tryCompleteWrite(inProgressWrite, false)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish a stale Loom Region write for task: " + this, completionFailure);
++                }
++                return;
++            }
++
              boolean failedWrite = false;
  
              try {
-                 this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
-                 // Paper start - flush regionfiles on save
-                 if (this.world.paperConfig().chunks.flushRegionsOnSave) {
-                     final RegionFile regionFile = this.regionDataController.getCache().moonrise$getRegionFileIfLoaded(this.chunkX, this.chunkZ);
-                     if (regionFile != null) {
-                         regionFile.flush();
+@@ -1317,8 +_,11 @@
                      } // else: evicted from cache, which should have called flush
                  }
                  // Paper end - flush regionfiles on save
@@ -84,12 +96,6 @@
                  LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
              }
  
-             if (!this.tryCompleteWrite(inProgressWrite, failedWrite)) {
-                 // fetch new data and try again
-                 this.scheduleWriteCompress();
-             }
-             return;
-         }
 @@ -1437,9 +_,11 @@
              private final MultiThreadedQueue<BiConsumer<CompoundTag, Throwable>> callbacks = new MultiThreadedQueue<>();
  
