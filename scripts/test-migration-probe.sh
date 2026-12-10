@@ -539,7 +539,7 @@ run_handoff() {
   "$PYTHON" -I "$PY_DIR/verify.py" complete \
     "$WORK/complete.json" "$PREPARED_EPOCH" "$target" "$REGION_X" "$REGION_Z" "$PREPARED_WORLD"
   if ! assert_stale_probe "$source_fd" "$source_pid" "$source_log" "retired source stale commit $source" \
-    "$PREV_EPOCH" "$WORK/match-stale-$source.txt" "$WORK/stale-$source.json"; then
+    "$PREPARED_EPOCH" "$WORK/match-stale-$source.txt" "$WORK/stale-$source.json"; then
     return 1
   fi
 }
@@ -1520,7 +1520,7 @@ if (( CORRUPT == 1 )); then
   fi
 
   section "6/8 real stale write fence on the stopped source"
-  if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "source stale commit" "$PREV_EPOCH" \
+  if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "source stale commit" "$PREPARED_EPOCH" \
     "$WORK/match-stale-source.txt" "$WORK/stale-source.json"; then
     exit 1
   fi
@@ -1625,7 +1625,7 @@ run_handoff "$NODE_B" "$NODE_A"
 run_handoff "$NODE_A" "$NODE_B"
 
 section "5/9 retired source write must be rejected at the real fence"
-if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "retired source stale commit" "$PREV_EPOCH" \
+if ! assert_stale_probe 3 "$PID_SERVER_A" "$LOG_A" "retired source stale commit" "$PREPARED_EPOCH" \
   "$WORK/match-stale-retired.txt" "$WORK/stale-retired.json"; then
   exit 1
 fi

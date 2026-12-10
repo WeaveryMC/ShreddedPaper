@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -22,6 +23,14 @@ import java.util.function.Supplier;
  * <p>Local epoch consistency is checked for every captured write. Remote authorization is only
  * attempted for a Region that has a registered authorizer and only for a positive epoch, so
  * Regions that are not part of a migration never talk to the shared authority.</p>
+ *
+ * <p>A commit is fenced by the Region's read/write lock. {@link #beginCommit} takes the read lock
+ * after any probe-gate wait and validates the captured epoch while holding it; the returned
+ * {@link CommitGuard} keeps that lock until the storage write and its outcome are complete.
+ * {@link #activate} takes the write lock, so activation waits for in-flight commits and every
+ * later commit observes the advanced epoch. The lock order is: probe gate (never under a fence
+ * lock), then the Region read lock, then the Region write lock only when no read lock is held.
+ * A thread holding a commit guard must never call {@code activate} for the same Region.</p>
  */
 public final class LoomWriteFence {
     private static final long PROBE_TIMEOUT_SECONDS = 30L;
@@ -36,6 +45,12 @@ public final class LoomWriteFence {
     private LoomWriteFence() {
     }
 
+    /**
+     * Advances a Region epoch under its write fence.
+     *
+     * <p>Any commit that already holds the read fence finishes its storage write and records its
+     * outcome before this returns. Commits that start afterwards observe the advanced epoch.</p>
+     */
     public static long activate(ServerLevel world, RegionPos region, long epoch) {
         return EPOCHS.activate(WorldUtil.getWorldName(world), region.x, region.z, epoch);
     }
@@ -113,29 +128,55 @@ public final class LoomWriteFence {
     }
 
     /**
-     * Called only at the actual storage commit boundary. The probe gate is awaited first, then the
-     * local epoch is checked, and finally the Region-scoped remote authorizer is consulted.
+     * Called only at the actual storage commit boundary.
+     *
+     * <p>The probe gate is awaited before this method takes the Region read lock, so a gated
+     * write cannot deadlock an activation that is waiting for the write lock. Once the gate is
+     * released, the read lock is acquired and the local epoch is validated atomically with
+     * respect to {@link #activate}. Finally, the Region-scoped remote authorizer is consulted
+     * while the read lock is held; the RPC is bounded by the authorizer's own timeout.</p>
+     *
+     * <p>The returned guard owns the read lock and must be closed on every path. A guard is
+     * never returned when this method throws; failures release the lock internally.</p>
      *
      * <p>Only a gRPC {@code FAILED_PRECONDITION} from the shared authority is a stale write.
      * Identity/permission/malformed responses, UNAVAILABLE/DEADLINE and gate timeouts are
      * authorization failures and must not delete data as if the epoch were stale.</p>
      *
-     * @return the consumed probe gate, or {@code null} when this write was not gated
+     * @return a guard holding the Region read lock and the optional consumed probe gate
      */
-    public static CommitGate beginCommit(ServerLevel world, int chunkX, int chunkZ, long epoch) {
+    public static CommitGuard beginCommit(ServerLevel world, int chunkX, int chunkZ, long epoch) {
+        RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
         String worldName = WorldUtil.getWorldName(world);
         CommitGate gate = awaitProbeGate(worldName, chunkX, chunkZ, epoch);
-        RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
+
+        final LoomEpochTable.ReadFence readFence;
         try {
-            EPOCHS.require(worldName, region.x, region.z, epoch);
+            readFence = EPOCHS.acquireRead(worldName, region.x, region.z, epoch);
+        } catch (LoomEpochTable.StaleWriteException exception) {
+            recordStale(gate);
+            throw exception;
+        } catch (RuntimeException exception) {
+            AuthorizationFailureException failure = new AuthorizationFailureException(
+                    "write authorization failed for epoch " + epoch, exception, "LOCAL");
+            recordAuthorizationFailure(gate, failure.status(), failure.getMessage());
+            throw failure;
+        }
+
+        CommitGuard guard = new CommitGuard(readFence, gate);
+        boolean handedOff = false;
+        try {
             if (epoch <= 0) {
-                // An untagged Region is local-only by definition.
-                return gate;
+                // An untagged Region is local-only by definition, but the read lock still orders
+                // this write against a later activation.
+                handedOff = true;
+                return guard;
             }
             CommitAuthorizer authorizer = AUTHORIZERS.get(new RegionKey(worldName, region.x, region.z));
             if (authorizer == null) {
                 // Unregistered Regions never remote-authorize.
-                return gate;
+                handedOff = true;
+                return guard;
             }
             try {
                 authorizer.authorize(worldName, chunkX, chunkZ, epoch);
@@ -153,37 +194,35 @@ public final class LoomWriteFence {
                 throw new AuthorizationFailureException(
                         "malformed shared authority response for write epoch " + epoch, exception, "LOCAL");
             }
-            return gate;
+            handedOff = true;
+            return guard;
         } catch (LoomEpochTable.StaleWriteException exception) {
-            stale(gate);
+            guard.stale();
             throw exception;
         } catch (AuthorizationFailureException exception) {
-            AUTHORIZATION_FAILURES.incrementAndGet();
-            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, exception.status(), exception.getMessage());
+            guard.authorizationFailed(exception.status(), exception.getMessage());
             throw exception;
         } catch (RuntimeException exception) {
-            AUTHORIZATION_FAILURES.incrementAndGet();
             AuthorizationFailureException failure = new AuthorizationFailureException(
                     "write authorization failed for epoch " + epoch, exception, "LOCAL");
-            finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, failure.status(), failure.getMessage());
+            guard.authorizationFailed(failure.status(), failure.getMessage());
             throw failure;
+        } finally {
+            if (!handedOff) {
+                guard.close();
+            }
         }
     }
 
-    /** Records that the gated write reached the storage commit successfully. */
-    public static void committed(CommitGate gate) {
-        finishProbeGate(gate, CommitOutcome.COMMITTED);
-    }
-
-    /** Records a stale rejection exactly once, including the last-moment local check. */
-    public static void stale(CommitGate gate) {
+    /** Records a stale rejection of the epoch check performed under the commit read fence. */
+    private static void recordStale(CommitGate gate) {
         DISCARDED_WRITES.incrementAndGet();
         finishProbeGate(gate, CommitOutcome.STALE_DISCARDED);
     }
 
-    /** Records that the gated write failed in the ordinary storage layer. */
-    public static void ioFailed(CommitGate gate) {
-        finishProbeGate(gate, CommitOutcome.IO_FAILED);
+    private static void recordAuthorizationFailure(CommitGate gate, String status, String detail) {
+        AUTHORIZATION_FAILURES.incrementAndGet();
+        finishProbeGate(gate, CommitOutcome.AUTHORIZATION_FAILED, status, detail);
     }
 
     public static long discardedWrites() {
@@ -401,6 +440,80 @@ public final class LoomWriteFence {
             State previous = this.state.getAndSet(State.SETTLED);
             if (previous != State.SETTLED) {
                 this.outcome.complete(result);
+            }
+        }
+    }
+
+    /**
+     * Owns one commit's Region read fence and its optional probe gate.
+     *
+     * <p>Exactly one outcome is recorded. {@link #close()} always releases the read lock, and
+     * settles the gate as {@link CommitOutcome#IO_FAILED} if the caller did not record an
+     * explicit outcome. This makes try-with-resources safe on early returns, storage failures
+     * and superseded writes without double-counting stale discards.</p>
+     *
+     * <p>The guard must be closed by the thread that opened it; the underlying reentrant read
+     * lock is thread-owned. The Moonrise I/O task opens and closes the guard on the same task
+     * thread, including all stale, authorization, I/O and superseded-write paths.</p>
+     */
+    public static final class CommitGuard implements AutoCloseable {
+        private final LoomEpochTable.ReadFence readFence;
+        private final CommitGate gate;
+        private final AtomicReference<CommitOutcome> outcome = new AtomicReference<>();
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private CommitGuard(LoomEpochTable.ReadFence readFence, CommitGate gate) {
+            if (readFence == null) {
+                throw new IllegalArgumentException("commit read fence is required");
+            }
+            this.readFence = readFence;
+            this.gate = gate;
+        }
+
+        /** The claimed probe gate, or {@code null} for an ordinary write. */
+        public CommitGate gate() {
+            return this.gate;
+        }
+
+        /** Records that the storage commit succeeded. */
+        public void committed() {
+            settle(CommitOutcome.COMMITTED);
+        }
+
+        /** Records one stale discard; repeated calls never increment the metric twice. */
+        public void stale() {
+            if (this.outcome.compareAndSet(null, CommitOutcome.STALE_DISCARDED)) {
+                DISCARDED_WRITES.incrementAndGet();
+                finishProbeGate(this.gate, CommitOutcome.STALE_DISCARDED);
+            }
+        }
+
+        /** Records an ordinary storage-layer failure, never a stale discard. */
+        public void ioFailed() {
+            settle(CommitOutcome.IO_FAILED);
+        }
+
+        private void authorizationFailed(String status, String detail) {
+            if (this.outcome.compareAndSet(null, CommitOutcome.AUTHORIZATION_FAILED)) {
+                recordAuthorizationFailure(this.gate, status, detail);
+            }
+        }
+
+        private void settle(CommitOutcome result) {
+            if (this.outcome.compareAndSet(null, result)) {
+                finishProbeGate(this.gate, result);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (this.closed.compareAndSet(false, true)) {
+                try {
+                    // A guard that was never told the storage outcome must not look committed.
+                    settle(CommitOutcome.IO_FAILED);
+                } finally {
+                    this.readFence.close();
+                }
             }
         }
     }

@@ -62,7 +62,6 @@ public final class LoomMigrationProbe {
         RegionId regionId = regionId(level, region);
         CompletableFuture<String> operation = LoomCheckpointProbe.loadAndHold(level, region, ticket)
                 .thenCompose(ignored -> CompletableFuture.supplyAsync(() -> control.acquire(regionId))
-                .thenAccept(lease -> retireAcceptedForNewPrepare(level, region))
                 .thenCompose(lease -> LoomCheckpointProbe.scheduleCall(level, region, () -> {
                     ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
                     for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
@@ -76,7 +75,7 @@ public final class LoomMigrationProbe {
                     LoomRegionCheckpoint.Capture capture = LoomRegionCheckpoint.capture(level, region, lease.epoch());
                     LoomRegionRestore.drain(level);
                     return new Captured(lease, capture);
-                }))
+                })))
                 .thenCompose(captured -> CompletableFuture.supplyAsync(() -> {
                     Transfer plan = control.prepareTransfer(regionId, captured.lease().epoch(), target);
                     return new PendingPlan(captured, plan);
@@ -113,6 +112,7 @@ public final class LoomMigrationProbe {
                                     if (previous != null) {
                                         throw new IllegalStateException("a migration is already prepared for this Region");
                                     }
+                                    retireAcceptedForNewPrepare(level, region);
                                     Map<String, Object> result = new LinkedHashMap<>();
                                     result.put("checkpoint_id", prepared.checkpoint().getId());
                                     result.put("source_node_id", prepared.plan().getSource());
@@ -412,7 +412,7 @@ public final class LoomMigrationProbe {
             LoomRegionRestore.drain(level);
             String marker = UUID.randomUUID().toString();
             long staleBefore = LoomWriteFence.discardedWrites();
-            LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectCaptureWrite(level, capture, marker);
+            LoomCheckpointProbe.InjectedWrite injected = LoomCheckpointProbe.injectCaptureWrite(level, capture, marker, epoch);
             injected.gate().release();
             LoomWriteFence.CommitOutcome outcome = injected.gate()
                     .awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -535,9 +535,9 @@ public final class LoomMigrationProbe {
                         if (prepared != null && prepared.control() == control) {
                             PREPARED.remove(regionKey, prepared);
                         }
-                        Accepted accepted = ACCEPTED.get(regionKey);
-                        if (accepted != null && accepted.control() == control) {
-                            ACCEPTED.remove(regionKey, accepted);
+                        Accepted acceptedState = ACCEPTED.get(regionKey);
+                        if (acceptedState != null && acceptedState.control() == control) {
+                            ACCEPTED.remove(regionKey, acceptedState);
                         }
                         closeQuietly(control);
                         restoreAuthorizerRegistration(level, region);
