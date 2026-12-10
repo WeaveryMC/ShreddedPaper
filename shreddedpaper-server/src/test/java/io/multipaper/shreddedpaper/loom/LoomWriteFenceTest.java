@@ -2,6 +2,7 @@ package io.multipaper.shreddedpaper.loom;
 
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -23,15 +24,37 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 final class LoomWriteFenceTest {
     @BeforeAll
     static void initializeRegionSize() throws Exception {
-        // RegionPos computes its shift from the global config on first use. Unit tests do not
-        // boot a server, so install a minimal configuration explicitly.
-        ShreddedPaperConfiguration config = new ShreddedPaperConfiguration();
-        ShreddedPaperConfiguration.Multithreading multithreading = config.new Multithreading();
-        multithreading.regionSize = 8;
-        config.multithreading = multithreading;
+        ensureConfiguration();
+    }
+
+    @AfterAll
+    static void leaveConfigurationInitialized() throws Exception {
+        // Minecraft registry classes initialized later in the same test JVM also read this global
+        // configuration. Never leave a null or partially initialized fixture behind.
+        ensureConfiguration();
+    }
+
+    private static void ensureConfiguration() throws Exception {
         Field instance = ShreddedPaperConfiguration.class.getDeclaredField("instance");
         instance.setAccessible(true);
-        instance.set(null, config);
+        ShreddedPaperConfiguration config = (ShreddedPaperConfiguration) instance.get(null);
+        if (config == null) {
+            config = new ShreddedPaperConfiguration();
+            instance.set(null, config);
+        }
+        if (config.multithreading == null) {
+            config.multithreading = config.new Multithreading();
+        }
+        config.multithreading.regionSize = 8;
+        if (config.loom == null) {
+            config.loom = config.new Loom();
+        }
+        if (config.optimizations == null) {
+            config.optimizations = config.new Optimizations();
+        }
+        if (config.optimizations.chunkPacketCaching == null) {
+            config.optimizations.chunkPacketCaching = config.optimizations.new ChunkPacketCaching();
+        }
     }
 
     @Test

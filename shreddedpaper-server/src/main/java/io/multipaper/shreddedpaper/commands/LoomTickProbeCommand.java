@@ -15,8 +15,14 @@ import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.craftbukkit.CraftServer;
 import org.slf4j.Logger;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -91,6 +97,7 @@ public final class LoomTickProbeCommand extends Command {
                             WorldUtil.getWorldName(level), position, probeId, currentIteration,
                             lease == null ? "pending" : lease.owner(), lease == null ? 0L : lease.epoch(),
                             lease == null ? 0L : lease.expiresAt().toEpochMilli(), System.nanoTime(), wallTimeNanos());
+                    awaitTickProbeBarrier(probeId, currentIteration);
                 };
                 Runnable tickCompleted = () -> {
                     long count = COMPLETED_TICKS.incrementAndGet();
@@ -134,6 +141,51 @@ public final class LoomTickProbeCommand extends Command {
                 + WorldUtil.getWorldName(level) + " " + position + " probe=" + probeId
                 + "; wait for post-admission completion logs");
         return true;
+    }
+
+    /** Explicit two-JVM test rendezvous; never enabled unless both environment variables are set. */
+    private static void awaitTickProbeBarrier(String probeId, int iteration) {
+        String barrierRun = System.getenv("LOOM_TICK_PROBE_BARRIER_RUN");
+        String barrierDirectory = System.getenv("LOOM_TICK_PROBE_BARRIER_DIR");
+        if (iteration != 1 || barrierRun == null || barrierDirectory == null || !probeId.equals(barrierRun)) {
+            return;
+        }
+        int expectedParties = Integer.parseInt(System.getenv().getOrDefault("LOOM_TICK_PROBE_BARRIER_PARTIES", "2"));
+        if (expectedParties < 2 || expectedParties > 16) {
+            throw new IllegalStateException("tick probe barrier parties must be between 2 and 16");
+        }
+        String nodeId = ShreddedPaperConfiguration.get().loom.nodeId;
+        String encodedNode = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(nodeId.getBytes(StandardCharsets.UTF_8));
+        Path directory = Path.of(barrierDirectory);
+        long deadline = System.nanoTime() + 15_000_000_000L;
+        try {
+            Files.createDirectories(directory);
+            Files.createFile(directory.resolve(probeId + "-" + encodedNode + ".ready"));
+            while (true) {
+                int ready = 0;
+                try (DirectoryStream<Path> files = Files.newDirectoryStream(directory, probeId + "-*.ready")) {
+                    for (Path ignored : files) {
+                        ready++;
+                    }
+                }
+                if (ready >= expectedParties) {
+                    LOGGER.info("LOOM_TICK_PROBE barrier released probe={} iteration={} ready={} nanoTime={}",
+                            probeId, iteration, ready, System.nanoTime());
+                    return;
+                }
+                if (System.nanoTime() >= deadline) {
+                    throw new IllegalStateException("timed out waiting for " + expectedParties
+                            + " admitted tick probes at " + directory + "; ready=" + ready);
+                }
+                Thread.sleep(10);
+            }
+        } catch (IOException exception) {
+            throw new IllegalStateException("tick probe barrier I/O failed at " + directory, exception);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted at the tick probe barrier", exception);
+        }
     }
 
     private static long wallTimeNanos() {

@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -132,12 +133,13 @@ final class LoomEpochTableTest {
                 }
             });
             assertTrue(readHeld.await(5, TimeUnit.SECONDS));
-            executor.execute(() -> table.arm("world", 0, 0, 1, installed::countDown));
+            Future<Long> armed = executor.submit(() -> table.arm("world", 0, 0, 1, installed::countDown));
             // The write fence must wait for the in-flight epoch-0 commit.
             assertFalse(installed.await(150, TimeUnit.MILLISECONDS));
             assertFalse(table.isClosed("world", 0, 0));
             releaseRead.countDown();
             assertTrue(installed.await(5, TimeUnit.SECONDS));
+            assertEquals(1, armed.get(5, TimeUnit.SECONDS));
             // Once the fence is armed, the epoch and the install are both visible.
             assertEquals(1, table.current("world", 0, 0));
             try (LoomEpochTable.ReadFence ignored = table.acquireRead("world", 0, 0, 1)) {

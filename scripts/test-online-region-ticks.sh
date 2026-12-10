@@ -113,6 +113,10 @@ YAML
 write_server a a "$GRPC_A" '["100,100", "104,100"]'
 write_server b b "$GRPC_B" '["104,100"]'
 mkfifo "$WORK/a.fifo" "$WORK/b.fifo"
+mkdir -p "$WORK/barrier"
+export LOOM_TICK_PROBE_BARRIER_DIR="$WORK/barrier"
+export LOOM_TICK_PROBE_BARRIER_RUN=baseline
+export LOOM_TICK_PROBE_BARRIER_PARTIES=2
 exec 3<>"$WORK/a.fifo"
 exec 4<>"$WORK/b.fifo"
 (cd "$WORK/server-a" && "$JAVA" -jar "$JAR" --nogui > "$WORK/server-a.log" 2>&1 <&3) &
@@ -170,7 +174,9 @@ wait_for "$WORK/server-a.log" 'Done \(' 180
 wait_for "$WORK/server-b.log" 'Done \(' 180
 cat > "$WORK/py/verify.py" <<'PY'
 import json, re, sys
+from pathlib import Path
 expected = ((sys.argv[1], 100, "node-a"), (sys.argv[2], 104, "node-b"))
+barrier_directory = sys.argv[3]
 intervals = []
 renewal_evidence = {}
 pattern = re.compile(
@@ -228,10 +234,14 @@ for a in intervals:
             overlap = True
 if not overlap:
     raise SystemExit("no overlapping actual post-admission Region tick intervals")
+ready = list(Path(barrier_directory).glob("baseline-*.ready"))
+if len(ready) != 2:
+    raise SystemExit(f"expected two admitted barrier participants, got {len(ready)}")
 print(json.dumps({
     "baseline_records": len(intervals) * 2,
     "baseline_completed_pairs": len(intervals),
     "overlap": True,
+    "synchronized_barrier": True,
     "regions": sorted({i[0] for i in intervals}),
     "owners": sorted({i[6] for i in intervals}),
     "renewal": renewal_evidence,
@@ -246,7 +256,7 @@ printf 'loom-tick-probe 100 100 1 renewed\n' >&3
 printf 'loom-tick-probe 104 100 1 renewed\n' >&4
 wait_for "$WORK/server-a.log" 'LOOM_TICK_PROBE completed.*probe=renewed.*iteration=1' 120
 wait_for "$WORK/server-b.log" 'LOOM_TICK_PROBE completed.*probe=renewed.*iteration=1' 120
-"$PYTHON" -I "$WORK/py/verify.py" "$WORK/server-a.log" "$WORK/server-b.log"
+"$PYTHON" -I "$WORK/py/verify.py" "$WORK/server-a.log" "$WORK/server-b.log" "$WORK/barrier"
 
 # A is locally allowed to try 104,100, but B still holds its authority footprint.
 # Acquisition must fail before chunk loading or any post-admission tick callback.
