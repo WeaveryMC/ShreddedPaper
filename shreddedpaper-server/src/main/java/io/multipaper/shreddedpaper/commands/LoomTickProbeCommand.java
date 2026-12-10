@@ -1,8 +1,10 @@
 package io.multipaper.shreddedpaper.commands;
 
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
+import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler;
 import com.mojang.logging.LogUtils;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
+import io.multipaper.shreddedpaper.loom.LoomCheckpointProbe;
 import io.multipaper.shreddedpaper.region.LevelChunkRegion;
 import io.multipaper.shreddedpaper.region.RegionPos;
 import net.minecraft.server.level.ServerLevel;
@@ -12,6 +14,7 @@ import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.craftbukkit.CraftServer;
 import org.slf4j.Logger;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -61,29 +64,44 @@ public final class LoomTickProbeCommand extends Command {
         RegionPos position = new RegionPos(regionX, regionZ);
         LevelChunkRegion region = level.getChunkSource().tickingRegions.getOrCreate(position);
         io.multipaper.shreddedpaper.threading.ShreddedPaperChunkTicker ticker = level.getChunkSource().getShreddedPaperChunkTicker();
-        for (int iteration = 1; iteration <= iterations; iteration++) {
-            final int currentIteration = iteration;
-            long started = System.nanoTime();
-            Lease lease = currentLease(level, position);
-            LOGGER.info("LOOM_TICK_PROBE started world={} region={} iteration={} owner={} epoch={} nanoTime={}",
-                    WorldUtil.getWorldName(level), position, currentIteration,
-                    lease == null ? "pending" : lease.owner(), lease == null ? 0L : lease.epoch(), started);
-            java.util.concurrent.CompletableFuture<Void> tick = ticker.tickRegionForTest(level, region)
-                    .thenRun(() -> {
-                        long count = COMPLETED_TICKS.incrementAndGet();
-                        Lease completedLease = currentLease(level, position);
-                        LOGGER.info("LOOM_TICK_PROBE completed world={} region={} iteration={} count={} owner={} epoch={} nanoTime={}",
-                                WorldUtil.getWorldName(level), position, currentIteration, count,
-                                completedLease == null ? "pending" : completedLease.owner(),
-                                completedLease == null ? 0L : completedLease.epoch(), System.nanoTime());
-                    });
-            tick.whenComplete((ignored, error) -> {
-                if (error != null) {
-                    LOGGER.error("LOOM_TICK_PROBE failed world={} region={} iteration={} nanoTime={}: {}",
-                            WorldUtil.getWorldName(level), position, currentIteration, started, error.toString());
-                }
-            });
-        }
+        long ticket = ChunkTaskScheduler.getNextChunkLoadId();
+        List<java.util.concurrent.CompletableFuture<Void>> ticks = new ArrayList<>();
+        LoomCheckpointProbe.loadAndHold(level, position, ticket).thenRun(() -> {
+            for (int iteration = 1; iteration <= iterations; iteration++) {
+                final int currentIteration = iteration;
+                long started = System.nanoTime();
+                Lease lease = currentLease(level, position);
+                LOGGER.info("LOOM_TICK_PROBE started world={} region={} iteration={} owner={} epoch={} nanoTime={}",
+                        WorldUtil.getWorldName(level), position, currentIteration,
+                        lease == null ? "pending" : lease.owner(), lease == null ? 0L : lease.epoch(), started);
+                java.util.concurrent.CompletableFuture<Void> tick = ticker.tickRegionForTest(level, region)
+                        .thenRun(() -> {
+                            long count = COMPLETED_TICKS.incrementAndGet();
+                            Lease completedLease = currentLease(level, position);
+                            LOGGER.info("LOOM_TICK_PROBE completed world={} region={} iteration={} count={} owner={} epoch={} nanoTime={}",
+                                    WorldUtil.getWorldName(level), position, currentIteration, count,
+                                    completedLease == null ? "pending" : completedLease.owner(),
+                                    completedLease == null ? 0L : completedLease.epoch(), System.nanoTime());
+                        });
+                tick.whenComplete((ignored, error) -> {
+                    if (error != null) {
+                        LOGGER.error("LOOM_TICK_PROBE failed world={} region={} iteration={} nanoTime={}: {}",
+                                WorldUtil.getWorldName(level), position, currentIteration, started, error.toString());
+                    }
+                });
+                ticks.add(tick);
+            }
+        }).thenCompose(ignored -> java.util.concurrent.CompletableFuture.allOf(ticks.toArray(java.util.concurrent.CompletableFuture[]::new)))
+                .whenComplete((ignored, error) -> LoomCheckpointProbe.release(level, position, ticket)
+                        .whenComplete((releaseIgnored, releaseError) -> {
+                            if (error != null) {
+                                LOGGER.error("LOOM_TICK_PROBE failed world={} region={}: {}", WorldUtil.getWorldName(level), position, error);
+                            }
+                            if (releaseError != null) {
+                                LOGGER.error("LOOM_TICK_PROBE ticket release failed world={} region={}: {}",
+                                        WorldUtil.getWorldName(level), position, releaseError);
+                            }
+                        }));
         sender.sendMessage("Scheduled " + iterations + " real Region tick probe(s) for " + WorldUtil.getWorldName(level)
                 + " " + position);
         return true;

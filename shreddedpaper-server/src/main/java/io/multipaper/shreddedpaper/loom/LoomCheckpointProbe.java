@@ -269,7 +269,7 @@ public final class LoomCheckpointProbe {
         }
     }
 
-    static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
+    public static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
         CompletableFuture<Void> result = new CompletableFuture<>();
         int expected = RegionPos.REGION_SIZE * RegionPos.REGION_SIZE;
         int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
@@ -295,7 +295,7 @@ public final class LoomCheckpointProbe {
         return result.orTimeout(30, TimeUnit.SECONDS);
     }
 
-    static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
+    public static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
         return scheduleCall(level, region, () -> {
             LoomWriteFence.releaseProbeGate();
             int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
