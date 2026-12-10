@@ -94,8 +94,11 @@
              // this is going to be the first thing the tick process does anyway, so move done and run it after
              // everything is init before watchdog tick.
              // anything at 3+ won't be caught here but also will trip watchdog....
+@@ -1599,1 +_,2 @@
+     protected void onServerExit() {
++        ShreddedPaperTickThread.closeLoom(); // ShreddedPaper
 @@ -1606,7 +_,9 @@
-                     this.autoSave();
+                    this.autoSave();
                  }
  
 +                MinecraftServer.isBukkitSchedulerHearbeat = true; // ShreddedPaper
