@@ -6,6 +6,8 @@ import io.grpc.StatusRuntimeException;
 import io.multipaper.shreddedpaper.region.RegionPos;
 import net.minecraft.server.level.ServerLevel;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -45,11 +47,13 @@ public final class LoomWriteFence {
     private static final long PROBE_TIMEOUT_SECONDS = 30L;
 
     private static final LoomEpochTable EPOCHS = new LoomEpochTable();
-    private static final ConcurrentHashMap<RegionKey, CommitAuthorizer> AUTHORIZERS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<RegionKey, AuthorizerRegistration> AUTHORIZERS = new ConcurrentHashMap<>();
+    private static final CommitAuthorizer LOCAL_PROBE_AUTHORIZER = (world, chunkX, chunkZ, epoch) -> { };
     private static final AtomicLong DISCARDED_WRITES = new AtomicLong();
     private static final AtomicLong AUTHORIZATION_FAILURES = new AtomicLong();
     private static final AtomicReference<CommitGate> PROBE_GATE = new AtomicReference<>();
     private static final ThreadLocal<Long> PROBE_WRITE_EPOCH = new ThreadLocal<>();
+    private static final ThreadLocal<Map<RegionKey, Long>> TICK_WRITE_EPOCHS = new ThreadLocal<>();
 
     private LoomWriteFence() {
     }
@@ -74,16 +78,90 @@ public final class LoomWriteFence {
     }
 
     /**
-     * Installs the Region authorizer and activates its epoch under one Region write fence, so a
-     * commit can never observe the new epoch without the authorizer (and therefore never bypass
-     * remote authorization). The authorizer itself performs no RPC until a later commit boundary.
+     * Installs a shared-authority authorizer and activates its epoch under one Region write fence.
+     * The authorizer itself performs no RPC until a later commit boundary.
      */
     public static long armRegion(String worldName, int regionX, int regionZ, long epoch, CommitAuthorizer authorizer) {
-        if (authorizer == null) {
-            throw new IllegalArgumentException("authorizer is required");
+        return armShared(worldName, regionX, regionZ, epoch, -1, authorizer, null, authorizer);
+    }
+
+    /**
+     * Arms a runtime-owned authorizer only if no close happened since {@code expectedGeneration}.
+     * {@code precondition} runs under the Region write fence before any state is published, so the
+     * caller can revalidate the exact lease without a check-then-arm race.
+     */
+    public static long armSharedRegion(String worldName, int regionX, int regionZ, long epoch,
+                                       long expectedGeneration, Object owner, Runnable precondition,
+                                       CommitAuthorizer authorizer) {
+        if (expectedGeneration < 0) {
+            throw new IllegalArgumentException("a non-negative expected fence generation is required");
+        }
+        return armShared(worldName, regionX, regionZ, epoch, expectedGeneration, owner, precondition, authorizer);
+    }
+
+    private static long armShared(String worldName, int regionX, int regionZ, long epoch,
+                                  long expectedGeneration, Object owner, Runnable precondition,
+                                  CommitAuthorizer authorizer) {
+        if (authorizer == null || owner == null) {
+            throw new IllegalArgumentException("authorizer and owner are required");
         }
         RegionKey key = new RegionKey(worldName, regionX, regionZ);
-        return EPOCHS.arm(worldName, regionX, regionZ, epoch, () -> AUTHORIZERS.put(key, authorizer));
+        Runnable install = () -> {
+            if (precondition != null) {
+                precondition.run();
+            }
+            AUTHORIZERS.put(key, new AuthorizerRegistration(authorizer, AuthorizerKind.SHARED_AUTHORITY, owner));
+        };
+        if (expectedGeneration < 0) {
+            return EPOCHS.arm(worldName, regionX, regionZ, epoch, install);
+        }
+        return EPOCHS.arm(worldName, regionX, regionZ, epoch, expectedGeneration, install);
+    }
+
+    /** Arms the explicitly local-only checkpoint probe without replacing a shared/closed fence. */
+    public static long armLocalProbeRegion(String worldName, int regionX, int regionZ, long epoch) {
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        return EPOCHS.arm(worldName, regionX, regionZ, epoch, () -> {
+            if (EPOCHS.isClosed(worldName, regionX, regionZ)) {
+                throw new LoomEpochTable.RegionClosedException("local probe cannot reopen a closed Region fence");
+            }
+            AuthorizerRegistration current = AUTHORIZERS.get(key);
+            long currentEpoch = EPOCHS.current(worldName, regionX, regionZ);
+            if ((currentEpoch > 0 && (current == null || current.kind() != AuthorizerKind.LOCAL_PROBE))
+                    || (current != null && current.kind() != AuthorizerKind.LOCAL_PROBE)) {
+                throw new IllegalStateException("local probe cannot replace a shared or unauthenticated Region fence");
+            }
+            AUTHORIZERS.put(key, new AuthorizerRegistration(
+                    LOCAL_PROBE_AUTHORIZER, AuthorizerKind.LOCAL_PROBE, LOCAL_PROBE_AUTHORIZER));
+        });
+    }
+
+    /** Activates an already installed shared authorizer without reopening a closed Region. */
+    public static long activateSharedRegion(String worldName, int regionX, int regionZ, long epoch) {
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        return EPOCHS.arm(worldName, regionX, regionZ, epoch, () -> {
+            AuthorizerRegistration current = AUTHORIZERS.get(key);
+            if (EPOCHS.isClosed(worldName, regionX, regionZ)
+                    || current == null || current.kind() != AuthorizerKind.SHARED_AUTHORITY) {
+                throw new IllegalStateException("shared restore requires an open, armed Region authorizer");
+            }
+        });
+    }
+
+    /** Activates an existing local-probe authorizer without reopening or replacing a shared fence. */
+    public static long activateLocalProbeRegion(String worldName, int regionX, int regionZ, long epoch) {
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        return EPOCHS.arm(worldName, regionX, regionZ, epoch, () -> {
+            AuthorizerRegistration current = AUTHORIZERS.get(key);
+            if (EPOCHS.isClosed(worldName, regionX, regionZ)
+                    || current == null || current.kind() != AuthorizerKind.LOCAL_PROBE) {
+                throw new IllegalStateException("local restore requires an open local-probe Region fence");
+            }
+        });
+    }
+
+    public static long fenceGeneration(String worldName, int regionX, int regionZ) {
+        return EPOCHS.generation(worldName, regionX, regionZ);
     }
 
     public static long currentEpoch(String worldName, int regionX, int regionZ) {
@@ -99,12 +177,45 @@ public final class LoomWriteFence {
     }
 
     public static long capture(ServerLevel world, int chunkX, int chunkZ) {
+        return capture(WorldUtil.getWorldName(world), chunkX, chunkZ);
+    }
+
+    /** Version-independent capture entry shared by Moonrise and focused tick-epoch tests. */
+    static long capture(String worldName, int chunkX, int chunkZ) {
         Long probeEpoch = PROBE_WRITE_EPOCH.get();
         if (probeEpoch != null) {
             return probeEpoch;
         }
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
-        return EPOCHS.current(WorldUtil.getWorldName(world), region.x, region.z);
+        Map<RegionKey, Long> tickEpochs = TICK_WRITE_EPOCHS.get();
+        if (tickEpochs != null) {
+            Long admittedEpoch = tickEpochs.get(new RegionKey(worldName, region.x, region.z));
+            if (admittedEpoch == null) {
+                throw new AuthorizationFailureException(
+                        "tick attempted to write outside its admitted Region footprint", null, "UNFENCED_WRITE");
+            }
+            return admittedEpoch;
+        }
+        return EPOCHS.current(worldName, region.x, region.z);
+    }
+
+    /** Pins the exact admitted epoch of every locked Region for the duration of one tick body. */
+    public static TickEpochScope bindTickEpochs(String worldName, Map<RegionPos, Long> admittedEpochs) {
+        if (admittedEpochs.isEmpty()) {
+            throw new IllegalArgumentException("a tick epoch footprint is required");
+        }
+        Map<RegionKey, Long> bindings = new HashMap<>();
+        for (Map.Entry<RegionPos, Long> entry : admittedEpochs.entrySet()) {
+            RegionPos region = entry.getKey();
+            long epoch = entry.getValue();
+            if (epoch <= 0) {
+                throw new IllegalArgumentException("tick epochs must be positive");
+            }
+            bindings.put(new RegionKey(worldName, region.x, region.z), epoch);
+        }
+        Map<RegionKey, Long> previous = TICK_WRITE_EPOCHS.get();
+        TICK_WRITE_EPOCHS.set(Map.copyOf(bindings));
+        return new TickEpochScope(previous);
     }
 
     /** Test-only queued-write epoch override. Never set by the ordinary tick/save path. */
@@ -148,15 +259,13 @@ public final class LoomWriteFence {
         if (authorizer == null) {
             throw new IllegalArgumentException("authorizer is required");
         }
-        AUTHORIZERS.put(new RegionKey(worldName, regionX, regionZ), authorizer);
+        AUTHORIZERS.put(new RegionKey(worldName, regionX, regionZ),
+                new AuthorizerRegistration(authorizer, AuthorizerKind.SHARED_AUTHORITY, authorizer));
     }
 
-    public static void unregisterAuthorizer(ServerLevel world, RegionPos region) {
-        unregisterAuthorizer(WorldUtil.getWorldName(world), region);
-    }
-
-    public static void unregisterAuthorizer(String worldName, RegionPos region) {
-        AUTHORIZERS.remove(new RegionKey(worldName, region.x, region.z));
+    /** Test-only corruption seam for proving that a positive epoch without an authorizer fails. */
+    static void unregisterAuthorizerForTesting(String worldName, int regionX, int regionZ) {
+        AUTHORIZERS.remove(new RegionKey(worldName, regionX, regionZ));
     }
 
     public static boolean hasAuthorizer(ServerLevel world, RegionPos region) {
@@ -169,6 +278,17 @@ public final class LoomWriteFence {
 
     public static boolean hasAuthorizer(String worldName, int regionX, int regionZ) {
         return AUTHORIZERS.containsKey(new RegionKey(worldName, regionX, regionZ));
+    }
+
+    public static boolean hasSharedAuthorizer(String worldName, int regionX, int regionZ) {
+        AuthorizerRegistration current = AUTHORIZERS.get(new RegionKey(worldName, regionX, regionZ));
+        return current != null && current.kind() == AuthorizerKind.SHARED_AUTHORITY;
+    }
+
+    /** True only for the exact runtime/owner identity that installed the shared authorizer. */
+    public static boolean hasSharedAuthorizer(String worldName, int regionX, int regionZ, Object owner) {
+        AuthorizerRegistration current = AUTHORIZERS.get(new RegionKey(worldName, regionX, regionZ));
+        return current != null && current.kind() == AuthorizerKind.SHARED_AUTHORITY && current.owner() == owner;
     }
 
     /**
@@ -289,8 +409,8 @@ public final class LoomWriteFence {
                 handedOff = true;
                 return guard;
             }
-            CommitAuthorizer authorizer = AUTHORIZERS.get(new RegionKey(worldName, region.x, region.z));
-            if (authorizer == null) {
+            AuthorizerRegistration registration = AUTHORIZERS.get(new RegionKey(worldName, region.x, region.z));
+            if (registration == null) {
                 // A positive local epoch means the Region is fenced. Committing locally without
                 // the authorizer would silently bypass authorization (for example if an
                 // authorizer were removed before the Region was closed), so this fails closed
@@ -301,7 +421,7 @@ public final class LoomWriteFence {
                         null, "NO_AUTHORIZER");
             }
             try {
-                authorizer.authorize(worldName, chunkX, chunkZ, epoch);
+                registration.authorizer().authorize(worldName, chunkX, chunkZ, epoch);
             } catch (StatusRuntimeException exception) {
                 if (exception.getStatus().getCode() == Status.Code.FAILED_PRECONDITION) {
                     throw new LoomEpochTable.StaleWriteException(
@@ -454,6 +574,27 @@ public final class LoomWriteFence {
     /** Test seam: the shared epoch table, used to assert fence and authorizer atomicity. */
     static LoomEpochTable epochTableForTesting() {
         return EPOCHS;
+    }
+
+    /** Thread-owned, LIFO scope for the epochs admitted by one ordinary Region tick. */
+    public static final class TickEpochScope implements AutoCloseable {
+        private final Map<RegionKey, Long> previous;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private TickEpochScope(Map<RegionKey, Long> previous) {
+            this.previous = previous;
+        }
+
+        @Override
+        public void close() {
+            if (this.closed.compareAndSet(false, true)) {
+                if (this.previous == null) {
+                    TICK_WRITE_EPOCHS.remove();
+                } else {
+                    TICK_WRITE_EPOCHS.set(this.previous);
+                }
+            }
+        }
     }
 
     @FunctionalInterface
@@ -690,6 +831,15 @@ public final class LoomWriteFence {
         public String status() {
             return this.status;
         }
+    }
+
+    private enum AuthorizerKind {
+        SHARED_AUTHORITY,
+        LOCAL_PROBE
+    }
+
+    /** Identity comparison is intentional: runtime ownership is not an arbitrary equals() match. */
+    private record AuthorizerRegistration(CommitAuthorizer authorizer, AuthorizerKind kind, Object owner) {
     }
 
     private record RegionKey(String world, int regionX, int regionZ) {

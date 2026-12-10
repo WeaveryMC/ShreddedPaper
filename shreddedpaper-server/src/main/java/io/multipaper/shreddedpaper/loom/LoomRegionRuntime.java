@@ -12,7 +12,10 @@ import mc.weavery.loom.region.TickLeaseGate;
 import org.slf4j.Logger;
 
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -116,7 +119,7 @@ public final class LoomRegionRuntime implements AutoCloseable {
                 this.armWriteFence(centerId);
                 return null;
             } catch (RuntimeException exception) {
-                this.invalidateAll(centerId.lockFootprint());
+                this.invalidateOwned(centerId.lockFootprint());
                 if (exception instanceof RegionNotAssignedException ownershipFailure) {
                     throw new CompletionException(ownershipFailure);
                 }
@@ -132,23 +135,35 @@ public final class LoomRegionRuntime implements AutoCloseable {
      * invalidates the leases, closes their fences and raises {@link RegionNotAssignedException}:
      * the Region is skipped for this tick instead of mutating state it may no longer own.
      */
-    public void requireWritable(String world, RegionPos center, Set<RegionPos> lockedRegions) {
+    public LoomWriteFence.TickEpochScope requireWritable(String world, RegionPos center, Set<RegionPos> lockedRegions) {
+        return LoomWriteFence.bindTickEpochs(world, this.validateWritable(world, center, lockedRegions));
+    }
+
+    /** End-of-tick validation that does not replace the epoch scope pinned at admission. */
+    public void revalidateWritable(String world, RegionPos center, Set<RegionPos> lockedRegions) {
+        this.validateWritable(world, center, lockedRegions);
+    }
+
+    private Map<RegionPos, Long> validateWritable(String world, RegionPos center, Set<RegionPos> lockedRegions) {
         if (this.closed) {
             throw new RegionNotAssignedException(world, center.x, center.z, "Loom Region runtime is closed");
         }
+        Map<RegionPos, Long> admittedEpochs = new HashMap<>();
         Set<RegionId> regions = lockedRegions.stream()
                 .map(position -> new RegionId(world, position.x, position.z))
                 .collect(Collectors.toUnmodifiableSet());
         RegionId centerId = new RegionId(world, center.x, center.z);
         if (regions.isEmpty() || !regions.contains(centerId)) {
-            this.invalidateAll(regions);
+            Set<RegionId> invalidation = new LinkedHashSet<>(regions);
+            invalidation.add(centerId);
+            this.invalidateOwned(invalidation);
             throw new RegionNotAssignedException(world, center.x, center.z,
                     "tick does not hold a complete Region lock footprint");
         }
         try {
             this.gate.requireWritable(regions);
         } catch (RuntimeException exception) {
-            this.invalidateAll(regions);
+            this.invalidateOwned(regions);
             throw new RegionNotAssignedException(world, center.x, center.z,
                     "Loom ownership or lease was lost before the Region tick", exception);
         }
@@ -159,12 +174,14 @@ public final class LoomRegionRuntime implements AutoCloseable {
             if (armedEpoch == null || lease == null || fenceEpoch <= 0
                     || lease.epoch() != armedEpoch || fenceEpoch != armedEpoch
                     || LoomWriteFence.isClosed(region.world(), region.x(), region.z())
-                    || !LoomWriteFence.hasAuthorizer(region.world(), region.x(), region.z())) {
-                this.invalidateAll(regions);
+                    || !LoomWriteFence.hasSharedAuthorizer(region.world(), region.x(), region.z(), this)) {
+                this.invalidateOwned(regions);
                 throw new RegionNotAssignedException(world, region.x(), region.z(),
                         "local write fence does not match the current lease epoch");
             }
+            admittedEpochs.put(new RegionPos(region.x(), region.z()), armedEpoch);
         }
+        return admittedEpochs;
     }
 
     /**
@@ -185,6 +202,7 @@ public final class LoomRegionRuntime implements AutoCloseable {
             throw new RegionNotAssignedException(center.world(), center.x(), center.z(),
                     "lease footprint expired before the write fence was armed", exception);
         }
+        Map<RegionId, Lease> leaseView = new HashMap<>();
         for (RegionId region : footprint) {
             Lease lease = this.leases.get(region);
             if (lease == null || lease.epoch() <= 0 || !this.nodeId.equals(lease.owner())
@@ -192,52 +210,80 @@ public final class LoomRegionRuntime implements AutoCloseable {
                 throw new RegionNotAssignedException(center.world(), center.x(), center.z(),
                         "no live leader lease for footprint Region " + region);
             }
+            leaseView.put(region, lease);
             long fenceEpoch = LoomWriteFence.currentEpoch(region.world(), region.x(), region.z());
             if (fenceEpoch > lease.epoch()) {
                 // A migration or probe advanced this Region past the lease we know about. Do not
-                // move it backwards and do not replace its authorizer; the tick must not run.
-                throw new RegionNotAssignedException(center.world(), region.x(), region.z(),
+                // move it backwards, replace its authorizer, or close a fence owned by that flow.
+                throw new RegionNotAssignedException(center.world(), center.x(), center.z(),
                         "local fence epoch " + fenceEpoch + " is ahead of lease epoch " + lease.epoch());
             }
         }
         for (RegionId region : footprint) {
-            Lease lease = this.leases.get(region);
-            boolean armRequired = LoomWriteFence.currentEpoch(region.world(), region.x(), region.z()) < lease.epoch()
+            Lease lease = leaseView.get(region);
+            boolean armRequired = LoomWriteFence.currentEpoch(region.world(), region.x(), region.z()) != lease.epoch()
                     || LoomWriteFence.isClosed(region.world(), region.x(), region.z())
-                    || !LoomWriteFence.hasAuthorizer(region.world(), region.x(), region.z());
+                    || !LoomWriteFence.hasSharedAuthorizer(region.world(), region.x(), region.z(), this);
             if (armRequired) {
                 RegionId authorizedRegion = region;
+                long expectedGeneration = LoomWriteFence.fenceGeneration(region.world(), region.x(), region.z());
                 try {
-                    // Authorizer and epoch become visible together under the Region write fence.
-                    LoomWriteFence.armRegion(region.world(), region.x(), region.z(), lease.epoch(),
+                    // The close generation and exact lease are rechecked under the Region write
+                    // fence. A stale arm can never reopen a Region after ownership loss.
+                    LoomWriteFence.armSharedRegion(region.world(), region.x(), region.z(), lease.epoch(),
+                            expectedGeneration, this, () -> requireLeaseForArming(authorizedRegion, lease.epoch()),
                             (writeWorld, chunkX, chunkZ, epoch) ->
                                     this.client.authorizeWrite(authorizedRegion, epoch));
-                } catch (IllegalArgumentException exception) {
-                    // Another owner of this fence advanced the epoch concurrently. This Region
-                    // must not tick against a fence state this lease view does not describe.
+                } catch (IllegalArgumentException | LoomEpochTable.FenceGenerationException exception) {
                     throw new RegionNotAssignedException(center.world(), region.x(), region.z(),
-                            "local write fence advanced past lease epoch " + lease.epoch(), exception);
+                            "local write fence changed while arming lease epoch " + lease.epoch(), exception);
                 }
             }
             this.armedLeaseEpochs.put(region, lease.epoch());
         }
     }
 
-    private void invalidate(RegionId region) {
-        this.coordinator.invalidate(region);
-        this.armedLeaseEpochs.remove(region);
+    /** Runs inside the Region write fence immediately before the runtime authorizer is published. */
+    private void requireLeaseForArming(RegionId region, long expectedEpoch) {
+        if (this.closed) {
+            throw new RegionNotAssignedException(region.world(), region.x(), region.z(),
+                    "Loom Region runtime closed while arming the write fence");
+        }
+        Lease current = this.leases.get(region);
+        if (current == null || current.epoch() != expectedEpoch || !this.nodeId.equals(current.owner())
+                || current.state() != Lease.State.LEADER) {
+            throw new RegionNotAssignedException(region.world(), region.x(), region.z(),
+                    "lease changed while arming the Region write fence");
+        }
+        this.gate.requireWritable(Set.of(region));
     }
 
+
     /**
-     * Ownership loss is terminal for the affected fence until it is re-armed: the local view is
-     * invalidated and the Region fence is closed so a queued write cannot commit after this node
-     * learned that it may no longer be the owner. Only a later successful acquisition reopens it.
+     * Closes only fences armed by this runtime. Fences are closed before their corresponding local
+     * leases are revoked, and each revocation is epoch-aware so a delayed cleanup cannot remove a
+     * newer acquisition. Foreign migration/probe fences are deliberately left untouched.
      */
-    private void invalidateAll(Set<RegionId> regions) {
+    private synchronized void invalidateOwned(Set<RegionId> regions) {
+        Map<RegionId, Long> owned = new LinkedHashMap<>();
         for (RegionId region : regions) {
-            this.invalidate(region);
+            Long epoch = this.armedLeaseEpochs.get(region);
+            if (epoch != null) {
+                owned.put(region, epoch);
+            }
+        }
+        for (RegionId region : owned.keySet()) {
             LoomWriteFence.closeRegion(region.world(), region.x(), region.z());
         }
+        for (Map.Entry<RegionId, Long> entry : owned.entrySet()) {
+            this.coordinator.invalidate(entry.getKey(), entry.getValue());
+            this.armedLeaseEpochs.remove(entry.getKey(), entry.getValue());
+        }
+    }
+
+    /** Test/operator failure cleanup; the authority still applies its normal expiry/drain rules. */
+    public void stopTicking(String world, RegionPos center) {
+        this.invalidateOwned(new RegionId(world, center.x, center.z).lockFootprint());
     }
 
     @Override

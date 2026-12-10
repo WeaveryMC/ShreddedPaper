@@ -65,7 +65,7 @@ json_value() { "$PYTHON" -I -c 'import json,sys; print(json.load(open(sys.argv[1
 GRPC_A=$(json_value "$WORK/sidecar-a.json" grpc_address)
 GRPC_B=$(json_value "$WORK/sidecar-b.json" grpc_address)
 write_server() {
-  local name=$1 node=$2 grpc=$3 region=$4
+  local name=$1 node=$2 grpc=$3 owned_regions=$4
   mkdir -p "$WORK/server-$name"
   printf 'eula=true\n' > "$WORK/server-$name/eula.txt"
   cat > "$WORK/server-$name/server.properties" <<PROPERTIES
@@ -76,7 +76,6 @@ enable-query=false
 enable-rcon=false
 level-name=world
 level-seed=848269240
-spawn-chunk-radius=0
 view-distance=2
 simulation-distance=2
 spawn-protection=0
@@ -87,7 +86,7 @@ loom:
   enabled: true
   tick-probe-enabled: true
   migration-probe-enabled: true
-  owned-regions: ["$region,100"]
+  owned-regions: $owned_regions
   node-id: node-$node
   sidecar-address: $grpc
   lease-duration-millis: 30000
@@ -97,8 +96,8 @@ loom:
   rpc-timeout-millis: 3000
 YAML
 }
-write_server a a "$GRPC_A" 100
-write_server b b "$GRPC_B" 104
+write_server a a "$GRPC_A" '["100,100", "104,100"]'
+write_server b b "$GRPC_B" '["104,100"]'
 mkfifo "$WORK/a.fifo" "$WORK/b.fifo"
 exec 3<>"$WORK/a.fifo"
 exec 4<>"$WORK/b.fifo"
@@ -166,7 +165,7 @@ for path, expected_x, expected_owner in expected:
 overlap = False
 for a in intervals:
     for b in intervals:
-        if a[0] != b[0] and a[2] < b[3] and b[2] < a[3]:
+        if a[6] != b[6] and a[2] < b[3] and b[2] < a[3]:
             overlap = True
 if not overlap:
     raise SystemExit("no overlapping actual post-admission Region tick intervals")
@@ -184,4 +183,25 @@ printf 'loom-tick-probe 104 100 12\n' >&4
 wait_for "$WORK/server-a.log" 'LOOM_TICK_PROBE completed.*iteration=12' 120
 wait_for "$WORK/server-b.log" 'LOOM_TICK_PROBE completed.*iteration=12' 120
 "$PYTHON" -I "$WORK/py/verify.py" "$WORK/server-a.log" "$WORK/server-b.log"
-printf 'Two-JVM disjoint real tick ownership passed with overlapping intervals.\n'
+
+# A is locally allowed to try 104,100, but B still holds its authority footprint.
+# Acquisition must fail before chunk loading or any post-admission tick callback.
+printf 'loom-tick-probe 104 100 1\n' >&3
+wait_for "$WORK/server-a.log" 'LOOM_TICK_PROBE failed.*region=RegionPos\[104, 100\]' 30
+if rg -q 'LOOM_TICK_PROBE started.*region=RegionPos\[104, 100\]' "$WORK/server-a.log"; then
+  printf 'A started a tick for B-owned Region 104,100\n' >&2
+  exit 1
+fi
+
+# A Region outside the local assignment must also fail without crashing the chunk system.
+printf 'loom-tick-probe 108 100 1\n' >&3
+wait_for "$WORK/server-a.log" 'LOOM_TICK_PROBE failed.*region=RegionPos\[108, 100\]' 30
+if rg -q 'LOOM_TICK_PROBE started.*region=RegionPos\[108, 100\]' "$WORK/server-a.log"; then
+  printf 'A started a tick for unassigned Region 108,100\n' >&2
+  exit 1
+fi
+if rg -q 'Ticking thread crash while ticking region' "$WORK/server-a.log" "$WORK/server-b.log"; then
+  printf 'An ownership failure crashed the chunk system\n' >&2
+  exit 1
+fi
+printf 'Two-JVM disjoint ticks, overlapping-footprint rejection and unassigned-Region isolation passed.\n'

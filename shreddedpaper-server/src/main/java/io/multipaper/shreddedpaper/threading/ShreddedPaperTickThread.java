@@ -48,20 +48,50 @@ public class ShreddedPaperTickThread extends TickThread {
     }
 
     public static void stopServer() {
+        Throwable failure = null;
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
-        if (runtime != null) {
-            runtime.close();
+        try {
+            if (runtime != null) {
+                runtime.close();
+            }
+        } catch (Throwable throwable) {
+            failure = throwable;
         }
-        io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();
+        try {
+            io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();
+        } catch (Throwable throwable) {
+            if (failure == null) {
+                failure = throwable;
+            } else {
+                failure.addSuppressed(throwable);
+            }
+        }
+
+        // Client/fence cleanup failures must never leave the tick executor running.
         executor.shutdown();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            if (failure == null) {
+                failure = exception;
+            } else {
+                failure.addSuppressed(exception);
+            }
+            executor.shutdownNow();
         }
         if (!executor.isTerminated()) {
             LOGGER.warn("Failed to stop tick threads after 5 seconds. Terminating...");
             executor.shutdownNow();
+        }
+        if (failure instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure != null) {
+            throw new RuntimeException("Loom shutdown cleanup failed", failure);
         }
     }
 }

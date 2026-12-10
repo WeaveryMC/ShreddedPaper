@@ -73,19 +73,21 @@ public final class LoomRegionRestore {
                 throw new IllegalStateException("local epoch " + oldEpoch
                         + " is ahead of the authority epoch " + targetEpoch);
             }
-            if (!LoomWriteFence.hasAuthorizer(level, region)) {
-                throw new IllegalStateException("shared-authority restore requires an armed Region authorizer");
-            }
-            newEpoch = LoomWriteFence.activate(level, region, targetEpoch);
+            newEpoch = LoomWriteFence.activateSharedRegion(
+                    WorldUtil.getWorldName(level), region.x, region.z, targetEpoch);
         } else {
             long restoreEpoch = Math.max(oldEpoch, checkpoint.epoch()) + 1;
-            if (LoomWriteFence.hasAuthorizer(level, region)) {
-                newEpoch = LoomWriteFence.activate(level, region, restoreEpoch);
+            if (LoomWriteFence.hasSharedAuthorizer(WorldUtil.getWorldName(level), region.x, region.z)) {
+                throw new IllegalStateException("standalone restore cannot advance a shared-authority epoch");
+            } else if (LoomWriteFence.hasAuthorizer(level, region)) {
+                newEpoch = LoomWriteFence.activateLocalProbeRegion(
+                        WorldUtil.getWorldName(level), region.x, region.z, restoreEpoch);
+            } else if (oldEpoch == 0) {
+                // Only a previously unfenced, open Region may enter standalone local-probe mode.
+                newEpoch = LoomWriteFence.armLocalProbeRegion(
+                        WorldUtil.getWorldName(level), region.x, region.z, restoreEpoch);
             } else {
-                // Standalone checkpoint restores are explicitly local-only. Shared restores always
-                // take the targetEpoch branch above and require a remote authorizer.
-                newEpoch = LoomWriteFence.armRegion(WorldUtil.getWorldName(level), region.x, region.z, restoreEpoch,
-                        (writeWorld, chunkX, chunkZ, writeEpoch) -> { });
+                throw new IllegalStateException("local restore cannot downgrade a previously fenced Region");
             }
         }
         LoomWriteFence.releaseProbeGate();

@@ -6,12 +6,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -43,7 +45,7 @@ final class LoomWriteFenceTest {
         assertTrue(LoomWriteFence.hasAuthorizer(world, regionX, regionZ));
         // Model the state the old closeRegion() could expose: epoch still positive, authorizer
         // already gone.
-        LoomWriteFence.unregisterAuthorizer(world, new RegionPos(regionX, regionZ));
+        LoomWriteFence.unregisterAuthorizerForTesting(world, regionX, regionZ);
 
         long failuresBefore = LoomWriteFence.authorizationFailures();
         LoomWriteFence.AuthorizationFailureException failure = assertThrows(
@@ -143,5 +145,87 @@ final class LoomWriteFenceTest {
         assertTrue(LoomWriteFence.hasAuthorizer(world, 0, 0));
         assertEquals(5, LoomWriteFence.currentEpoch(world, 0, 0));
         LoomWriteFence.closeRegion(world, 0, 0);
+    }
+
+    @Test
+    void runtimeReplacesALocalProbeAuthorizerEvenAtTheSameEpoch() {
+        String world = "fence-provenance-world";
+        int chunkX = 6 << RegionPos.REGION_SHIFT;
+        int chunkZ = -3 << RegionPos.REGION_SHIFT;
+        LoomWriteFence.armLocalProbeRegion(world, 6, -3, 1);
+        assertTrue(LoomWriteFence.hasAuthorizer(world, 6, -3));
+        assertFalse(LoomWriteFence.hasSharedAuthorizer(world, 6, -3));
+
+        Object runtime = new Object();
+        AtomicInteger authorizations = new AtomicInteger();
+        LoomWriteFence.armSharedRegion(world, 6, -3, 1,
+                LoomWriteFence.fenceGeneration(world, 6, -3), runtime, null,
+                (writeWorld, cx, cz, epoch) -> authorizations.incrementAndGet());
+
+        assertTrue(LoomWriteFence.hasSharedAuthorizer(world, 6, -3, runtime));
+        assertFalse(LoomWriteFence.hasSharedAuthorizer(world, 6, -3, new Object()));
+        try (LoomWriteFence.CommitGuard guard = LoomWriteFence.beginCommit(world, chunkX, chunkZ, 1)) {
+            guard.committed();
+        }
+        assertEquals(1, authorizations.get());
+        LoomWriteFence.closeRegion(world, 6, -3);
+    }
+
+    @Test
+    void staleGenerationCannotReopenOrReplaceAClosedRuntimeFence() {
+        String world = "fence-runtime-generation-world";
+        Object runtime = new Object();
+        LoomWriteFence.armSharedRegion(world, 7, 2, 4, 0, runtime, null,
+                (writeWorld, cx, cz, epoch) -> { });
+        LoomWriteFence.closeRegion(world, 7, 2);
+        assertEquals(1, LoomWriteFence.fenceGeneration(world, 7, 2));
+
+        assertThrows(LoomEpochTable.FenceGenerationException.class,
+                () -> LoomWriteFence.armSharedRegion(world, 7, 2, 4, 0, runtime, null,
+                        (writeWorld, cx, cz, epoch) -> { }));
+
+        assertTrue(LoomWriteFence.isClosed(world, 7, 2));
+        assertFalse(LoomWriteFence.hasAuthorizer(world, 7, 2));
+        assertEquals(0, LoomWriteFence.currentEpoch(world, 7, 2));
+    }
+
+    @Test
+    void localProbeCannotDowngradeSharedClosedOrUnauthenticatedFences() {
+        String world = "fence-local-downgrade-world";
+        LoomWriteFence.armRegion(world, 8, 1, 2, (writeWorld, cx, cz, epoch) -> { });
+        assertThrows(IllegalStateException.class, () -> LoomWriteFence.armLocalProbeRegion(world, 8, 1, 3));
+        assertTrue(LoomWriteFence.hasSharedAuthorizer(world, 8, 1));
+
+        LoomWriteFence.unregisterAuthorizerForTesting(world, 8, 1);
+        assertThrows(IllegalStateException.class, () -> LoomWriteFence.armLocalProbeRegion(world, 8, 1, 3));
+        LoomWriteFence.closeRegion(world, 8, 1);
+        assertThrows(LoomEpochTable.RegionClosedException.class,
+                () -> LoomWriteFence.armLocalProbeRegion(world, 8, 1, 3));
+        assertThrows(IllegalStateException.class,
+                () -> LoomWriteFence.activateSharedRegion(world, 8, 1, 3));
+        assertTrue(LoomWriteFence.isClosed(world, 8, 1));
+        assertFalse(LoomWriteFence.hasAuthorizer(world, 8, 1));
+    }
+
+    @Test
+    void tickScopePinsAdmissionEpochsAndRejectsForeignRegions() {
+        String world = "tick-epoch-scope-world";
+        Object runtime = new Object();
+        LoomWriteFence.armSharedRegion(world, 1, 1, 3, 0, runtime, null,
+                (writeWorld, cx, cz, epoch) -> { });
+        int chunkX = 1 << RegionPos.REGION_SHIFT;
+        int chunkZ = 1 << RegionPos.REGION_SHIFT;
+        try (LoomWriteFence.TickEpochScope ignored = LoomWriteFence.bindTickEpochs(world,
+                Map.of(new RegionPos(1, 1), 3L))) {
+            LoomWriteFence.armRegion(world, 1, 1, 4, (writeWorld, cx, cz, epoch) -> { });
+            assertEquals(4, LoomWriteFence.currentEpoch(world, 1, 1));
+            assertEquals(3, LoomWriteFence.capture(world, chunkX, chunkZ));
+            LoomWriteFence.AuthorizationFailureException failure = assertThrows(
+                    LoomWriteFence.AuthorizationFailureException.class,
+                    () -> LoomWriteFence.capture(world, 2 << RegionPos.REGION_SHIFT, chunkZ));
+            assertEquals("UNFENCED_WRITE", failure.status());
+        }
+        assertEquals(4, LoomWriteFence.capture(world, chunkX, chunkZ));
+        LoomWriteFence.closeRegion(world, 1, 1);
     }
 }

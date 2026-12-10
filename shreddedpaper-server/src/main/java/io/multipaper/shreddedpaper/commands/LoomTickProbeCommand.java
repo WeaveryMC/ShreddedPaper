@@ -110,6 +110,12 @@ public final class LoomTickProbeCommand extends Command {
                 .whenComplete((ignored, error) -> LoomCheckpointProbe.release(level, position, ticket)
                         .whenComplete((releaseIgnored, releaseError) -> {
                             if (error != null) {
+                                try {
+                                    runtime.stopTicking(WorldUtil.getWorldName(level), position);
+                                    level.getChunkSource().tickingRegions.remove(position);
+                                } catch (RuntimeException cleanupError) {
+                                    error.addSuppressed(cleanupError);
+                                }
                                 LOGGER.error("LOOM_TICK_PROBE failed world={} region={}: {}", WorldUtil.getWorldName(level), position, error);
                             }
                             if (releaseError != null) {
@@ -117,8 +123,8 @@ public final class LoomTickProbeCommand extends Command {
                                         WorldUtil.getWorldName(level), position, releaseError);
                             }
                         }));
-        sender.sendMessage("Scheduled " + iterationCount + " real Region tick probe(s) for " + WorldUtil.getWorldName(level)
-                + " " + position);
+        sender.sendMessage("Submitted " + iterationCount + " asynchronous Region tick probe(s) for "
+                + WorldUtil.getWorldName(level) + " " + position + "; wait for post-admission completion logs");
         return true;
     }
 
@@ -132,6 +138,6 @@ public final class LoomTickProbeCommand extends Command {
         if (runtime == null) {
             return null;
         }
-        return runtime.leases().snapshot().get(new RegionId(WorldUtil.getWorldName(level), position.x, position.z));
+        return runtime.leases().get(new RegionId(WorldUtil.getWorldName(level), position.x, position.z));
     }
 }

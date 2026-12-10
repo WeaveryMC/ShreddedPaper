@@ -1,6 +1,5 @@
 package io.multipaper.shreddedpaper.loom;
 
-import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,11 +34,25 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * local-only commits. Closing accepts an uninstall callback that runs under the same Region write
  * fence, which makes authorizer removal atomic with the close instead of racing a commit that
  * already acquired the read fence.</p>
+ *
+ * <p>Every Region also has a monotonic close generation. {@link #close(String, int, int)} bumps it
+ * on every call, including repeated closes, and {@link #arm(String, int, int, long, long, Runnable)}
+ * only succeeds while the caller's expected generation is still current. A caller that validated a
+ * lease before a concurrent close therefore cannot reopen the Region with that stale view. The
+ * generation is safe to read without the Region write fence.</p>
  */
 public final class LoomEpochTable {
+    /** Skip the generation check for the legacy unconditional arm path. */
+    private static final long NO_GENERATION_CHECK = Long.MIN_VALUE;
+
     private final ConcurrentHashMap<Key, Long> epochs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Key, RegionFence> fences = new ConcurrentHashMap<>();
     private final Set<Key> closed = ConcurrentHashMap.newKeySet();
+    /**
+     * Monotonic close generation per Region. Updated under the Region write fence but deliberately
+     * stored in a concurrent map so {@link #generation(String, int, int)} is readable without it.
+     */
+    private final ConcurrentHashMap<Key, Long> closeGenerations = new ConcurrentHashMap<>();
 
     public long activate(String world, int regionX, int regionZ, long epoch) {
         return this.arm(world, regionX, regionZ, epoch, null);
@@ -54,8 +67,39 @@ public final class LoomEpochTable {
      * <p>The backwards-epoch check runs before {@code install}: a rejected arming must never
      * replace the authorizer of the epoch that is still active. If {@code install} itself throws,
      * the epoch and the closed marker are left untouched.</p>
+     *
+     * <p>This is the unconditional legacy path. Callers that validated a lease against a possibly
+     * closed Region must use {@link #arm(String, int, int, long, long, Runnable)} with the close
+     * generation they observed.</p>
      */
     public long arm(String world, int regionX, int regionZ, long epoch, Runnable install) {
+        return this.armUnconditional(world, regionX, regionZ, epoch, install);
+    }
+
+    /**
+     * Activates the epoch only while the Region is still at {@code expectedGeneration}, and runs
+     * {@code install} while the Region write fence is held. The generation is checked under the
+     * write fence before {@code install}, so an arm that captured its generation before a
+     * concurrent close cannot reopen the closed Region or replace its authorizer. A later close
+     * bumps the generation again; only a caller that observed the post-close generation may
+     * intentionally reopen the Region.
+     *
+     * <p>The epoch and backwards-epoch rules are unchanged. A generation mismatch throws
+     * {@link FenceGenerationException} before any epoch or closed-marker mutation.</p>
+     */
+    public long arm(String world, int regionX, int regionZ, long epoch, long expectedGeneration, Runnable install) {
+        if (expectedGeneration < 0) {
+            throw new IllegalArgumentException("expected generation must be non-negative");
+        }
+        return this.armInternal(world, regionX, regionZ, epoch, expectedGeneration, install);
+    }
+
+    private long armUnconditional(String world, int regionX, int regionZ, long epoch, Runnable install) {
+        return this.armInternal(world, regionX, regionZ, epoch, NO_GENERATION_CHECK, install);
+    }
+
+    private long armInternal(String world, int regionX, int regionZ, long epoch,
+                             long expectedGeneration, Runnable install) {
         if (epoch <= 0) {
             throw new IllegalArgumentException("epoch must be positive");
         }
@@ -69,6 +113,13 @@ public final class LoomEpochTable {
         Lock writeLock = fence.writeLock();
         writeLock.lock();
         try {
+            if (expectedGeneration != NO_GENERATION_CHECK) {
+                long currentGeneration = closeGenerations.getOrDefault(key, 0L);
+                if (currentGeneration != expectedGeneration) {
+                    throw new FenceGenerationException("Region fence generation changed for " + key
+                            + ": expected " + expectedGeneration + ", current " + currentGeneration);
+                }
+            }
             long current = epochs.getOrDefault(key, 0L);
             if (current > epoch) {
                 // Reject before install so the live epoch's authorizer is never replaced.
@@ -91,9 +142,22 @@ public final class LoomEpochTable {
         return epochs.getOrDefault(new Key(world, regionX, regionZ), 0L);
     }
 
+    /**
+     * Local consistency check. A closed Region is rejected even for epoch 0, matching the
+     * fail-closed behavior of {@link #acquireRead(String, int, int, long)}.
+     */
     public void require(String world, int regionX, int regionZ, long epoch) {
         Key key = new Key(world, regionX, regionZ);
-        require(epoch, epochs.getOrDefault(key, 0L));
+        if (closed.contains(key)) {
+            throw new RegionClosedException("Region fence is closed for " + key);
+        }
+        long current = epochs.getOrDefault(key, 0L);
+        // Recheck after the epoch read so a close that removed the epoch first cannot let an
+        // epoch-0 require pass against a now-closed Region.
+        if (closed.contains(key)) {
+            throw new RegionClosedException("Region fence is closed for " + key);
+        }
+        require(epoch, current);
     }
 
     /** Closes a Region fence: no commit is allowed until a new epoch is activated. */
@@ -109,6 +173,10 @@ public final class LoomEpochTable {
      * starts later observes the Region as closed. The epoch is removed and the closed marker is
      * set before {@code uninstall}; a failure inside {@code uninstall} therefore leaves the
      * Region fail-closed, never silently downgraded.</p>
+     *
+     * <p>Every close, including a repeated close, increments the Region close generation. A
+     * failed uninstall still leaves the Region closed and the generation incremented, because
+     * both are published before the callback runs.</p>
      */
     public void close(String world, int regionX, int regionZ, Runnable uninstall) {
         Key key = new Key(world, regionX, regionZ);
@@ -117,6 +185,9 @@ public final class LoomEpochTable {
         try {
             epochs.remove(key);
             closed.add(key);
+            // Publish the generation before uninstall so a stale arm can never win this close,
+            // even when the uninstall callback throws.
+            closeGenerations.merge(key, 1L, Long::sum);
             if (uninstall != null) {
                 uninstall.run();
             }
@@ -125,13 +196,13 @@ public final class LoomEpochTable {
         }
     }
 
-    /** Closes every Region that has ever been fenced by this table. */
-    public void closeAll() {
-        Set<Key> keys = new HashSet<>(this.epochs.keySet());
-        keys.addAll(this.closed);
-        for (Key key : keys) {
-            this.close(key.world(), key.regionX(), key.regionZ());
-        }
+    /**
+     * Returns the current close generation for the Region. A Region that has never been closed
+     * starts at generation 0; every {@link #close(String, int, int)} increments it. The value is
+     * safe to read without the Region write fence.
+     */
+    public long generation(String world, int regionX, int regionZ) {
+        return closeGenerations.getOrDefault(new Key(world, regionX, regionZ), 0L);
     }
 
     public boolean isClosed(String world, int regionX, int regionZ) {
@@ -148,11 +219,18 @@ public final class LoomEpochTable {
     /**
      * Takes the Region fence read lock and validates the captured epoch while holding it.
      *
+     * <p>An already closed Region is rejected before waiting for the read lock, and the closed
+     * state is rechecked under the lock. This keeps a close from being starved by commits that
+     * arrive after the Region is closed, and a reader that races the close still observes it.</p>
+     *
      * <p>The returned fence must be closed after the storage write and its outcome have been
      * recorded. Validation failures release the lock before throwing, so callers never leak it.</p>
      */
     public ReadFence acquireRead(String world, int regionX, int regionZ, long epoch) {
         Key key = new Key(world, regionX, regionZ);
+        if (closed.contains(key)) {
+            throw new RegionClosedException("Region fence is closed for " + key);
+        }
         Lock readLock = this.fence(key).readLock();
         readLock.lock();
         try {
@@ -172,23 +250,6 @@ public final class LoomEpochTable {
             readLock.unlock();
             throw throwable;
         }
-    }
-
-    public void remove(String world, int regionX, int regionZ) {
-        Key key = new Key(world, regionX, regionZ);
-        Lock writeLock = this.fence(key).writeLock();
-        writeLock.lock();
-        try {
-            epochs.remove(key);
-            closed.remove(key);
-        } finally {
-            writeLock.unlock();
-        }
-    }
-
-    public void clear() {
-        epochs.clear();
-        closed.clear();
     }
 
     private RegionFence fence(Key key) {
@@ -215,7 +276,8 @@ public final class LoomEpochTable {
     }
 
     private static final class RegionFence {
-        private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+        // Fair mode: a queued close/arm must not be starved by a continuous stream of commits.
+        private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock(true);
         private final Lock readLock = this.lock.readLock();
         private final Lock writeLock = this.lock.writeLock();
 
@@ -252,6 +314,16 @@ public final class LoomEpochTable {
      */
     public static final class UnfencedWriteException extends IllegalStateException {
         public UnfencedWriteException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * The Region close generation changed after the caller captured it. Another close happened
+     * first, so this arm is based on a stale view and must not reopen or replace the Region.
+     */
+    public static final class FenceGenerationException extends IllegalStateException {
+        public FenceGenerationException(String message) {
             super(message);
         }
     }

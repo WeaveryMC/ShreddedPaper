@@ -189,6 +189,7 @@ public class ShreddedPaperChunkTicker {
                              final List<MobCategory> filteredSpawningCategories,
                              final NaturalSpawner.SpawnState spawnState,
                              final Runnable tickStarted, final Runnable tickCompleted) {
+        io.multipaper.shreddedpaper.loom.LoomWriteFence.TickEpochScope tickEpochScope = null;
         try {
             currentlyTickingRegion.set(region);
 
@@ -203,7 +204,7 @@ public class ShreddedPaperChunkTicker {
                             WorldUtil.getWorldName(level), region.getRegionPos().x, region.getRegionPos().z,
                             "Region center is not listed in loom.owned-regions");
                 }
-                loom.requireWritable(WorldUtil.getWorldName(level), region.getRegionPos(),
+                tickEpochScope = loom.requireWritable(WorldUtil.getWorldName(level), region.getRegionPos(),
                         level.chunkScheduler.getRegionLocker().getLockedRegions());
             } else if (ShreddedPaperConfiguration.get().loom.enabled) {
                 throw new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
@@ -255,9 +256,19 @@ public class ShreddedPaperChunkTicker {
             if (region.isEmpty()) {
                 level.getChunkSource().tickingRegions.remove(region.getRegionPos());
             }
+            if (loom != null) {
+                loom.revalidateWritable(WorldUtil.getWorldName(level), region.getRegionPos(),
+                        level.chunkScheduler.getRegionLocker().getLockedRegions());
+            }
             tickCompleted.run();
         } finally {
-            currentlyTickingRegion.remove();
+            try {
+                if (tickEpochScope != null) {
+                    tickEpochScope.close();
+                }
+            } finally {
+                currentlyTickingRegion.remove();
+            }
         }
     }
 
