@@ -37,6 +37,8 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean checkpointProbeEnabled = false;
         @Comment("Two-JVM ordered checkpoint handoff experiment. Never enable on an existing world.")
         public boolean migrationProbeEnabled = false;
+        @Comment("Isolated single-chunk WorldStore crash experiment. Never enable on an existing world.")
+        public boolean worldStoreProbeEnabled = false;
         @Comment("""
                 Optional Region ownership allowlist. Each entry is a Region center formatted as 'x,z'.
                 Empty keeps the default behavior of ticking every Region. When non-empty, only the

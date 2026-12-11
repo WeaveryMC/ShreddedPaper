@@ -14,7 +14,8 @@ public class ShreddedPaperCommands {
                 new MPMapCommand("mpmap"),
                 new LoomTickProbeCommand(),
                 new LoomCheckpointProbeCommand(),
-                new LoomMigrationProbeCommand()
+                new LoomMigrationProbeCommand(),
+                new LoomWorldStoreProbeCommand()
         }) {
             COMMANDS.put(command.getName(), command);
         }
