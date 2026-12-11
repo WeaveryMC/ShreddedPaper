@@ -79,3 +79,21 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
+@@ -381,5 +_,17 @@
+ tasks.registerRunTask("runPaperclip") {
+     description = "Spin up a test server from the Mojang mapped Paperclip jar"
+     classpath(tasks.createPaperclipJar.flatMap { it.outputZip })
+     mainClass.set(null as String?)
+ }
++
++tasks.register<JavaExec>("gameplayDiskAudit") {
++    group = "verification"
++    description = "Read-only audit of a real player's stats, playerdata, and exact persisted target block"
++    dependsOn(tasks.named("testClasses"))
++    classpath = sourceSets.test.get().runtimeClasspath
++    mainClass.set("io.multipaper.shreddedpaper.loom.LoomGameplayDiskAudit")
++    javaLauncher.set(javaToolchains.launcherFor {
++        languageVersion.set(JavaLanguageVersion.of(25))
++    })
++    standardInput = System.`in`
++}
