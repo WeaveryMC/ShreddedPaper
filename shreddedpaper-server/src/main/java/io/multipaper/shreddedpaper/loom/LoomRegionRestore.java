@@ -73,9 +73,22 @@ public final class LoomRegionRestore {
                 throw new IllegalStateException("local epoch " + oldEpoch
                         + " is ahead of the authority epoch " + targetEpoch);
             }
-            newEpoch = LoomWriteFence.activate(level, region, targetEpoch);
+            newEpoch = LoomWriteFence.activateSharedRegion(
+                    WorldUtil.getWorldName(level), region.x, region.z, targetEpoch);
         } else {
-            newEpoch = LoomWriteFence.activate(level, region, Math.max(oldEpoch, checkpoint.epoch()) + 1);
+            long restoreEpoch = Math.max(oldEpoch, checkpoint.epoch()) + 1;
+            if (LoomWriteFence.hasSharedAuthorizer(WorldUtil.getWorldName(level), region.x, region.z)) {
+                throw new IllegalStateException("standalone restore cannot advance a shared-authority epoch");
+            } else if (LoomWriteFence.hasAuthorizer(level, region)) {
+                newEpoch = LoomWriteFence.activateLocalProbeRegion(
+                        WorldUtil.getWorldName(level), region.x, region.z, restoreEpoch);
+            } else if (oldEpoch == 0) {
+                // Only a previously unfenced, open Region may enter standalone local-probe mode.
+                newEpoch = LoomWriteFence.armLocalProbeRegion(
+                        WorldUtil.getWorldName(level), region.x, region.z, restoreEpoch);
+            } else {
+                throw new IllegalStateException("local restore cannot downgrade a previously fenced Region");
+            }
         }
         LoomWriteFence.releaseProbeGate();
         if (afterProbeGateRelease != null) {

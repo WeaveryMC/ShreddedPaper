@@ -77,7 +77,11 @@ public final class LoomCheckpointProbe {
                     LoomCheckpointFixture fixture = restore ? LoomCheckpointFixture.prepare(level, region) : null;
                     long epoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
                     if (epoch == 0) {
-                        epoch = LoomWriteFence.activate(level, region, 1);
+                        // The standalone checkpoint probe has no shared authority by design. Install
+                        // an explicit local-only authorizer rather than abusing a missing-authorizer
+                        // bypass; shared-authority writes never use this callback.
+                        epoch = LoomWriteFence.armLocalProbeRegion(
+                                WorldUtil.getWorldName(level), region.x, region.z, 1);
                     }
                     return new Session(LoomRegionCheckpoint.capture(level, region, epoch), fixture);
                 }))
@@ -147,26 +151,28 @@ public final class LoomCheckpointProbe {
         int chunkX = ChunkPos.getX(packed);
         int chunkZ = ChunkPos.getZ(packed);
         CompoundTag chunk = chunks.getCompound(Long.toString(packed)).orElseThrow().getCompound("Chunk").orElseThrow();
-        long epoch = LoomWriteFence.capture(level, chunkX, chunkZ);
-        if (epoch != expectedEpoch) {
-            throw new IllegalStateException("captured write epoch " + epoch + " does not match expected epoch " + expectedEpoch);
+        long currentEpoch = LoomWriteFence.capture(level, chunkX, chunkZ);
+        if (currentEpoch <= 0 || expectedEpoch <= 0) {
+            throw new IllegalStateException("probe requires an active local epoch and a positive queued-write epoch");
         }
-        return injectWrite(level, chunkX, chunkZ, chunk, epoch, marker);
+        return injectWrite(level, chunkX, chunkZ, chunk, expectedEpoch, marker);
     }
 
     static InjectedWrite injectWrite(ServerLevel level, int chunkX, int chunkZ, CompoundTag chunk,
                                      long epoch, String marker) {
-        long current = LoomWriteFence.capture(level, chunkX, chunkZ);
-        if (current != epoch) {
-            throw new IllegalStateException("probe epoch " + epoch + " is not the current Region epoch " + current);
+        if (epoch <= 0) {
+            throw new IllegalArgumentException("probe write epoch must be positive");
         }
         LoomWriteFence.CommitGate gate = LoomWriteFence.armProbeGate(level, chunkX, chunkZ, epoch);
         boolean observed = false;
         try {
             CompoundTag stale = chunk.copy();
             stale.putString(PROBE_MARKER_TAG, marker);
-            MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, stale,
-                    MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL);
+            LoomWriteFence.withProbeWriteEpoch(epoch, () -> {
+                MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, stale,
+                        MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.NORMAL);
+                return null;
+            });
             if (!gate.awaitEntered(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("probe write did not reach the Moonrise commit boundary");
             }
@@ -267,7 +273,14 @@ public final class LoomCheckpointProbe {
         }
     }
 
-    static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
+    public static CompletableFuture<Void> loadAndHold(ServerLevel level, RegionPos region, long ticket) {
+        // moonrise$loadChunksAsync is Level-main-thread-only. Keep the thread hop inside this API
+        // so console callers and asynchronous lease/RPC completions cannot violate that contract.
+        return CompletableFuture.supplyAsync(() -> startLoadAndHold(level, region, ticket), level.levelThread)
+                .thenCompose(loading -> loading);
+    }
+
+    private static CompletableFuture<Void> startLoadAndHold(ServerLevel level, RegionPos region, long ticket) {
         CompletableFuture<Void> result = new CompletableFuture<>();
         int expected = RegionPos.REGION_SIZE * RegionPos.REGION_SIZE;
         int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
@@ -293,7 +306,7 @@ public final class LoomCheckpointProbe {
         return result.orTimeout(30, TimeUnit.SECONDS);
     }
 
-    static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
+    public static CompletableFuture<Void> release(ServerLevel level, RegionPos region, long ticket) {
         return scheduleCall(level, region, () -> {
             LoomWriteFence.releaseProbeGate();
             int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);

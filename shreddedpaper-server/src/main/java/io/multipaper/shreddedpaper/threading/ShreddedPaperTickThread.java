@@ -48,20 +48,50 @@ public class ShreddedPaperTickThread extends TickThread {
     }
 
     public static void stopServer() {
+        // Stop Region work first, but keep Loom leases and authorizers alive for the server's final
+        // save. closeLoom() is called only after MoonriseRegionFileIO.flush() has completed.
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
         if (runtime != null) {
-            runtime.close();
+            runtime.stopAdmissions();
         }
-        io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();
         executor.shutdown();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            executor.shutdownNow();
+            LOGGER.warn("Interrupted while stopping ShreddedPaper tick threads", exception);
         }
         if (!executor.isTerminated()) {
             LOGGER.warn("Failed to stop tick threads after 5 seconds. Terminating...");
             executor.shutdownNow();
+        }
+    }
+
+    /** Called by MinecraftServer after the final save and Moonrise RegionFile I/O flush. */
+    public static void closeLoom() {
+        Throwable failure = null;
+        io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+        try {
+            if (runtime != null) {
+                runtime.close();
+            }
+        } catch (Throwable throwable) {
+            failure = throwable;
+        }
+        try {
+            io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();
+        } catch (Throwable throwable) {
+            if (failure == null) {
+                failure = throwable;
+            } else {
+                failure.addSuppressed(throwable);
+            }
+        }
+        if (failure != null) {
+            // This runs immediately before DedicatedServer exits the JVM. Cleanup failures are
+            // visible, but must not prevent the already-completed final save and process exit.
+            LOGGER.warn("Loom shutdown cleanup failed", failure);
         }
     }
 }
