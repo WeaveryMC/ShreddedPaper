@@ -1,8 +1,6 @@
 package io.multipaper.shreddedpaper.loom;
 
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
-import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
-import ca.spottedleaf.concurrentutil.util.Priority;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
 import mc.weavery.loom.region.Lease;
@@ -22,12 +20,10 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Materializes one committed chunk in an empty, disposable target world. */
 public final class LoomWorldStoreRestore {
-    private static final int PROBE_TIMEOUT_SECONDS = 30;
     private static final AtomicBoolean RESTORING = new AtomicBoolean();
     private static final Map<RegionId, Version> APPLIED = new ConcurrentHashMap<>();
 
@@ -37,7 +33,7 @@ public final class LoomWorldStoreRestore {
     public static CompletableFuture<String> restore(ServerLevel level, RegionPos region, String fixture) {
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         if (!config.worldStoreProbeEnabled || config.enabled || RegionPos.REGION_SIZE != 8 || !level.players().isEmpty()
-                || !fixture.equals("stone") && !fixture.equals("gold")) {
+                || !"stone".equals(fixture) && !"gold".equals(fixture)) {
             return CompletableFuture.failedFuture(new IllegalStateException("invalid isolated WorldStore restore"));
         }
         RegionId id = new RegionId(WorldUtil.getWorldName(level), region.x, region.z);
@@ -91,21 +87,12 @@ public final class LoomWorldStoreRestore {
             long epoch = snapshot.lease().epoch();
             LoomWriteFence.armRegion(id.world(), id.x(), id.z(), epoch,
                     (world, cx, cz, writeEpoch) -> control.authorizeWrite(id, writeEpoch));
-            LoomWriteFence.CommitGate gate = LoomWriteFence.armProbeGate(level, chunkX, chunkZ, epoch);
-            try {
-                LoomWriteFence.withProbeWriteEpoch(epoch, () -> {
-                    MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, snapshot.chunk(),
-                            MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, Priority.HIGHEST);
-                    return null;
-                });
-                return new Materialization(snapshot, gate);
-            } catch (RuntimeException | Error failure) {
-                LoomWriteFence.abandonProbeGate(gate);
-                throw failure;
-            }
+            return new Materialization(snapshot, LoomWorldStoreIO.queue(level, chunkX, chunkZ, epoch, snapshot.chunk()));
         })).thenComposeAsync(materialized -> {
             if (materialized.gate() != null) {
-                awaitCacheWrite(materialized.gate());
+                if (LoomWorldStoreIO.awaitOutcome(materialized.gate()) != LoomWriteFence.CommitOutcome.COMMITTED) {
+                    throw new IllegalStateException("Moonrise did not commit the restored WorldStore chunk");
+                }
                 LoomRegionRestore.drain(level);
             }
             return LoomCheckpointProbe.scheduleCall(level, region, () -> {
@@ -132,28 +119,6 @@ public final class LoomWorldStoreRestore {
                 RESTORING.set(false);
             }
         });
-    }
-
-    private static void awaitCacheWrite(LoomWriteFence.CommitGate gate) {
-        boolean entered = false;
-        try {
-            entered = gate.awaitEntered(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (!entered) {
-                throw new IllegalStateException("target chunk did not reach Moonrise's commit boundary");
-            }
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new CompletionException(exception);
-        } finally {
-            if (entered) {
-                gate.release();
-            } else {
-                LoomWriteFence.abandonProbeGate(gate);
-            }
-        }
-        if (gate.awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS) != LoomWriteFence.CommitOutcome.COMMITTED) {
-            throw new IllegalStateException("Moonrise did not commit the restored WorldStore chunk");
-        }
     }
 
     private record Version(long epoch, long sequence, String marker) {

@@ -1,6 +1,6 @@
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
-@@ -13,6 +_,8 @@
+@@ -13,6 +_,9 @@
  import ca.spottedleaf.moonrise.common.util.TickThread;
  import ca.spottedleaf.moonrise.common.util.WorldUtil;
  import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
@@ -20,7 +20,7 @@
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1307,20 +_,62 @@
+@@ -1307,20 +_,66 @@
  
              boolean failedWrite = false;
  
@@ -43,8 +43,10 @@
 +            try (final LoomWriteFence.CommitGuard loomGuard =
 +                         LoomWriteFence.beginCommit(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch)) {
 +                try {
-+                    // ShreddedPaper - only an explicitly armed probe may durably commit before local finishWrite
-+                    LoomWorldStoreProbe.commitAtBoundary(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch, writeData.input());
++                    // ShreddedPaper - require a durable receipt for the explicitly armed chunk probe
++                    if (this.regionDataController.type == RegionFileType.CHUNK_DATA && writeData != null) {
++                        LoomWorldStoreProbe.commitAtBoundary(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch, writeData.input());
++                    }
 +                    this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
 +                    // Paper start - flush regionfiles on save
 +                    if (this.world.paperConfig().chunks.flushRegionsOnSave) {

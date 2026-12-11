@@ -34,8 +34,8 @@ public final class LoomWorldStoreProbeCommand extends Command {
             return true;
         }
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
-        if (!config.worldStoreProbeEnabled || config.enabled || !console.getServer().getOnlinePlayers().isEmpty()
-                || RegionPos.REGION_SIZE != 8) {
+        if (!config.worldStoreProbeEnabled || config.enabled || config.tickProbeEnabled || config.checkpointProbeEnabled
+                || config.migrationProbeEnabled || !console.getServer().getOnlinePlayers().isEmpty() || RegionPos.REGION_SIZE != 8) {
             sender.sendMessage("LOOM_WORLDSTORE_FAILED: use an empty disposable server with 8x8 Regions and only the WorldStore probe enabled");
             return true;
         }

@@ -1,8 +1,12 @@
 package io.multipaper.shreddedpaper.loom;
 
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
+import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
+import mc.weavery.loom.region.Lease;
+import mc.weavery.loom.region.RegionControlClient;
+import mc.weavery.loom.region.RegionId;
 import mc.weavery.loom.region.WorldStoreClient;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -15,13 +19,14 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -31,7 +36,6 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class LoomWorldStoreProbe {
     static final String MARKER_TAG = "LoomWorldStoreProbeOperation";
     private static final int FIXTURE_Y = 80;
-    private static final long PROBE_TIMEOUT_SECONDS = 30L;
     private static final Object SAVE_LOCK = new Object();
     private static final Map<LoomWorldStoreOperation.Key, LoomWorldStoreOperation> SAVES = new HashMap<>();
     private static final Map<LoomWorldStoreOperation.Key, CompletableFuture<String>> SAVE_RESULTS = new HashMap<>();
@@ -101,17 +105,17 @@ public final class LoomWorldStoreProbe {
 
     private static CompletableFuture<String> runSave(ServerLevel level, RegionPos region,
                                                       LoomWorldStoreOperation operation) {
-        long ticket = ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.getNextChunkLoadId();
-        CompletableFuture<String> execution = LoomCheckpointProbe.loadAndHold(level, region, ticket)
-                .thenCompose(ignored -> LoomCheckpointProbe.scheduleCall(level, region,
-                        () -> prepareSave(level, region, operation)))
-                .thenApply(injected -> {
-                    // This continuation is completed off the Region scheduler. Releasing the gate
-                    // lets the I/O thread perform the bounded RPC; no Region/tick thread waits here.
-                    injected.gate().release();
+        long ticket = ChunkTaskScheduler.getNextChunkLoadId();
+        AtomicBoolean loadStarted = new AtomicBoolean();
+        CompletableFuture<String> execution = CompletableFuture.supplyAsync(() -> acquireEpoch(operation.key()))
+                .thenCompose(epoch -> {
+                    loadStarted.set(true);
+                    return LoomCheckpointProbe.loadAndHold(level, region, ticket).thenCompose(ignored ->
+                            LoomCheckpointProbe.scheduleCall(level, region, () -> prepareSave(level, region, operation, epoch)));
+                }).thenApplyAsync(gate -> {
                     LoomWriteFence.CommitOutcome outcome;
                     try {
-                        outcome = injected.gate().awaitOutcome(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                        outcome = LoomWorldStoreIO.awaitOutcome(gate);
                     } finally {
                         COMMIT_HOOK.compareAndSet(operation, null);
                     }
@@ -132,25 +136,35 @@ public final class LoomWorldStoreProbe {
                             + " chunk=" + operation.chunkX() + "," + operation.chunkZ()
                             + " operation=" + operation.key().operationId();
                 });
-        return execution.handle((value, failure) -> LoomCheckpointProbe.release(level, region, ticket)
-                .handle((ignored, cleanupFailure) -> {
-                    COMMIT_HOOK.compareAndSet(operation, null);
-                    if (failure != null) {
-                        if (cleanupFailure != null) {
-                            failure.addSuppressed(cleanupFailure);
-                        }
-                        throw new CompletionException(failure);
-                    }
+        return execution.handle((value, failure) -> {
+            CompletableFuture<Void> cleanup = loadStarted.get() ? LoomCheckpointProbe.release(level, region, ticket)
+                    : CompletableFuture.completedFuture(null);
+            return cleanup.handle((ignored, cleanupFailure) -> {
+                COMMIT_HOOK.compareAndSet(operation, null);
+                if (failure != null) {
                     if (cleanupFailure != null) {
-                        throw new CompletionException(cleanupFailure);
+                        failure.addSuppressed(cleanupFailure);
                     }
-                    return value;
-                })).thenCompose(future -> future);
+                    throw new CompletionException(failure);
+                }
+                if (cleanupFailure != null) {
+                    throw new CompletionException(cleanupFailure);
+                }
+                return value;
+            });
+        }).thenCompose(future -> future);
     }
 
-    private static LoomCheckpointProbe.InjectedWrite prepareSave(ServerLevel level, RegionPos region,
-                                                                  LoomWorldStoreOperation operation) {
-        long epoch = ensureLocalEpoch(level, region);
+    private static LoomWriteFence.CommitGate prepareSave(ServerLevel level, RegionPos region,
+                                                          LoomWorldStoreOperation operation, long epoch) {
+        if (!level.players().isEmpty()) {
+            throw new IllegalStateException("WorldStore save requires a world without players");
+        }
+        if (operation.hasSnapshot() && operation.epoch() != epoch) {
+            throw new IllegalStateException("WorldStore operation retry requires its original epoch " + operation.epoch()
+                    + " instead of " + epoch);
+        }
+        LoomWriteFence.armLocalProbeRegion(operation.key().world(), region.x, region.z, epoch);
         if (!operation.hasSnapshot()) {
             ChunkAccess loaded = level.getChunkSource().getChunkAtIfCachedImmediately(
                     region.getLowerChunkX(), region.getLowerChunkZ());
@@ -160,17 +174,13 @@ public final class LoomWorldStoreProbe {
             BlockPos fixturePos = fixturePosition(level, region.getLowerChunkX(), region.getLowerChunkZ());
             setFixtureBlock(level, fixturePos, operation.fixture().block());
             operation.initializeSnapshot(epoch, SerializableChunkData.copyOf(level, chunk).write());
-        } else if (operation.epoch() != epoch) {
-            throw new IllegalStateException("WorldStore operation retry requires its original epoch " + operation.epoch()
-                    + " instead of " + epoch);
         }
 
         if (!COMMIT_HOOK.compareAndSet(null, operation)) {
             throw new IllegalStateException("another WorldStore Moonrise commit hook is armed");
         }
         try {
-            return LoomCheckpointProbe.injectWrite(level, operation.chunkX(), operation.chunkZ(),
-                    operation.snapshot(), operation.epoch(), operation.key().operationId().toString());
+            return LoomWorldStoreIO.queue(level, operation.chunkX(), operation.chunkZ(), epoch, operation.snapshot());
         } catch (Throwable throwable) {
             COMMIT_HOOK.compareAndSet(operation, null);
             throw throwable;
@@ -220,19 +230,19 @@ public final class LoomWorldStoreProbe {
         return null;
     }
 
-    private static long ensureLocalEpoch(ServerLevel level, RegionPos region) {
-        String world = WorldUtil.getWorldName(level);
-        if (LoomWriteFence.hasSharedAuthorizer(world, region.x, region.z)) {
-            throw new IllegalStateException("WorldStore probe requires an isolated local-probe fence, not a shared runtime Region");
+    private static long acquireEpoch(LoomWorldStoreOperation.Key key) {
+        ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
+        RegionId region = new RegionId(key.world(), key.regionX(), key.regionZ());
+        try (RegionControlClient control = new RegionControlClient(config.sidecarAddress, config.nodeId,
+                Duration.ofMillis(config.leaseDurationMillis), Duration.ofMillis(config.rpcTimeoutMillis))) {
+            Lease acquired = control.acquire(region);
+            Lease renewed = control.renew(region, acquired.epoch());
+            if (renewed.epoch() != acquired.epoch() || !renewed.owner().equals(config.nodeId)
+                    || renewed.state() != Lease.State.LEADER || !renewed.expiresAt().isAfter(Instant.now())) {
+                throw new IllegalStateException("WorldStore save requires the current owner lease");
+            }
+            return renewed.epoch();
         }
-        long epoch = LoomWriteFence.capture(level, region.getLowerChunkX(), region.getLowerChunkZ());
-        if (epoch == 0L) {
-            return LoomWriteFence.armLocalProbeRegion(world, region.x, region.z, 1L);
-        }
-        if (epoch < 0L || !LoomWriteFence.hasAuthorizer(world, region.x, region.z)) {
-            throw new IllegalStateException("WorldStore probe cannot use an unauthenticated fenced Region");
-        }
-        return epoch;
     }
 
     private static void setFixtureBlock(ServerLevel level, BlockPos pos, Block block) {

@@ -34,7 +34,7 @@ class Child:
         self.process.stdin.write((line + "\n").encode())
         self.process.stdin.flush()
 
-    def wait_line(self, pattern, seconds, offset=0):
+    def lines(self, seconds, offset=0):
         deadline = time.monotonic() + seconds
         with self.log.open("rb") as source:
             source.seek(offset)
@@ -42,21 +42,39 @@ class Child:
                 start = source.tell()
                 line = source.readline()
                 if line.endswith(b"\n"):
-                    text = line.decode(errors="replace")
-                    if "LOOM_WORLDSTORE_FAILED" in text or "LOOM_WORLDSTORE_PROBE_FAILED" in text:
-                        raise RuntimeError(text.strip())
-                    match = pattern.search(text)
-                    if match:
-                        return match
+                    yield line.decode(errors="replace")
                     continue
                 if self.process.poll() is not None:
                     raise RuntimeError(f"{self.log.name} exited with {self.process.returncode}")
                 source.seek(start)
                 time.sleep(0.1)
+
+    def wait_line(self, pattern, seconds, offset=0):
+        for text in self.lines(seconds, offset):
+            if "LOOM_WORLDSTORE_FAILED" in text or "LOOM_WORLDSTORE_PROBE_FAILED" in text:
+                raise RuntimeError(text.strip())
+            match = pattern.search(text)
+            if match:
+                return match
         raise RuntimeError(f"timed out waiting for {pattern.pattern} in {self.log.name}")
 
     def startup(self):
-        return json.loads(self.wait_line(re.compile(r"^\{.*\}"), 20).group())
+        # The primary emits indented JSON; sidecars may emit it on one line.
+        record = ""
+        for line in self.lines(20):
+            if not record and not line.startswith("{"):
+                continue
+            record += line
+            if len(record) > 64 << 10:
+                raise RuntimeError(f"oversized startup record in {self.log.name}")
+            try:
+                value = json.loads(record)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict) and "node_id" in value and "listen_addresses" in value:
+                return value
+            record = ""
+        raise RuntimeError(f"timed out waiting for a startup record in {self.log.name}")
 
     def crash(self):
         if self.process.poll() is not None:
@@ -178,6 +196,10 @@ def run(args, root, children):
                 raise RuntimeError("a repeated restore changed the target's lease")
             new_epoch = epoch
             print(f"B restored gold ({attempt + 1}/2): epoch={epoch} written_epoch={original} sequence={sequence}", flush=True)
+        b.command("stop")
+        exit_code = b.process.wait(timeout=30)
+        if exit_code != 0:
+            raise RuntimeError(f"target Minecraft server did not shut down cleanly: {exit_code}")
 
 
 def main():
