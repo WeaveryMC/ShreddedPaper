@@ -4,6 +4,7 @@ import ca.spottedleaf.moonrise.common.util.WorldUtil;
 import com.mojang.logging.LogUtils;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.loom.LoomWorldStoreProbe;
+import io.multipaper.shreddedpaper.loom.LoomWorldStoreRestore;
 import io.multipaper.shreddedpaper.region.RegionPos;
 import net.minecraft.server.level.ServerLevel;
 import org.bukkit.command.Command;
@@ -61,7 +62,7 @@ public final class LoomWorldStoreProbeCommand extends Command {
             }
             ServerLevel level = ((CraftServer) console.getServer()).getServer().overworld();
             var result = save ? LoomWorldStoreProbe.save(level, region, operation, previousSequence, fixture)
-                    : LoomWorldStoreProbe.restore(level, region, fixture);
+                    : LoomWorldStoreRestore.restore(level, region, fixture);
             result.whenComplete((message, failure) -> {
                 if (failure != null) {
                     LOGGER.error("LOOM_WORLDSTORE_FAILED mode={} world={} region={}", args[0],

@@ -58,9 +58,21 @@ The command is:
 scripts/test-online-region-ticks.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
+## WorldStore chunk journal pilot
+
+The opt-in `loom.world-store-probe-enabled` experiment is only for disposable, empty servers with 8×8 Regions. It sends an explicitly selected `CHUNK_DATA` save to the shared primary and requires a durable receipt before finishing that probe write. The target reads the latest stored version under its own lease and materializes the chunk through Moonrise. No normal saves are redirected, and journal recovery does not rely on the source worker's Region files.
+
+Run the isolated crash test with the local pilot build:
+
+```bash
+python3 -I scripts/test_worldstore_probe.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+The runner uses a shared Region authority configured with a **separate** `--world-store` directory. It checks two fixture versions, abruptly stops the source JVM and the primary, restarts the primary, and checks the latest version in a second disposable world. Neither entity/POI data nor whole-Region restore is part of this pilot. See Loom's ADR 0010 for the save and retry contract.
+
 ## Limits
 
-This is **not yet a distributed world implementation**. It does not replicate live chunks, entities, block entities, players, level metadata, or plugin state. Independent world directories do not become a shared world-store merely because two JVMs tick disjoint Regions. Two JVMs must not tick the same Region or overlapping tick footprints concurrently, and cross-Region consistency is not provided. Ownership cleanup can wait for active commit RPCs bounded by the configured RPC timeout; this prototype does not guarantee world-tick latency or production watchdog behavior during outages.
+This is **not yet a distributed world implementation**. It does not continuously replicate live chunks, entities, block entities, players, level metadata, or plugin state. Independent world directories do not become a shared world-store merely because two JVMs tick disjoint Regions. Two JVMs must not tick the same Region or overlapping tick footprints concurrently, and cross-Region consistency is not provided. Ownership cleanup can wait for active commit RPCs bounded by the configured RPC timeout; this prototype does not guarantee world-tick latency or production watchdog behavior during outages.
 
 The tick-probe setting is for isolated tests only and must remain disabled on public or production servers.
 

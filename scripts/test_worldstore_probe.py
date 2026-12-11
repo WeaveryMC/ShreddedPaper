@@ -161,6 +161,10 @@ def run(args, root, children):
         if restarted["node_id"] != startup["node_id"] or address not in restarted["listen_addresses"]:
             raise RuntimeError("restarted primary changed its endpoint or identity")
         b = server("node-b", worker("node-b", address))
+        # The first chunk of Region (100, 100) is (800, 800), in file (25, 25).
+        target_files = (root / "node-b" / "world").rglob("r.25.25.mca")
+        if next(target_files, None) is not None:
+            raise RuntimeError("B already has the test Region file before restore")
         time.sleep(max(0, drained_by - time.monotonic()))
         new_epoch = None
         for attempt in range(2):
