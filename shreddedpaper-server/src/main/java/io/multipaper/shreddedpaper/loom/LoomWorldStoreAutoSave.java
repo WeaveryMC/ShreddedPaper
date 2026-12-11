@@ -7,13 +7,17 @@ import io.multipaper.shreddedpaper.region.RegionPos;
 import mc.weavery.loom.region.RegionId;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
 
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -28,81 +32,93 @@ import java.util.regex.Pattern;
 public final class LoomWorldStoreAutoSave implements AutoCloseable {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final Pattern REGION_ENTRY = Pattern.compile("\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*");
+    private static final Comparator<RegionId> REGION_ORDER = Comparator.comparing(RegionId::world)
+            .thenComparingInt(RegionId::x).thenComparingInt(RegionId::z);
     private static volatile LoomWorldStoreAutoSave instance;
 
     private final ScheduledExecutorService scheduler;
     private final long intervalMillis;
-    private final List<RegionTask> tasks = new java.util.ArrayList<>();
+    private final List<RegionTask> tasks = new ArrayList<>();
     private volatile boolean admissionsStopped;
     private volatile boolean paused;
     private volatile boolean closed;
 
-    /**
-     * Initializes auto-save after all ServerLevels have started. Integrations that load configuration
-     * earlier should retain it and call {@link #startAfterLevels(ShreddedPaperConfiguration.Loom)}.
-     */
-    public static synchronized void initialize(ShreddedPaperConfiguration.Loom config) {
-        if (config == null) {
-            throw new IllegalArgumentException("Loom configuration is required");
-        }
+    /** Starts scheduling only after startup recovery and the initial world save have finished. */
+    public static synchronized void startAfterLevels(MinecraftServer server, ShreddedPaperConfiguration.Loom config,
+                                                     Map<RegionId, ServerLevel> startupTargets) {
         if (instance != null) {
             throw new IllegalStateException("Loom Region auto-save is already initialized");
         }
+        Set<RegionPos> centers = configuredRegions(config);
+        if (centers.isEmpty()) {
+            return;
+        }
+        Map<RegionId, ServerLevel> targets = resolveTargets(server.getAllLevels(), centers, "Region auto-save");
+        if (!config.worldStoreAutoRestoreRegions.isEmpty()) {
+            // POSTWORLD plugins may add levels after recovery. A matching name alone does not
+            // prove that a replacement ServerLevel passed the startup check.
+            for (var entry : targets.entrySet()) {
+                RegionId id = entry.getKey();
+                if (startupTargets.get(id) != entry.getValue()) {
+                    server.abnormalExit = true;
+                    LOGGER.error("LOOM_WORLDSTORE_STARTUP_FAILED world={} region={},{} error=unchecked auto-save target",
+                            id.world(), id.x(), id.z());
+                    throw new IllegalStateException("auto-save target was not checked by startup recovery: " + id);
+                }
+            }
+        }
+        LoomWorldStoreAutoSave autoSave = new LoomWorldStoreAutoSave(config.worldStoreAutoSaveIntervalMillis);
+        targets.forEach((id, level) -> autoSave.tasks.add(autoSave.new RegionTask(level, new RegionPos(id.x(), id.z()), id)));
+        instance = autoSave;
+        instance.start();
+        LOGGER.info("Loom Region auto-save enabled for {} dimension-specific Regions with a {} ms fixed delay",
+                targets.size(), config.worldStoreAutoSaveIntervalMillis);
+    }
+
+    static Set<RegionPos> configuredRegions(ShreddedPaperConfiguration.Loom config) {
         long interval = config.worldStoreAutoSaveIntervalMillis;
         Set<String> configured = config.worldStoreAutoSaveRegions;
         if (interval < 0L) {
             throw new IllegalArgumentException("loom.world-store-auto-save-interval-millis cannot be negative");
         }
-        // Zero interval or an empty Region set explicitly disables the isolated auto-save probe.
         if (interval == 0L || configured == null || configured.isEmpty()) {
-            return;
+            return Set.of();
         }
         if (interval < 100L) {
             throw new IllegalArgumentException("loom.world-store-auto-save-interval-millis must be at least 100");
         }
+        requireIsolatedProbe(config, "Region auto-save");
+        return parseRegions(configured);
+    }
+
+    static void requireIsolatedProbe(ShreddedPaperConfiguration.Loom config, String action) {
         if (!config.worldStoreProbeEnabled || config.enabled || config.tickProbeEnabled
                 || config.checkpointProbeEnabled || config.migrationProbeEnabled) {
-            throw new IllegalArgumentException("Region auto-save requires the isolated WorldStore probe configuration");
+            throw new IllegalArgumentException(action + " requires the isolated WorldStore probe configuration");
         }
         if (RegionPos.REGION_SIZE != 8 || RegionPos.REGION_SHIFT != 3) {
-            throw new IllegalArgumentException("Region auto-save requires an 8x8 Region");
+            throw new IllegalArgumentException(action + " requires an 8x8 Region");
         }
+    }
 
-        Set<RegionPos> centers = parseRegions(configured);
-        MinecraftServer server = MinecraftServer.getServer();
-        if (server == null) {
-            throw new IllegalStateException("Region auto-save requires the initialized Minecraft server");
-        }
-        LoomWorldStoreAutoSave autoSave = new LoomWorldStoreAutoSave(interval);
-        Map<RegionId, RegionTask> tasks = new LinkedHashMap<>();
-        for (ServerLevel level : server.getAllLevels()) {
+    static Map<RegionId, ServerLevel> resolveTargets(Iterable<ServerLevel> levels, Set<RegionPos> centers, String action) {
+        Map<RegionId, ServerLevel> targets = new TreeMap<>(REGION_ORDER);
+        for (ServerLevel level : levels) {
             if (!level.players().isEmpty()) {
-                throw new IllegalStateException("Region auto-save requires no online players");
+                throw new IllegalStateException(action + " requires no online players");
             }
-            // The configured center applies to every dimension, but each dimension gets independent
-            // operation IDs, previous sequences, scheduling state and exact captured payloads.
             String world = WorldUtil.getWorldName(level);
             for (RegionPos center : centers) {
                 RegionId id = new RegionId(world, center.x, center.z);
-                RegionTask previous = tasks.putIfAbsent(id, autoSave.new RegionTask(level, center, id));
-                if (previous != null) {
-                    throw new IllegalStateException("duplicate Region auto-save target " + id);
+                if (targets.putIfAbsent(id, level) != null) {
+                    throw new IllegalStateException("duplicate " + action + " target " + id);
                 }
             }
         }
-        if (tasks.isEmpty()) {
-            throw new IllegalStateException("Region auto-save found no loaded ServerLevel targets");
+        if (targets.isEmpty()) {
+            throw new IllegalStateException(action + " found no loaded ServerLevel targets");
         }
-        autoSave.tasks.addAll(tasks.values());
-        instance = autoSave;
-        instance.start();
-        LOGGER.info("Loom Region auto-save enabled for {} dimension-specific Regions with a {} ms fixed delay",
-                tasks.size(), interval);
-    }
-
-    /** Explicit post-level-start entry for integrations that load configuration earlier. */
-    public static synchronized void startAfterLevels(ShreddedPaperConfiguration.Loom config) {
-        initialize(config);
+        return Collections.unmodifiableMap(targets);
     }
 
     public static LoomWorldStoreAutoSave get() {
@@ -179,26 +195,40 @@ public final class LoomWorldStoreAutoSave implements AutoCloseable {
     }
 
     static Set<RegionPos> parseRegions(Set<String> entries) {
+        return parseRegions(entries, "loom.world-store-auto-save-regions");
+    }
+
+    static Set<RegionPos> parseRegions(Set<String> entries, String key) {
         if (entries == null) {
-            throw new IllegalArgumentException("Region auto-save entries are required");
+            throw new IllegalArgumentException(key + " entries are required");
         }
         Set<RegionPos> regions = new LinkedHashSet<>();
         for (String entry : entries) {
             if (entry == null) {
-                throw new IllegalArgumentException("loom.world-store-auto-save-regions entries must be formatted as 'x,z'");
+                throw new IllegalArgumentException(key + " entries must be formatted as 'x,z'");
             }
             Matcher matcher = REGION_ENTRY.matcher(entry);
             if (!matcher.matches()) {
-                throw new IllegalArgumentException("Region auto-save entry '" + entry + "' must be formatted as 'x,z'");
+                throw new IllegalArgumentException(key + " entry '" + entry + "' must be formatted as 'x,z'");
             }
             try {
-                regions.add(new RegionPos(Integer.parseInt(matcher.group(1)), Integer.parseInt(matcher.group(2))));
+                int x = Integer.parseInt(matcher.group(1));
+                int z = Integer.parseInt(matcher.group(2));
+                if (!fitsWorld(x) || !fitsWorld(z)) {
+                    throw new IllegalArgumentException(key + " entry '" + entry + "' crosses the Minecraft world bounds");
+                }
+                regions.add(new RegionPos(x, z));
             } catch (NumberFormatException exception) {
-                throw new IllegalArgumentException("Region auto-save coordinates are outside the integer range: " + entry,
-                        exception);
+                throw new IllegalArgumentException(key + " coordinates are outside the integer range: " + entry, exception);
             }
         }
         return Set.copyOf(regions);
+    }
+
+    private static boolean fitsWorld(int coordinate) {
+        long blocksPerRegion = (long) RegionPos.REGION_SIZE * 16;
+        long firstBlock = coordinate * blocksPerRegion;
+        return firstBlock >= -Level.MAX_LEVEL_SIZE && firstBlock + blocksPerRegion <= Level.MAX_LEVEL_SIZE;
     }
 
     private final class RegionTask {

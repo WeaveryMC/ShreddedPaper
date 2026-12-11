@@ -26,6 +26,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -141,8 +145,9 @@ public final class LoomRegionCheckpoint {
 
     /**
      * Strict startup comparison for persisted NBT. Unlike loaded-chunk verification, this retains
-     * block entities and compares complete entity data; only established time/light normalization
-     * is applied. No loader, fixture mutator or storage writer is involved.
+     * block entities and compares complete entity data. Only established time/light normalization
+     * and the three proven cross-world/runtime metadata fields are ignored. No loader, fixture
+     * mutator or storage writer is involved.
      */
     static void verifyPersisted(int chunkX, int chunkZ, CompoundTag expectedEntry,
                                 CompoundTag actualChunk, CompoundTag actualEntities, CompoundTag actualPoi) {
@@ -159,13 +164,87 @@ public final class LoomRegionCheckpoint {
             throw new IllegalStateException("persisted chunk NBT differs at " + chunkX + "," + chunkZ);
         }
         CompoundTag expectedEntities = expectedEntry.getCompound("Entities").orElse(null);
-        if (!java.util.Objects.equals(expectedEntities, actualEntities)) {
+        CompoundTag stableExpectedEntities = stableEntityChunkNbt(expectedEntities);
+        CompoundTag stableActualEntities = stableEntityChunkNbt(actualEntities);
+        if (!java.util.Objects.equals(stableExpectedEntities, stableActualEntities)) {
+            LOGGER.warn("LOOM_CHECKPOINT_ENTITY_DIFFERENCE chunk={},{} difference={}", chunkX, chunkZ,
+                    firstDifference(stableExpectedEntities == null ? new CompoundTag() : stableExpectedEntities,
+                            stableActualEntities == null ? new CompoundTag() : stableActualEntities, ""));
             throw new IllegalStateException("persisted entity NBT differs at " + chunkX + "," + chunkZ);
         }
         CompoundTag expectedPoi = expectedEntry.getCompound("POI").orElse(null);
         if (!java.util.Objects.equals(expectedPoi, actualPoi)) {
+            LOGGER.warn("LOOM_CHECKPOINT_POI_DIFFERENCE chunk={},{} difference={}", chunkX, chunkZ,
+                    firstDifference(expectedPoi == null ? new CompoundTag() : expectedPoi,
+                            actualPoi == null ? new CompoundTag() : actualPoi, ""));
             throw new IllegalStateException("persisted POI NBT differs at " + chunkX + "," + chunkZ);
         }
+    }
+
+    /**
+     * Entity identity and gameplay state stay strict. Bukkit rewrites its world UUID on every save,
+     * and Spigot's age advances during ordinary ticking; neither identifies snapshot content after
+     * a cross-world restore. No other entity field is normalized.
+     */
+    private static CompoundTag stableEntityChunkNbt(CompoundTag entityChunk) {
+        if (entityChunk == null) {
+            return null;
+        }
+        CompoundTag stable = entityChunk.copy();
+        ListTag normalizedEntities = new ListTag();
+        for (Tag tag : stable.getListOrEmpty("Entities")) {
+            if (!(tag instanceof CompoundTag entity)) {
+                throw new IllegalStateException("invalid entity entry in persisted checkpoint verification");
+            }
+            normalizedEntities.add(normalizeEntityMetadata(entity));
+        }
+        stable.put("Entities", normalizedEntities);
+        return stable;
+    }
+
+    private static CompoundTag normalizeEntityMetadata(CompoundTag entity) {
+        CompoundTag normalized = entity.copy();
+        normalized.remove("WorldUUIDLeast");
+        normalized.remove("WorldUUIDMost");
+        normalized.remove("Spigot.ticksLived");
+        if (normalized.contains("attributes")) {
+            normalized.put("attributes", normalizeAttributeList(normalized.getListOrEmpty("attributes")));
+        }
+        if (normalized.contains("Passengers")) {
+            ListTag passengers = new ListTag();
+            for (Tag tag : normalized.getListOrEmpty("Passengers")) {
+                if (!(tag instanceof CompoundTag passenger)) {
+                    throw new IllegalStateException("invalid passenger in persisted checkpoint verification");
+                }
+                passengers.add(normalizeEntityMetadata(passenger));
+            }
+            normalized.put("Passengers", passengers);
+        }
+        return normalized;
+    }
+
+    /** AttributeMap and permanent-modifier maps do not guarantee iteration order. */
+    private static ListTag normalizeAttributeList(ListTag attributes) {
+        List<CompoundTag> ordered = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (Tag tag : attributes) {
+            if (!(tag instanceof CompoundTag attribute)) {
+                throw new IllegalStateException("invalid attribute in persisted checkpoint verification");
+            }
+            String id = attribute.getStringOr("id", "");
+            if (id.isEmpty() || !ids.add(id)) {
+                throw new IllegalStateException("missing or duplicate attribute ID in persisted checkpoint verification");
+            }
+            CompoundTag copy = attribute.copy();
+            if (copy.contains("modifiers")) {
+                copy.put("modifiers", normalizeAttributeList(copy.getListOrEmpty("modifiers")));
+            }
+            ordered.add(copy);
+        }
+        ordered.sort(java.util.Comparator.comparing(attribute -> attribute.getStringOr("id", "")));
+        ListTag result = new ListTag();
+        ordered.forEach(result::add);
+        return result;
     }
 
     private static String firstDifference(Tag expected, Tag actual, String path) {

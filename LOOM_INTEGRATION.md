@@ -90,6 +90,31 @@ python3 -I scripts/test_worldstore_region.py /path/to/shreddedpaper-paperclip.ja
 
 This is periodic checkpoint recovery, not continuous WAL, ordinary `save-all` interception, player/plugin-state migration, cross-Region consistency, automatic failover, or zero RPO/RTO. See Loom's ADR 0011 for the journal, lease-renewal, replay, and recovery boundaries.
 
+## Startup Region recovery
+
+On a disposable, no-player server, opt in by listing the Region centers to check at startup:
+
+```yaml
+loom:
+  world-store-probe-enabled: true
+  world-store-auto-restore-regions: ["100,100"]
+  world-store-auto-restore-timeout-millis: 60000
+```
+
+An empty list disables startup recovery. The configured centers apply to all initial dimensions. The check runs after initial levels load, before POSTWORLD plugins, player connections, and ticking. If periodic auto-save is also enabled, its targets must all pass the startup check, and scheduling begins after the initial world save. This remains an isolated 8×8-Region experiment and must not be combined with other Loom probes or the ordinary tick guard.
+
+- If neither the journal nor the target contains the Region, startup may continue without a restore or a journal append.
+- An empty target can materialize a verified checkpoint at the exact next authority epoch and then verify it with Moonrise. Choose targets outside spawn and other preloaded areas.
+- A nonempty target is never replaced: it can continue only if its persisted Region data matches the latest checkpoint. This read-only reuse does not append a new version. Entity comparison ignores only Bukkit's two world-UUID metadata fields and Spigot's runtime age; gameplay state remains strict. Attribute and permanent-modifier lists are compared by ID, not hash-map iteration order. A partial, divergent, or uncheckable target stops startup.
+
+The startup budget is shared by all configured Regions, including lease contention and RPC retries. Expiry stops new recovery work but does not forcibly interrupt disk I/O already underway; shutdown waits for cleanup. The barrier is not a multi-Region transaction: a later failure can leave an earlier Region materialized, but the server does not become ready.
+
+Run the acceptance test in disposable loopback worlds with Java 25 or newer:
+
+```bash
+python3 -I scripts/test_worldstore_startup_restore.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
 ## Limits
 
 This is **not yet a distributed world implementation**. It does not continuously replicate live chunks, entities, block entities, players, level metadata, or plugin state. Independent world directories do not become a shared world-store merely because two JVMs tick disjoint Regions. Two JVMs must not tick the same Region or overlapping tick footprints concurrently, and cross-Region consistency is not provided. Ownership cleanup can wait for active commit RPCs bounded by the configured RPC timeout; this prototype does not guarantee world-tick latency or production watchdog behavior during outages.
@@ -101,6 +126,14 @@ The tick-probe setting is for isolated tests only and must remain disabled on pu
 The Loom repository's Go and Java integration tests cover lease acquisition, renewal, release, epoch fencing, concurrent writes, and control-plane transfer state. The ShreddedPaper smoke test launches a real paperclip in a temporary world, executes a real Region tick with nine leases, stops the sidecar, and verifies that a subsequent tick fails without a false completion notification.
 
 Issue #2's inherited registry initialization failure has been fixed at the test bootstrap boundary. The full inherited and Loom suites now run together instead of stopping at the old `max_health` cascade; see the baseline-recovery evidence below. Historical CI records may still mention the previous 107 failures.
+
+### Startup recovery evidence (2026-12-11)
+
+The startup runner used three disposable dimensions and loopback-only identities. A reported `LOOM_WORLDSTORE_STARTUP_MISSING` in all three dimensions, reached `LOOM_WORLDSTORE_STARTUP_COMPLETE targets=3` before `Done (`, and saved epoch 1/sequence 1. B started before A's lease drained, restored v1 at epoch 2 in every dimension, then saved sequence 2. Fresh A restored v2 at epoch 3, and the same local world restarted with `reused=true` and no `COMMITTED` record. Every restored dimension had exactly 64 occupied Region-file slots.
+
+The divergent and partial target cases exited 70 with `LOOM_WORLDSTORE_STARTUP_FAILED`, no `Done`, no commit, and unchanged target `.mca` hashes. Payload and truncated-database copies were rejected by primary integrity checks. Java startup with unavailable authority used a 5000 ms recovery timeout and exited 70 with no `Done`; these are explicitly reported as unavailable-authority failures, not as an observed RPC `DATA_LOSS`. The final runner reported `PASS` and removed every process and temporary directory.
+
+The final complete Java regression passed **10,362 server tests (22 skipped) and 22 client tests with zero failures/errors**. The focused Loom suite passed **70 tests with zero failures/errors/skips**, including recursive passenger metadata, attribute-map ordering, malformed Anvil inputs and startup policy. Acceptance paperclip SHA-256: `860631b63d4ffa4e3be59b008053a77bbf36d3f7061c44f366d6be0dbe261d85`.
 
 ### WorldStore single-chunk crash recovery (2026-12-11)
 

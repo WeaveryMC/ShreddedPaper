@@ -101,6 +101,62 @@ final class LoomWorldStoreStartupRestoreTest {
     }
 
     @Test
+    void persistedComparisonNormalizesOnlyWorldIdentityAndRuntimeAge() {
+        CompoundTag expected = entry();
+        CompoundTag expectedEntity = (CompoundTag) expected.getCompound("Entities").orElseThrow()
+                .getListOrEmpty("Entities").get(0);
+        ListTag expectedPassengers = new ListTag();
+        CompoundTag expectedPassenger = new CompoundTag();
+        expectedPassenger.putString("id", "minecraft:armor_stand");
+        expectedPassengers.add(expectedPassenger);
+        expectedEntity.put("Passengers", expectedPassengers);
+
+        CompoundTag actualEntities = expected.getCompound("Entities").orElseThrow().copy();
+        CompoundTag entity = (CompoundTag) actualEntities.getListOrEmpty("Entities").get(0);
+        CompoundTag actualPassenger = (CompoundTag) entity.getListOrEmpty("Passengers").get(0);
+        actualPassenger.putLong("WorldUUIDLeast", 43L);
+        actualPassenger.putLong("WorldUUIDMost", 44L);
+        actualPassenger.putInt("Spigot.ticksLived", 10000);
+        entity.putLong("WorldUUIDLeast", 42L);
+        entity.putLong("WorldUUIDMost", 43L);
+        entity.putInt("Spigot.ticksLived", 9999);
+        assertDoesNotThrow(() -> LoomRegionCheckpoint.verifyPersisted(0, 0, expected,
+                expected.getCompound("Chunk").orElseThrow(), actualEntities,
+                expected.getCompound("POI").orElseThrow()));
+
+        entity.putDouble("fall_distance", 2.0D);
+        assertThrows(IllegalStateException.class, () -> LoomRegionCheckpoint.verifyPersisted(0, 0, expected,
+                expected.getCompound("Chunk").orElseThrow(), actualEntities,
+                expected.getCompound("POI").orElseThrow()));
+    }
+
+    @Test
+    void persistedComparisonUsesAttributeIdsNotHashIterationOrder() {
+        CompoundTag expected = entry();
+        CompoundTag expectedEntity = (CompoundTag) expected.getCompound("Entities").orElseThrow()
+                .getListOrEmpty("Entities").get(0);
+        ListTag attributes = new ListTag();
+        attributes.add(packedAttribute("minecraft:max_health", 20.0D));
+        attributes.add(packedAttribute("minecraft:scale", 1.0D));
+        expectedEntity.put("attributes", attributes);
+
+        CompoundTag actualEntities = expected.getCompound("Entities").orElseThrow().copy();
+        CompoundTag actualEntity = (CompoundTag) actualEntities.getListOrEmpty("Entities").get(0);
+        ListTag reordered = new ListTag();
+        reordered.add(packedAttribute("minecraft:scale", 1.0D));
+        reordered.add(packedAttribute("minecraft:max_health", 20.0D));
+        actualEntity.put("attributes", reordered);
+        assertDoesNotThrow(() -> LoomRegionCheckpoint.verifyPersisted(0, 0, expected,
+                expected.getCompound("Chunk").orElseThrow(), actualEntities,
+                expected.getCompound("POI").orElseThrow()));
+
+        ((CompoundTag) reordered.get(1)).putDouble("base", 1.0D);
+        assertThrows(IllegalStateException.class, () -> LoomRegionCheckpoint.verifyPersisted(0, 0, expected,
+                expected.getCompound("Chunk").orElseThrow(), actualEntities,
+                expected.getCompound("POI").orElseThrow()));
+    }
+
+    @Test
     void rawAnvilReaderReadsWithoutRecoveryWrites() throws Exception {
         CompoundTag chunk = chunk();
         Path region = writeChunk(chunk, 2);
@@ -149,6 +205,13 @@ final class LoomWorldStoreStartupRestoreTest {
         Path path = temporary.resolve("r.0.0.mca");
         Files.write(path, anvil.array());
         return path;
+    }
+
+    private static CompoundTag packedAttribute(String id, double base) {
+        CompoundTag attribute = new CompoundTag();
+        attribute.putString("id", id);
+        attribute.putDouble("base", base);
+        return attribute;
     }
 
     private static CompoundTag entry() {

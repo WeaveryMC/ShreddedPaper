@@ -249,7 +249,7 @@ def resume(child):
             pass
 
 
-def write_server_configuration(directory, node, address, auto_save_millis):
+def write_server_configuration(directory, node, address, auto_save_millis, lease_seconds=LEASE_SECONDS):
     (directory / "eula.txt").write_text("eula=true\n")
     (directory / "server.properties").write_text(
         "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nenable-query=false\n"
@@ -263,7 +263,7 @@ def write_server_configuration(directory, node, address, auto_save_millis):
         f"  world-store-auto-save-regions: [\"{REGION_X},{REGION_Z}\"]\n"
         f"  node-id: '{node}'\n"
         f"  sidecar-address: '{address}'\n"
-        f"  lease-duration-millis: {LEASE_SECONDS * 1000}\n"
+        f"  lease-duration-millis: {lease_seconds * 1000}\n"
         "  rpc-timeout-millis: 5000\n")
 
 
