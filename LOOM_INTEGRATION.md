@@ -100,11 +100,17 @@ The tick-probe setting is for isolated tests only and must remain disabled on pu
 
 The Loom repository's Go and Java integration tests cover lease acquisition, renewal, release, epoch fencing, concurrent writes, and control-plane transfer state. The ShreddedPaper smoke test launches a real paperclip in a temporary world, executes a real Region tick with nine leases, stops the sidecar, and verifies that a subsequent tick fails without a false completion notification.
 
-The inherited Paper registry test suites currently fail during initialization on the unchanged upstream baseline as well. That failure remains visible in CI and is not represented as a Loom test pass.
+Issue #2's inherited registry initialization failure has been fixed at the test bootstrap boundary. The full inherited and Loom suites now run together instead of stopping at the old `max_health` cascade; see the baseline-recovery evidence below. Historical CI records may still mention the previous 107 failures.
 
 ### WorldStore single-chunk crash recovery (2026-12-11)
 
 The local Paperclip build passed the dual-JVM WorldStore runner. A saved stone at epoch 1, sequence 1, then gold at sequence 2. After SIGKILL of A and of the primary, the primary reopened the same journal. B began without the target region file, acquired epoch 2, and verified the gold block twice. Both restores came from epoch 1, sequence 2. B shut down cleanly, and the runner removed the disposable worlds. This covers the explicit chunk probe, not normal automatic saves or whole-world recovery.
+
+### Registry and test-baseline recovery (2026-12-11)
+
+The test bootstrap now initializes the complete ShreddedPaper defaults before Minecraft bootstrap, preventing an interrupted first registry load from cascading into unbound `max_health` holders. `PaperTestPlugin` supplies a valid legacy plugin description for synchronous dependency handling, and `TickThread.isShutdownThread()` returns false when no server exists rather than dereferencing null. These changes preserve production behavior while allowing the inherited tests to exercise their real assertions.
+
+After rebuilding and applying the formal patches, `:loom-control:test` and `:shreddedpaper-server:test` passed together: **10,349 server tests with zero failures/errors and 22 skipped, plus 22 client tests with zero failures/errors**. `createPaperclipJar` also passed; the verification paperclip SHA-256 is `1787b587587f31740f0fbc601573f8e0da6ac5d5f284a5e889e10496c7886c47`. The protocol submodule includes Loom #23's pending-future race fix, which passed its own CI and 100 targeted repetitions.
 
 ### Full-Region automatic recovery evidence (2026-12-11)
 

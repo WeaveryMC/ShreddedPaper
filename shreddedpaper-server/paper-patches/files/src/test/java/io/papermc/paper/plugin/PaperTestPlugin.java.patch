@@ -1,0 +1,30 @@
+--- a/src/test/java/io/papermc/paper/plugin/PaperTestPlugin.java
++++ b/src/test/java/io/papermc/paper/plugin/PaperTestPlugin.java
+@@ -20,15 +20,18 @@ public class PaperTestPlugin extends PluginBase {
+     private final String pluginName;
+     private boolean enabled = true;
+     private final PluginMeta configuration;
++    private final PluginDescriptionFile description;
+ 
+     public PaperTestPlugin(String pluginName) {
+         this.pluginName = pluginName;
+         this.configuration = new TestPluginMeta(pluginName);
++        this.description = new PluginDescriptionFile(pluginName, "1.0.0", PaperTestPlugin.class.getName());
+     }
+ 
+     public PaperTestPlugin(PluginMeta configuration) {
+         this.configuration = configuration;
+         this.pluginName = configuration.getName();
++        this.description = new PluginDescriptionFile(this.pluginName, "1.0.0", PaperTestPlugin.class.getName());
+     }
+ 
+     @Override
+@@ -38,7 +41,7 @@ public class PaperTestPlugin extends PluginBase {
+ 
+     @Override
+     public PluginDescriptionFile getDescription() {
+-        throw new UnsupportedOperationException("Not supported.");
++        return this.description;
+     }
+ 
+     @Override
