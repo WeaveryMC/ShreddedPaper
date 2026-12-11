@@ -100,11 +100,17 @@ tick 探针仅用于隔离测试，在公网或生产服务端必须保持关闭
 
 Loom 仓库的 Go 与 Java 集成测试覆盖租约获取、续租、释放、epoch fencing、并发写入和控制面交接状态。ShreddedPaper 冒烟测试在临时世界中启动真实 paperclip，执行一次使用九份租约的真实 Region tick，停止 sidecar，并验证下一次 tick 失败且没有虚假完成通知。
 
-继承的 Paper registry 测试在未修改的上游基线上也会在初始化阶段失败。该问题继续保留在 CI 中，不能算作 Loom 测试通过。
+Issue #2 的继承 registry 初始化失败已在测试 bootstrap 边界修复。完整继承测试和 Loom 测试现在会一起执行，不再停在旧 `max_health` 级联异常；证据见下文“测试基线恢复”。历史 CI 记录仍可能提到此前的 107 项失败。
 
 ### WorldStore 单区块崩溃恢复（2026-12-11）
 
 本地 Paperclip 构建通过双 JVM WorldStore 脚本。A 在 epoch 1 保存石头（序号 1），再保存金块（序号 2）。强制结束 A 和主存储后，主存储重开同一日志。B 开始时没有目标 Region 文件，取得 epoch 2，两次都验证恢复了金块，来源均为 epoch 1、序号 2。B 正常关闭，脚本删除一次性世界。该证据只覆盖显式单区块探针，不覆盖普通自动保存或全世界恢复。
+
+### Registry 与测试基线恢复（2026-12-11）
+
+测试 bootstrap 现在会在 Minecraft bootstrap 前初始化完整的 ShreddedPaper 默认配置，避免首次 registry 加载中断后级联出未绑定的 `max_health` holder。`PaperTestPlugin` 为同步依赖处理提供合法的旧版插件描述；没有服务器时，`TickThread.isShutdownThread()` 返回 false，不再解引用 null。这些修改保持生产行为不变，同时让继承测试真正执行自己的断言。
+
+重建并应用正式补丁后，`:loom-control:test` 与 `:shreddedpaper-server:test` 一起通过：**服务端 10,349 项测试，0 失败、0 错误、22 跳过；客户端 22 项测试，0 失败、0 错误**。`createPaperclipJar` 也已通过，验证 paperclip 的 SHA-256 为 `1787b587587f31740f0fbc601573f8e0da6ac5d5f284a5e889e10496c7886c47`。协议子模块包含 Loom #23 的 pending-future 竞态修复，该修复已通过独立 CI 和 100 次目标重复测试。
 
 ### 完整 Region 自动恢复证据（2026-12-11）
 

@@ -70,7 +70,7 @@
      /**
       * @deprecated
       */
-@@ -119,54 +_,88 @@
+@@ -119,54 +_,89 @@
      }
  
      public static boolean isTickThread() {
@@ -80,7 +80,8 @@
  
      public static boolean isShutdownThread() {
 -        return false;
-+        return Thread.currentThread() == MinecraftServer.getServer().shutdownThread; // ShreddedPaper
++        MinecraftServer server = MinecraftServer.getServer(); // ShreddedPaper
++        return server != null && Thread.currentThread() == server.shutdownThread; // ShreddedPaper
      }
  
      public static boolean isTickThreadFor(final Level world, final BlockPos pos) {

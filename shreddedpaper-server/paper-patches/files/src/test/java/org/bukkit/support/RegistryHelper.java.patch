@@ -1,0 +1,44 @@
+--- a/src/test/java/org/bukkit/support/RegistryHelper.java
++++ b/src/test/java/org/bukkit/support/RegistryHelper.java
+@@ -1,6 +1,8 @@
+ package org.bukkit.support;
+ 
++import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
+ import io.papermc.paper.plugin.lifecycle.event.registrar.ReloadableRegistrarEvent;
++import java.lang.reflect.Field;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.regex.Pattern;
+@@ -92,6 +94,7 @@ public final class RegistryHelper {
+     }
+ 
+     public static void setup(FeatureFlagSet enabledFeatures) {
++        initializeShreddedPaperConfiguration();
+         SharedConstants.tryDetectVersion();
+         Bootstrap.bootStrap();
+         Bootstrap.validate();
+@@ -128,6 +131,24 @@ public final class RegistryHelper {
+         return fieldType;
+     }
+ 
++    private static synchronized void initializeShreddedPaperConfiguration() {
++        if (ShreddedPaperConfiguration.get() != null) {
++            return;
++        }
++        try {
++            ShreddedPaperConfiguration configuration = new ShreddedPaperConfiguration();
++            configuration.loom = configuration.new Loom();
++            configuration.multithreading = configuration.new Multithreading();
++            configuration.optimizations = configuration.new Optimizations();
++            configuration.optimizations.chunkPacketCaching = configuration.optimizations.new ChunkPacketCaching();
++            Field instance = ShreddedPaperConfiguration.class.getDeclaredField("instance");
++            instance.setAccessible(true);
++            instance.set(null, configuration);
++        } catch (ReflectiveOperationException exception) {
++            throw new ExceptionInInitializerError(exception);
++        }
++    }
++
+     private static MultiPackResourceManager createResourceManager(FeatureFlagSet enabledFeatures) {
+         PackRepository packRepository = ServerPacksSource.createVanillaTrustedRepository();
+         MinecraftServer.configurePackRepository(packRepository, new WorldDataConfiguration(new DataPackConfig(FeatureFlags.REGISTRY.toNames(enabledFeatures).stream().map(Identifier::getPath).toList(), List.of()), enabledFeatures), true, false);
