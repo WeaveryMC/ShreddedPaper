@@ -26,6 +26,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -87,8 +91,17 @@ public final class LoomRegionCheckpoint {
     }
 
     public static void verifyRestored(ServerLevel level, RegionPos region, Capture expected) {
+        verifyRestored(level, region, expected, null);
+    }
+
+    static void verifyRestored(ServerLevel level, RegionPos region, Capture expected, long deadlineNanos) {
+        verifyRestored(level, region, expected, Long.valueOf(deadlineNanos));
+    }
+
+    private static void verifyRestored(ServerLevel level, RegionPos region, Capture expected, Long deadlineNanos) {
         CompoundTag chunks = expected.data().getCompound("Chunks").orElseThrow();
         for (String key : chunks.keySet()) {
+            requireRemaining(deadlineNanos);
             long packed = Long.parseLong(key);
             int x = ChunkPos.getX(packed);
             int z = ChunkPos.getZ(packed);
@@ -120,7 +133,118 @@ public final class LoomRegionCheckpoint {
                                 actualPoi == null ? new CompoundTag() : actualPoi, ""));
                 throw new IllegalStateException("restored POI NBT differs at " + x + "," + z);
             }
+            requireRemaining(deadlineNanos);
         }
+    }
+
+    private static void requireRemaining(Long deadlineNanos) {
+        if (deadlineNanos != null && deadlineNanos - System.nanoTime() <= 0L) {
+            throw new IllegalStateException("WorldStore startup restore deadline exceeded");
+        }
+    }
+
+    /**
+     * Strict startup comparison for persisted NBT. Unlike loaded-chunk verification, this retains
+     * block entities and compares complete entity data. Only established time/light normalization
+     * and the three proven cross-world/runtime metadata fields are ignored. No loader, fixture
+     * mutator or storage writer is involved.
+     */
+    static void verifyPersisted(int chunkX, int chunkZ, CompoundTag expectedEntry,
+                                CompoundTag actualChunk, CompoundTag actualEntities, CompoundTag actualPoi) {
+        if (actualChunk == null) {
+            throw new IllegalStateException("persisted chunk is missing at " + chunkX + "," + chunkZ);
+        }
+        CompoundTag expectedChunk = expectedEntry.getCompound("Chunk").orElseThrow();
+        logLightDifference(chunkX, chunkZ, expectedChunk, actualChunk);
+        CompoundTag stableExpected = stableChunkNbt(expectedChunk, true);
+        CompoundTag stableActual = stableChunkNbt(actualChunk, true);
+        if (!stableExpected.equals(stableActual)) {
+            LOGGER.warn("LOOM_CHECKPOINT_CHUNK_DIFFERENCE chunk={},{} difference={}", chunkX, chunkZ,
+                    firstDifference(stableExpected, stableActual, ""));
+            throw new IllegalStateException("persisted chunk NBT differs at " + chunkX + "," + chunkZ);
+        }
+        CompoundTag expectedEntities = expectedEntry.getCompound("Entities").orElse(null);
+        CompoundTag stableExpectedEntities = stableEntityChunkNbt(expectedEntities);
+        CompoundTag stableActualEntities = stableEntityChunkNbt(actualEntities);
+        if (!java.util.Objects.equals(stableExpectedEntities, stableActualEntities)) {
+            LOGGER.warn("LOOM_CHECKPOINT_ENTITY_DIFFERENCE chunk={},{} difference={}", chunkX, chunkZ,
+                    firstDifference(stableExpectedEntities == null ? new CompoundTag() : stableExpectedEntities,
+                            stableActualEntities == null ? new CompoundTag() : stableActualEntities, ""));
+            throw new IllegalStateException("persisted entity NBT differs at " + chunkX + "," + chunkZ);
+        }
+        CompoundTag expectedPoi = expectedEntry.getCompound("POI").orElse(null);
+        if (!java.util.Objects.equals(expectedPoi, actualPoi)) {
+            LOGGER.warn("LOOM_CHECKPOINT_POI_DIFFERENCE chunk={},{} difference={}", chunkX, chunkZ,
+                    firstDifference(expectedPoi == null ? new CompoundTag() : expectedPoi,
+                            actualPoi == null ? new CompoundTag() : actualPoi, ""));
+            throw new IllegalStateException("persisted POI NBT differs at " + chunkX + "," + chunkZ);
+        }
+    }
+
+    /**
+     * Entity identity and gameplay state stay strict. Bukkit rewrites its world UUID on every save,
+     * and Spigot's age advances during ordinary ticking; neither identifies snapshot content after
+     * a cross-world restore. No other entity field is normalized.
+     */
+    private static CompoundTag stableEntityChunkNbt(CompoundTag entityChunk) {
+        if (entityChunk == null) {
+            return null;
+        }
+        CompoundTag stable = entityChunk.copy();
+        ListTag normalizedEntities = new ListTag();
+        for (Tag tag : stable.getListOrEmpty("Entities")) {
+            if (!(tag instanceof CompoundTag entity)) {
+                throw new IllegalStateException("invalid entity entry in persisted checkpoint verification");
+            }
+            normalizedEntities.add(normalizeEntityMetadata(entity));
+        }
+        stable.put("Entities", normalizedEntities);
+        return stable;
+    }
+
+    private static CompoundTag normalizeEntityMetadata(CompoundTag entity) {
+        CompoundTag normalized = entity.copy();
+        normalized.remove("WorldUUIDLeast");
+        normalized.remove("WorldUUIDMost");
+        normalized.remove("Spigot.ticksLived");
+        if (normalized.contains("attributes")) {
+            normalized.put("attributes", normalizeAttributeList(normalized.getListOrEmpty("attributes")));
+        }
+        if (normalized.contains("Passengers")) {
+            ListTag passengers = new ListTag();
+            for (Tag tag : normalized.getListOrEmpty("Passengers")) {
+                if (!(tag instanceof CompoundTag passenger)) {
+                    throw new IllegalStateException("invalid passenger in persisted checkpoint verification");
+                }
+                passengers.add(normalizeEntityMetadata(passenger));
+            }
+            normalized.put("Passengers", passengers);
+        }
+        return normalized;
+    }
+
+    /** AttributeMap and permanent-modifier maps do not guarantee iteration order. */
+    private static ListTag normalizeAttributeList(ListTag attributes) {
+        List<CompoundTag> ordered = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (Tag tag : attributes) {
+            if (!(tag instanceof CompoundTag attribute)) {
+                throw new IllegalStateException("invalid attribute in persisted checkpoint verification");
+            }
+            String id = attribute.getStringOr("id", "");
+            if (id.isEmpty() || !ids.add(id)) {
+                throw new IllegalStateException("missing or duplicate attribute ID in persisted checkpoint verification");
+            }
+            CompoundTag copy = attribute.copy();
+            if (copy.contains("modifiers")) {
+                copy.put("modifiers", normalizeAttributeList(copy.getListOrEmpty("modifiers")));
+            }
+            ordered.add(copy);
+        }
+        ordered.sort(java.util.Comparator.comparing(attribute -> attribute.getStringOr("id", "")));
+        ListTag result = new ListTag();
+        ordered.forEach(result::add);
+        return result;
     }
 
     private static String firstDifference(Tag expected, Tag actual, String path) {
@@ -176,12 +300,18 @@ public final class LoomRegionCheckpoint {
     }
 
     private static CompoundTag stableChunkNbt(CompoundTag chunk) {
+        return stableChunkNbt(chunk, false);
+    }
+
+    private static CompoundTag stableChunkNbt(CompoundTag chunk, boolean preserveBlockEntities) {
         CompoundTag stable = chunk.copy();
         stable.remove("LastUpdate");
         stable.remove("InhabitedTime");
-        // Block entities can update their configuration while loading or ticking.
-        // The controlled fixture verifies the chest and its contents explicitly.
-        stable.remove("block_entities");
+        if (!preserveBlockEntities) {
+            // Loaded block entities can update while ticking. The explicit fixture verifies its
+            // chest separately; startup's persisted comparison deliberately keeps this list strict.
+            stable.remove("block_entities");
+        }
         stable.put("sections", stableSections(chunk.getListOrEmpty("sections")));
         return stable;
     }

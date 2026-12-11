@@ -43,6 +43,10 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")
         public Set<String> worldStoreAutoSaveRegions = Set.of();
+        @Comment("Region centers formatted as 'x,z' in every initial dimension. Empty disables startup recovery.")
+        public Set<String> worldStoreAutoRestoreRegions = Set.of();
+        @Comment("Shared startup recovery budget in milliseconds, including lease retries. In-flight storage cleanup may outlast it.")
+        public int worldStoreAutoRestoreTimeoutMillis = 60_000;
         @Comment("""
                 Optional Region ownership allowlist. Each entry is a Region center formatted as 'x,z'.
                 Empty keeps the default behavior of ticking every Region. When non-empty, only the

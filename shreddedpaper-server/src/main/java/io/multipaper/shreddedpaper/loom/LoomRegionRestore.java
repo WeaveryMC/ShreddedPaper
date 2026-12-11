@@ -48,6 +48,15 @@ public final class LoomRegionRestore {
 
     public static Result restore(ServerLevel level, RegionPos region, LoomRegionCheckpoint.Capture checkpoint,
                                  long probeTicket, long targetEpoch, Runnable afterProbeGateRelease) {
+        return restore(level, region, checkpoint, probeTicket, targetEpoch, afterProbeGateRelease, 0L);
+    }
+
+    /** A positive startup deadline is absolute; zero retains the explicit restore's legacy bounds. */
+    static Result restore(ServerLevel level, RegionPos region, LoomRegionCheckpoint.Capture checkpoint,
+                          long probeTicket, long targetEpoch, Runnable afterProbeGateRelease, long deadlineNanos) {
+        if (deadlineNanos != 0L) {
+            requireRemaining(deadlineNanos);
+        }
         TickThread.ensureTickThread("Loom checkpoint restore must run on a tick thread");
         if (!level.chunkScheduler.getRegionLocker().hasWriteLock(region)) {
             throw new IllegalStateException("Loom checkpoint restore requires the Region write lock");
@@ -94,17 +103,17 @@ public final class LoomRegionRestore {
         if (afterProbeGateRelease != null) {
             afterProbeGateRelease.run();
         }
-        drain(level);
+        drain(level, deadlineNanos);
         ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
         LevelChunkRegion tickingRegion = level.getChunkSource().tickingRegions.getOrCreate(region);
         removeProbeTickets(level, region, manager, probeTicket);
         manager.processTicketUpdates();
         processFullStatusChanges(level, region, manager);
 
-        long deadline = deadline();
+        long deadline = deadline(deadlineNanos);
         while (true) {
             manager.processUnloads(tickingRegion);
-            drain(level);
+            drain(level, deadlineNanos);
             if (allHoldersEmpty(level, region, manager)) {
                 break;
             }
@@ -116,11 +125,14 @@ public final class LoomRegionRestore {
             // ChunkHolderManager.tick() expires it; processTicketUpdates alone does not.
             manager.tick();
             processFullStatusChanges(level, region, manager);
-            sleepBriefly();
+            sleepBriefly(deadline);
         }
 
         CompoundTag chunks = root.getCompound("Chunks").orElseThrow();
         for (String key : chunks.keySet()) {
+            if (deadlineNanos != 0L) {
+                requireRemaining(deadlineNanos);
+            }
             long packed = Long.parseLong(key);
             int chunkX = ChunkPos.getX(packed);
             int chunkZ = ChunkPos.getZ(packed);
@@ -135,17 +147,23 @@ public final class LoomRegionRestore {
             MoonriseRegionFileIO.scheduleSave(level, chunkX, chunkZ, poi,
                     MoonriseRegionFileIO.RegionFileType.POI_DATA, Priority.HIGHEST);
         }
-        drain(level);
+        drain(level, deadlineNanos);
         try {
             MoonriseRegionFileIO.flushRegionStorages(level);
         } catch (IOException exception) {
             throw new IllegalStateException("cannot flush restored Region storage", exception);
+        }
+        if (deadlineNanos != 0L) {
+            requireRemaining(deadlineNanos);
         }
 
         int ticketLevel = ChunkTaskScheduler.getTicketLevel(ChunkStatus.FULL);
         int loaded = 0;
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
+                if (deadlineNanos != 0L) {
+                    requireRemaining(deadlineNanos);
+                }
                 ChunkAccess chunk = level.getChunkSource().getChunk(x, z, ChunkStatus.FULL, true);
                 if (!(chunk instanceof LevelChunk) || !chunk.canBeSerialized()) {
                     throw new IllegalStateException("restored chunk did not reload as a full serializable chunk " + x + "," + z);
@@ -155,6 +173,9 @@ public final class LoomRegionRestore {
             }
         }
         manager.processTicketUpdates();
+        if (deadlineNanos != 0L) {
+            requireRemaining(deadlineNanos);
+        }
         return new Result(newEpoch, loaded);
     }
 
@@ -224,30 +245,50 @@ public final class LoomRegionRestore {
     }
 
     static void drain(ServerLevel level) {
+        drain(level, 0L);
+    }
+
+    private static void drain(ServerLevel level, long startupDeadlineNanos) {
+        if (startupDeadlineNanos != 0L) {
+            requireRemaining(startupDeadlineNanos);
+        }
         ChunkSystemServerLevel chunkLevel = (ChunkSystemServerLevel) level;
-        long deadline = deadline();
+        long deadline = deadline(startupDeadlineNanos);
         while (chunkLevel.moonrise$getChunkDataController().getTotalWorkingTasks() != 0
                 || chunkLevel.moonrise$getEntityChunkDataController().getTotalWorkingTasks() != 0
                 || chunkLevel.moonrise$getPoiChunkDataController().getTotalWorkingTasks() != 0) {
             if (System.nanoTime() >= deadline) {
                 throw new IllegalStateException("timed out draining Moonrise writes");
             }
-            sleepBriefly();
+            sleepBriefly(deadline);
         }
         try {
             MoonriseRegionFileIO.flushRegionStorages(level);
         } catch (IOException exception) {
             throw new IllegalStateException("cannot flush Moonrise storage", exception);
         }
+        if (startupDeadlineNanos != 0L) {
+            requireRemaining(startupDeadlineNanos);
+        }
     }
 
-    private static long deadline() {
-        return System.nanoTime() + DRAIN_TIMEOUT_NANOS;
+    private static long deadline(long startupDeadlineNanos) {
+        return startupDeadlineNanos != 0L ? startupDeadlineNanos : System.nanoTime() + DRAIN_TIMEOUT_NANOS;
     }
 
-    private static void sleepBriefly() {
+    private static void requireRemaining(long deadlineNanos) {
+        if (deadlineNanos - System.nanoTime() <= 0L) {
+            throw new IllegalStateException("WorldStore startup restore deadline exceeded");
+        }
+    }
+
+    private static void sleepBriefly(long deadlineNanos) {
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0L) {
+            return;
+        }
         try {
-            Thread.sleep(5);
+            TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(5), remaining));
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted while draining Moonrise state", exception);

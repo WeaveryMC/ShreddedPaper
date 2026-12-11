@@ -90,6 +90,31 @@ python3 -I scripts/test_worldstore_region.py /path/to/shreddedpaper-paperclip.ja
 
 这是周期 checkpoint 恢复，不是连续 WAL、普通 `save-all` 拦截、玩家/插件状态迁移、跨 Region 一致性、自动 failover 或零 RPO/RTO。journal、续租、重放和恢复边界见 Loom ADR 0011。
 
+## 启动时恢复 Region
+
+只在无玩家的一次性测试服务端中启用；配置要在启动时检查的 Region 中心：
+
+```yaml
+loom:
+  world-store-probe-enabled: true
+  world-store-auto-restore-regions: ["100,100"]
+  world-store-auto-restore-timeout-millis: 60000
+```
+
+空列表禁用启动恢复。坐标应用于启动时加载的所有维度。检查在初始世界加载后进行，先于 POSTWORLD 插件、玩家连接和 tick。如果也启用了定时保存，所有保存目标都必须通过启动检查，定时任务在首次世界落盘后才开启。这仍然是隔离的 8×8 Region 试验，不可与其他 Loom 探针或普通 tick guard 混用。
+
+- 日志和本地都没有该 Region 时，可首次启动，不做恢复，也不追加日志。
+- 空目标可在精确的下一权威 epoch 写入已验证的快照，再通过 Moonrise 校验。目标应避开出生点和其他预加载区域。
+- 不覆盖非空目标；只有磁盘上的 Region 数据与远端最新快照一致，才可只读复用，不追加版本。实体比较只额外忽略两个 Bukkit world UUID 元数据字段和 Spigot 运行年龄，其他 gameplay 状态仍严格比较。属性及永久 modifier 列表按 ID 而非 hash map 迭代顺序比较。本地部分缺失、已分叉或无法验证时一律停止启动。
+
+所有目标共用一份启动恢复预算，包括等待租约和 RPC 重试。超时阻止新恢复工作，但不强行打断已开始的磁盘 I/O；停服前要等清理完成。这不是跨 Region 事务：后续 Region 失败时，前面的 Region 可能已经写入，但服务端不会进入就绪状态。
+
+使用 Java 25 或更新版本在一次性回环世界运行验收：
+
+```bash
+python3 -I scripts/test_worldstore_startup_restore.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
 ## 限制
 
 这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、level 元数据或插件状态。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
@@ -101,6 +126,14 @@ tick 探针仅用于隔离测试，在公网或生产服务端必须保持关闭
 Loom 仓库的 Go 与 Java 集成测试覆盖租约获取、续租、释放、epoch fencing、并发写入和控制面交接状态。ShreddedPaper 冒烟测试在临时世界中启动真实 paperclip，执行一次使用九份租约的真实 Region tick，停止 sidecar，并验证下一次 tick 失败且没有虚假完成通知。
 
 Issue #2 的继承 registry 初始化失败已在测试 bootstrap 边界修复。完整继承测试和 Loom 测试现在会一起执行，不再停在旧 `max_health` 级联异常；证据见下文“测试基线恢复”。历史 CI 记录仍可能提到此前的 107 项失败。
+
+### 启动恢复验证证据（2026-12-11）
+
+启动 runner 使用三个一次性维度和仅回环身份。A 在三个维度均报告 `LOOM_WORLDSTORE_STARTUP_MISSING`，在 `Done (` 前达到 `LOOM_WORLDSTORE_STARTUP_COMPLETE targets=3`，并写入 epoch 1/sequence 1。B 在 A 的租约排空前启动，等待 drain 后在每个维度以 epoch 2 恢复 v1，再写入 sequence 2。fresh A 在 epoch 3 恢复 v2；同一本地世界重启得到 `reused=true`，没有 `COMMITTED` 记录。每个恢复维度的 Region 文件均恰好有 64 个占用槽位。
+
+分叉和部分目标均以退出码 70 和 `LOOM_WORLDSTORE_STARTUP_FAILED` 拒绝，无 `Done`、无提交，目标 `.mca` 哈希不变。payload 与截断数据库副本被主存储完整性检查拒绝。authority 不可用时，Java 以 5000 ms 恢复预算启动失败并退出 70，无 `Done`；这些明确记为 authority 不可用，不声称观察到 RPC `DATA_LOSS`。最终 runner 报告 `PASS`，并清理所有进程和临时目录。
+
+最终完整 Java 回归通过 **10,362 个服务端测试（22 个跳过）和 22 个客户端测试，零失败、零错误**。Loom 聚焦套件通过 **70 项测试，零失败、零错误、零跳过**，覆盖递归乘客元数据、属性 map 顺序、异常 Anvil 输入和启动策略。验收 paperclip SHA-256：`860631b63d4ffa4e3be59b008053a77bbf36d3f7061c44f366d6be0dbe261d85`。
 
 ### WorldStore 单区块崩溃恢复（2026-12-11）
 
