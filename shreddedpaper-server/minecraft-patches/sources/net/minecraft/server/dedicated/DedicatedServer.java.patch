@@ -22,6 +22,7 @@
          LOGGER.info("Done preparing level \"{}\" ({})", this.getLevelIdName(), time); // Paper - Improve startup message, add total time
 +        var loomConfig = io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom; // ShreddedPaper
 +        var loomStartupTargets = io.multipaper.shreddedpaper.loom.LoomWorldStoreAutoRestore.startAfterLevels(this, loomConfig); // ShreddedPaper
++        io.multipaper.shreddedpaper.loom.LoomGameplayAdmission.startAfterLevels(this, loomConfig); // ShreddedPaper
          this.initPostWorld(); // Paper - don't include plugins in world preparation time
          if (properties.announcePlayerAchievements != null) {
              this.getAllLevels().forEach(l -> l.getGameRules().set(GameRules.SHOW_ADVANCEMENT_MESSAGES, properties.announcePlayerAchievements, this.overworld())); // Paper - per-world game rules

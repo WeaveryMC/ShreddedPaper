@@ -43,6 +43,7 @@ public final class LoomRegionRuntime implements AutoCloseable {
     /** Lease epoch each locked Region's local write fence was armed with. */
     private final ConcurrentHashMap<RegionId, Long> armedLeaseEpochs = new ConcurrentHashMap<>();
     private volatile boolean closed;
+    private boolean gameplayAdmissionStarted;
 
     public static void initialize(ShreddedPaperConfiguration.Loom config) {
         if (!config.enabled) {
@@ -88,15 +89,45 @@ public final class LoomRegionRuntime implements AutoCloseable {
         return this.ownership.allows(center.x, center.z);
     }
 
+    synchronized void beginGameplayAdmission() {
+        if (this.closed) {
+            throw new IllegalStateException("Loom Region runtime is closed");
+        }
+        if (this.gameplayAdmissionStarted) {
+            throw new IllegalStateException("Loom gameplay startup admission is already initialized");
+        }
+        this.gameplayAdmissionStarted = true;
+    }
+
+    Set<LoomGameplayAdmission.Center> configuredCenters() {
+        return this.ownership.centers();
+    }
+
+    /** Full-footprint admission plus an immediate lease/fence validation for startup and player join. */
+    CompletableFuture<Long> awaitGameplayWritable(RegionId center) {
+        RegionPos centerPos = new RegionPos(center.x(), center.z());
+        return this.awaitWritable(center.world(), centerPos).thenApply(ignored -> {
+            Set<RegionPos> footprint = center.lockFootprint().stream()
+                    .map(region -> new RegionPos(region.x(), region.z()))
+                    .collect(Collectors.toUnmodifiableSet());
+            Long epoch = this.validateWritable(center.world(), centerPos, footprint).get(centerPos);
+            if (epoch == null) {
+                throw new RegionNotAssignedException(center.world(), center.x(), center.z(),
+                        "complete gameplay footprint did not publish its center lease epoch");
+            }
+            return epoch;
+        });
+    }
+
     /**
      * Waits for the complete lease footprint, then arms the local write fence for that footprint:
      * the Region scope gets a Region-scoped remote authorizer and its epoch is activated. Only
      * after both are in place is the caller allowed to tick.
      *
      * <p>Ownership and acquisition failures complete the future exceptionally with
-     * {@link RegionNotAssignedException}; they are expected control-plane outcomes and must be
-     * isolated per Region instead of crashing the chunk system. The returned future never
-     * performs a blocking RPC itself: the authorizer runs later at the storage commit boundary.</p>
+     * {@link RegionNotAssignedException}. Empty Regions isolate that outcome; an occupied Region
+     * must fail stop rather than freeze its players. The returned future never performs a blocking
+     * RPC itself: the authorizer runs later at the storage commit boundary.</p>
      */
     public CompletableFuture<Void> awaitWritable(String world, RegionPos center) {
         RegionId centerId = new RegionId(world, center.x, center.z);
@@ -434,6 +465,12 @@ public final class LoomRegionRuntime implements AutoCloseable {
 
         int size() {
             return this.centers.size();
+        }
+
+        Set<LoomGameplayAdmission.Center> centers() {
+            return this.centers.stream()
+                    .map(packed -> new LoomGameplayAdmission.Center((int) (long) packed, (int) (packed >> 32)))
+                    .collect(Collectors.toUnmodifiableSet());
         }
 
         @Override
