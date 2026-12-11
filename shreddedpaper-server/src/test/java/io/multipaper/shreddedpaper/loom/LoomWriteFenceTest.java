@@ -58,6 +58,31 @@ final class LoomWriteFenceTest {
     }
 
     @Test
+    void snapshotDisarmRestoresOnlyTheOwnedOpenUnfencedState() {
+        String world = "snapshot-disarm-world";
+        int regionX = 19;
+        int regionZ = 23;
+        LoomWriteFence.CommitAuthorizer owner = (writeWorld, cx, cz, epoch) -> { };
+        LoomWriteFence.CommitAuthorizer other = (writeWorld, cx, cz, epoch) -> { };
+        LoomWriteFence.armRegion(world, regionX, regionZ, 4, owner);
+
+        assertFalse(LoomWriteFence.disarmSharedRegionIfCurrent(world, regionX, regionZ, 3, owner));
+        assertFalse(LoomWriteFence.disarmSharedRegionIfCurrent(world, regionX, regionZ, 4, other));
+        assertTrue(LoomWriteFence.hasSharedAuthorizer(world, regionX, regionZ, owner));
+        assertTrue(LoomWriteFence.disarmSharedRegionIfCurrent(world, regionX, regionZ, 4, owner));
+        assertEquals(0L, LoomWriteFence.currentEpoch(world, regionX, regionZ));
+        assertFalse(LoomWriteFence.isClosed(world, regionX, regionZ));
+        assertFalse(LoomWriteFence.hasAuthorizer(world, regionX, regionZ));
+        try (LoomEpochTable.ReadFence ignored = LoomWriteFence.epochTableForTesting()
+                .acquireRead(world, regionX, regionZ, 0L)) {
+            // Ordinary epoch-0 writes are open again after the snapshot operation.
+        }
+        assertThrows(LoomEpochTable.StaleWriteException.class, () -> LoomWriteFence.epochTableForTesting()
+                .acquireRead(world, regionX, regionZ, 4L));
+        LoomWriteFence.closeRegion(world, regionX, regionZ);
+    }
+
+    @Test
     void positiveEpochCommitWithoutAuthorizerFailsClosed() {
         String world = "missing-authorizer-world";
         int regionX = 11;

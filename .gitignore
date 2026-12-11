@@ -58,6 +58,7 @@ run/
 *.sh
 !scripts/test-migration-probe.sh
 !scripts/test-online-region-ticks.sh
+!scripts/test_worldstore_region.py
 shreddedpaper.jar
 
 !gradle/wrapper/gradle-wrapper.jar

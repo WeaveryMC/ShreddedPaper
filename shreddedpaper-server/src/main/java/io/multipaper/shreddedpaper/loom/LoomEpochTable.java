@@ -169,9 +169,9 @@ public final class LoomEpochTable {
     /**
      * Closes the Region and runs {@code uninstall} while the Region write fence is held.
      *
-     * <p>This is the only safe way to remove a Region authorizer: a positive-epoch commit that
-     * already holds the read fence keeps the authorizer until it releases, and a commit that
-     * starts later observes the Region as closed. The epoch is removed and the closed marker is
+     * <p>Ownership loss must close rather than disarm: a positive-epoch commit that already holds
+     * the read fence keeps the authorizer until it releases, and a commit that starts later
+     * observes the Region as closed. The epoch is removed and the closed marker is
      * set before {@code uninstall}; a failure inside {@code uninstall} therefore leaves the
      * Region fail-closed, never silently downgraded.</p>
      *
@@ -225,6 +225,37 @@ public final class LoomEpochTable {
                 return false;
             }
             closeLocked(key, uninstall);
+            return true;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+    /**
+     * Removes an exact armed epoch and returns an open Region to the unfenced epoch-0 state.
+     * The caller must drain controlled writes first: a late write carrying the old positive epoch
+     * will be rejected after this transition. A failed uninstall leaves the positive epoch without
+     * its authorizer, which remains fail-closed rather than silently enabling local writes.
+     */
+    public boolean disarmIf(String world, int regionX, int regionZ, long expectedEpoch,
+                            BooleanSupplier condition, Runnable uninstall) {
+        if (expectedEpoch <= 0) {
+            throw new IllegalArgumentException("expected epoch must be positive");
+        }
+        Key key = new Key(world, regionX, regionZ);
+        RegionFence fence = this.fence(key);
+        rejectHeldReadFence(fence);
+        Lock writeLock = fence.writeLock();
+        writeLock.lock();
+        try {
+            if (closed.contains(key) || epochs.getOrDefault(key, 0L) != expectedEpoch
+                    || condition != null && !condition.getAsBoolean()) {
+                return false;
+            }
+            if (uninstall != null) {
+                uninstall.run();
+            }
+            epochs.remove(key);
             return true;
         } finally {
             writeLock.unlock();

@@ -6,6 +6,7 @@ import org.junit.platform.suite.api.Suite;
 @Suite
 @SelectClasses({LoomEpochTableTest.class, LoomRegionCheckpointTest.class, LoomCheckpointFixtureTest.class,
         LoomRegionOwnershipTest.class, LoomWriteFenceTest.class, LoomWorldStoreCodecTest.class,
-        LoomWorldStoreOperationTest.class})
+        LoomWorldStoreOperationTest.class, LoomRegionSnapshotOperationTest.class,
+        LoomWorldStoreRegionTest.class, LoomWorldStoreAutoSaveTest.class})
 public final class LoomCheckpointTestSuite {
 }

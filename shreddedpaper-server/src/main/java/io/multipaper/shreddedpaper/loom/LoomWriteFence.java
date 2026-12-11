@@ -332,6 +332,24 @@ public final class LoomWriteFence {
     }
 
     /**
+     * Returns an isolated snapshot Region to ordinary unfenced writes after its controlled writes
+     * have drained. Only the exact epoch and authorizer owner can perform this transition.
+     */
+    public static boolean disarmSharedRegionIfCurrent(String worldName, int regionX, int regionZ,
+                                                       long expectedEpoch, Object owner) {
+        RegionKey key = new RegionKey(worldName, regionX, regionZ);
+        AtomicReference<AuthorizerRegistration> expectedRegistration = new AtomicReference<>();
+        return EPOCHS.disarmIf(worldName, regionX, regionZ, expectedEpoch, () -> {
+            AuthorizerRegistration current = AUTHORIZERS.get(key);
+            if (current == null || current.kind() != AuthorizerKind.SHARED_AUTHORITY || current.owner() != owner) {
+                return false;
+            }
+            expectedRegistration.set(current);
+            return true;
+        }, () -> AUTHORIZERS.remove(key, expectedRegistration.get()));
+    }
+
+    /**
      * True when a storage-layer runtime failure must be treated as a failed write so the task
      * retains its data instead of disappearing as if the write had succeeded. Ordinary
      * unfenced Regions keep their existing IOException-only failure behavior.
