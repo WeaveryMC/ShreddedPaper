@@ -82,6 +82,10 @@ The Loom repository's Go and Java integration tests cover lease acquisition, ren
 
 The inherited Paper registry test suites currently fail during initialization on the unchanged upstream baseline as well. That failure remains visible in CI and is not represented as a Loom test pass.
 
+### WorldStore single-chunk crash recovery (2026-12-11)
+
+The local Paperclip build passed the dual-JVM WorldStore runner. A saved stone at epoch 1, sequence 1, then gold at sequence 2. After SIGKILL of A and of the primary, the primary reopened the same journal. B began without the target region file, acquired epoch 2, and verified the gold block twice. Both restores came from epoch 1, sequence 2. B shut down cleanly, and the runner removed the disposable worlds. This covers the explicit chunk probe, not normal automatic saves or whole-world recovery.
+
 ### Online disjoint-tick evidence (2026-12-10)
 
 Clean-runner build [48572305237](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48572305237) completed Apply Patches, Build, and paperclip upload for commit `80f3cd9`. Its inherited suite reported 147 tests with 107 known registry initialization failures; no Loom-focused test failed. The acceptance paperclip had SHA-256 `a78da4942094ba89559e41908f11e9668052f7a0f48f472b6e4bbe7c2f788898`.
