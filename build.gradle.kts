@@ -3,6 +3,7 @@ import org.gradle.api.tasks.testing.logging.TestLogEvent
 
 plugins {
     id("io.papermc.paperweight.patcher") version "2.0.0-beta.24"
+    id("com.google.protobuf") version "0.9.5" apply false
 }
 
 paperweight {
@@ -66,6 +67,7 @@ subprojects {
     }
 
     repositories {
+        mavenCentral()
         maven("https://repo.papermc.io/repository/maven-public/")
     }
 

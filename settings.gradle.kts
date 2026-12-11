@@ -14,3 +14,4 @@ rootProject.name = "shreddedpaper"
 
 include("shreddedpaper-api")
 include("shreddedpaper-server")
+include("loom-control")

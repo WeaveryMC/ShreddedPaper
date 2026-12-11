@@ -1,0 +1,105 @@
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -13,6 +_,8 @@
+ import ca.spottedleaf.moonrise.common.util.TickThread;
+ import ca.spottedleaf.moonrise.common.util.WorldUtil;
+ import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
++import io.multipaper.shreddedpaper.loom.LoomEpochTable;
++import io.multipaper.shreddedpaper.loom.LoomWriteFence;
+ import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+ import net.minecraft.nbt.CompoundTag;
+ import net.minecraft.server.MinecraftServer;
+@@ -494,7 +_,8 @@
+         final RegionDataController taskController = getControllerFor(world, type);
+ 
+         final boolean[] created = new boolean[1];
+-        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask);
++        final long loomEpoch = LoomWriteFence.capture(world, chunkX, chunkZ); // ShreddedPaper - capture the epoch before asynchronous encoding
++        final ChunkIOTask.InProgressWrite write = new ChunkIOTask.InProgressWrite(writeTask, loomEpoch);
+         final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
+             (final long keyInMap, final ChunkIOTask taskRunning) -> {
+                 if (taskRunning == null || taskRunning.failedWrite) {
+@@ -1305,26 +_,69 @@
+             RegionDataController.WriteData writeData = this.writeData;
+             this.writeData = null;
+ 
++            // ShreddedPaper start - a storage commit must pass the local epoch and the Region-scoped
++            // shared-authority check before any buffered data is handed to the RegionFile.
++            LoomWriteFence.CommitGate loomGate = null;
++            try {
++                loomGate = LoomWriteFence.beginCommit(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch);
++            } catch (final LoomEpochTable.StaleWriteException exception) {
++                LOGGER.warn("Discarding stale Loom Region write for task: " + this, exception);
++                try {
++                    if (!this.tryCompleteWrite(inProgressWrite, false)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish a stale Loom Region write for task: " + this, completionFailure);
++                }
++                return;
++            } catch (final LoomWriteFence.AuthorizationFailureException exception) {
++                LOGGER.error("Loom Region write authorization failed for task: " + this, exception);
++                try {
++                    // Keep the data in the task map, but always end the task so shutdown cannot wedge.
++                    if (!this.tryCompleteWrite(inProgressWrite, true)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish an unauthorized Loom Region write for task: " + this, completionFailure);
++                }
++                return;
++            } catch (final RuntimeException exception) {
++                // Authorization must never throw out of the I/O task or the Region can wedge.
++                LOGGER.error("Loom Region write authorization crashed for task: " + this, exception);
++                try {
++                    if (!this.tryCompleteWrite(inProgressWrite, true)) {
++                        this.scheduleWriteCompress();
++                    }
++                } catch (final RuntimeException completionFailure) {
++                    LOGGER.error("Failed to finish an unauthorized Loom Region write for task: " + this, completionFailure);
++                }
++                return;
++            }
++            // ShreddedPaper end
++
+             boolean failedWrite = false;
+ 
+             try {
+                 this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
+                 // Paper start - flush regionfiles on save
+                 if (this.world.paperConfig().chunks.flushRegionsOnSave) {
+                     final RegionFile regionFile = this.regionDataController.getCache().moonrise$getRegionFileIfLoaded(this.chunkX, this.chunkZ);
+                     if (regionFile != null) {
+                         regionFile.flush();
+                     } // else: evicted from cache, which should have called flush
+                 }
+                 // Paper end - flush regionfiles on save
++                LoomWriteFence.committed(loomGate); // ShreddedPaper - report a committed gated write
+             } catch (final Throwable thr) {
+-                failedWrite = thr instanceof IOException;
++                failedWrite = thr instanceof IOException
++                    || LoomWriteFence.isFenced(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch); // ShreddedPaper - fenced Regions must retain data on runtime failures
++                LoomWriteFence.ioFailed(loomGate); // ShreddedPaper - ordinary I/O failure, never a stale discard
+                 LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
+             }
+ 
+             if (!this.tryCompleteWrite(inProgressWrite, failedWrite)) {
+                 // fetch new data and try again
+                 this.scheduleWriteCompress();
+             }
+             return;
+         }
+@@ -1437,9 +_,11 @@
+             private final MultiThreadedQueue<BiConsumer<CompoundTag, Throwable>> callbacks = new MultiThreadedQueue<>();
+ 
+             private final PrioritisedExecutor.PrioritisedTask writeTask;
++            private final long loomEpoch; // ShreddedPaper - each queued write has its own Region epoch
+ 
+-            public InProgressWrite(final PrioritisedExecutor.PrioritisedTask writeTask) {
++            public InProgressWrite(final PrioritisedExecutor.PrioritisedTask writeTask, final long loomEpoch) {
+                 this.writeTask = writeTask;
++                this.loomEpoch = loomEpoch;
+             }
+ 
+             public boolean isComplete() {
