@@ -5,6 +5,7 @@
  import ca.spottedleaf.moonrise.common.util.WorldUtil;
  import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
 +import io.multipaper.shreddedpaper.loom.LoomEpochTable;
++import io.multipaper.shreddedpaper.loom.LoomWorldStoreProbe;
 +import io.multipaper.shreddedpaper.loom.LoomWriteFence;
  import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
  import net.minecraft.nbt.CompoundTag;
@@ -42,6 +43,8 @@
 +            try (final LoomWriteFence.CommitGuard loomGuard =
 +                         LoomWriteFence.beginCommit(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch)) {
 +                try {
++                    // ShreddedPaper - only an explicitly armed probe may durably commit before local finishWrite
++                    LoomWorldStoreProbe.commitAtBoundary(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch, writeData.input());
 +                    this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
 +                    // Paper start - flush regionfiles on save
 +                    if (this.world.paperConfig().chunks.flushRegionsOnSave) {
