@@ -407,8 +407,11 @@ public final class LoomWorldStoreRegion {
                                                         AcquiredLease acquired, LoomRegionCheckpoint.Capture capture,
                                                         long ticket, long deadlineNanos) {
         requireNoPlayers(level);
-        requireEmptyTarget(level, region);
+        Long startupDeadline = deadlineNanos == 0L ? null : Long.valueOf(deadlineNanos);
+        requireStartupDeadline(startupDeadline);
+        requireEmptyTarget(level, region, startupDeadline);
         long targetEpoch = acquired.lease().epoch();
+        requireStartupDeadline(startupDeadline);
         LoomWriteFence.armRegion(id.world(), id.x(), id.z(), targetEpoch, acquired.authorizer());
         LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, capture,
                 ticket, targetEpoch, null, deadlineNanos);
@@ -416,8 +419,14 @@ public final class LoomWorldStoreRegion {
                 || restored.loadedChunks() != LoomRegionSnapshotOperation.REGION_CHUNKS) {
             throw new IllegalStateException("Moonrise did not restore the complete Region at the exact target epoch");
         }
-        LoomRegionCheckpoint.verifyRestored(level, region, capture);
+        if (startupDeadline == null) {
+            LoomRegionCheckpoint.verifyRestored(level, region, capture);
+        } else {
+            LoomRegionCheckpoint.verifyRestored(level, region, capture, deadlineNanos);
+        }
+        requireStartupDeadline(startupDeadline);
         LoomCheckpointFixture.fromCapture(region, capture).verify(level);
+        requireStartupDeadline(startupDeadline);
         return restored;
     }
 
@@ -437,9 +446,14 @@ public final class LoomWorldStoreRegion {
     }
 
     private static void requireEmptyTarget(ServerLevel level, RegionPos region) {
+        requireEmptyTarget(level, region, null);
+    }
+
+    private static void requireEmptyTarget(ServerLevel level, RegionPos region, Long deadlineNanos) {
         ChunkHolderManager manager = chunkHolderManager(level);
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
+                requireStartupDeadline(deadlineNanos);
                 NewChunkHolder holder = manager.getChunkHolder(x, z);
                 if (level.getChunkSource().getChunkAtIfCachedImmediately(x, z) != null
                         || holder != null && (holder.getCurrentChunk() != null
@@ -461,7 +475,14 @@ public final class LoomWorldStoreRegion {
                                 + " file at chunk " + x + "," + z, exception);
                     }
                 }
+                requireStartupDeadline(deadlineNanos);
             }
+        }
+    }
+
+    private static void requireStartupDeadline(Long deadlineNanos) {
+        if (deadlineNanos != null && deadlineNanos - System.nanoTime() <= 0L) {
+            throw new IllegalStateException("WorldStore startup restore deadline exceeded");
         }
     }
 

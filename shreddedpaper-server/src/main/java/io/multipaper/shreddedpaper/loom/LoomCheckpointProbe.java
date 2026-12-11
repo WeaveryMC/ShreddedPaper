@@ -295,11 +295,16 @@ public final class LoomCheckpointProbe {
             completeOffRegion(result, value.get(), actionFailure);
         });
         try {
-            CompletableFuture.runAsync(() -> {
-                if (state.compareAndSet(queued, expired)) {
-                    result.completeExceptionally(new IllegalStateException("Region action admission deadline exceeded"));
-                }
-            }, CompletableFuture.delayedExecutor(remaining, TimeUnit.NANOSECONDS));
+            long timerRemaining = deadlineNanos - System.nanoTime();
+            if (timerRemaining <= 0L && state.compareAndSet(queued, expired)) {
+                result.completeExceptionally(new IllegalStateException("Region action admission deadline exceeded"));
+            } else if (timerRemaining > 0L) {
+                CompletableFuture.runAsync(() -> {
+                    if (state.compareAndSet(queued, expired)) {
+                        result.completeExceptionally(new IllegalStateException("Region action admission deadline exceeded"));
+                    }
+                }, CompletableFuture.delayedExecutor(timerRemaining, TimeUnit.NANOSECONDS));
+            }
         } catch (Throwable rejection) {
             if (state.compareAndSet(queued, expired)) {
                 result.completeExceptionally(rejection);

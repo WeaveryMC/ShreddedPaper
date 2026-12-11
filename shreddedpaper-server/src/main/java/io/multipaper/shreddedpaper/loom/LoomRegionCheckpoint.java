@@ -87,8 +87,17 @@ public final class LoomRegionCheckpoint {
     }
 
     public static void verifyRestored(ServerLevel level, RegionPos region, Capture expected) {
+        verifyRestored(level, region, expected, null);
+    }
+
+    static void verifyRestored(ServerLevel level, RegionPos region, Capture expected, long deadlineNanos) {
+        verifyRestored(level, region, expected, Long.valueOf(deadlineNanos));
+    }
+
+    private static void verifyRestored(ServerLevel level, RegionPos region, Capture expected, Long deadlineNanos) {
         CompoundTag chunks = expected.data().getCompound("Chunks").orElseThrow();
         for (String key : chunks.keySet()) {
+            requireRemaining(deadlineNanos);
             long packed = Long.parseLong(key);
             int x = ChunkPos.getX(packed);
             int z = ChunkPos.getZ(packed);
@@ -120,6 +129,13 @@ public final class LoomRegionCheckpoint {
                                 actualPoi == null ? new CompoundTag() : actualPoi, ""));
                 throw new IllegalStateException("restored POI NBT differs at " + x + "," + z);
             }
+            requireRemaining(deadlineNanos);
+        }
+    }
+
+    private static void requireRemaining(Long deadlineNanos) {
+        if (deadlineNanos != null && deadlineNanos - System.nanoTime() <= 0L) {
+            throw new IllegalStateException("WorldStore startup restore deadline exceeded");
         }
     }
 

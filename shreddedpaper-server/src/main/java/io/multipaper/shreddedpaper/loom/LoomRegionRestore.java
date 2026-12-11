@@ -54,7 +54,7 @@ public final class LoomRegionRestore {
     /** A positive startup deadline is absolute; zero retains the explicit restore's legacy bounds. */
     static Result restore(ServerLevel level, RegionPos region, LoomRegionCheckpoint.Capture checkpoint,
                           long probeTicket, long targetEpoch, Runnable afterProbeGateRelease, long deadlineNanos) {
-        if (deadlineNanos > 0L) {
+        if (deadlineNanos != 0L) {
             requireRemaining(deadlineNanos);
         }
         TickThread.ensureTickThread("Loom checkpoint restore must run on a tick thread");
@@ -130,7 +130,7 @@ public final class LoomRegionRestore {
 
         CompoundTag chunks = root.getCompound("Chunks").orElseThrow();
         for (String key : chunks.keySet()) {
-            if (deadlineNanos > 0L) {
+            if (deadlineNanos != 0L) {
                 requireRemaining(deadlineNanos);
             }
             long packed = Long.parseLong(key);
@@ -153,7 +153,7 @@ public final class LoomRegionRestore {
         } catch (IOException exception) {
             throw new IllegalStateException("cannot flush restored Region storage", exception);
         }
-        if (deadlineNanos > 0L) {
+        if (deadlineNanos != 0L) {
             requireRemaining(deadlineNanos);
         }
 
@@ -161,7 +161,7 @@ public final class LoomRegionRestore {
         int loaded = 0;
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
-                if (deadlineNanos > 0L) {
+                if (deadlineNanos != 0L) {
                     requireRemaining(deadlineNanos);
                 }
                 ChunkAccess chunk = level.getChunkSource().getChunk(x, z, ChunkStatus.FULL, true);
@@ -173,7 +173,7 @@ public final class LoomRegionRestore {
             }
         }
         manager.processTicketUpdates();
-        if (deadlineNanos > 0L) {
+        if (deadlineNanos != 0L) {
             requireRemaining(deadlineNanos);
         }
         return new Result(newEpoch, loaded);
@@ -249,7 +249,7 @@ public final class LoomRegionRestore {
     }
 
     private static void drain(ServerLevel level, long startupDeadlineNanos) {
-        if (startupDeadlineNanos > 0L) {
+        if (startupDeadlineNanos != 0L) {
             requireRemaining(startupDeadlineNanos);
         }
         ChunkSystemServerLevel chunkLevel = (ChunkSystemServerLevel) level;
@@ -267,13 +267,13 @@ public final class LoomRegionRestore {
         } catch (IOException exception) {
             throw new IllegalStateException("cannot flush Moonrise storage", exception);
         }
-        if (startupDeadlineNanos > 0L) {
+        if (startupDeadlineNanos != 0L) {
             requireRemaining(startupDeadlineNanos);
         }
     }
 
     private static long deadline(long startupDeadlineNanos) {
-        return startupDeadlineNanos > 0L ? startupDeadlineNanos : System.nanoTime() + DRAIN_TIMEOUT_NANOS;
+        return startupDeadlineNanos != 0L ? startupDeadlineNanos : System.nanoTime() + DRAIN_TIMEOUT_NANOS;
     }
 
     private static void requireRemaining(long deadlineNanos) {

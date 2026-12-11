@@ -53,7 +53,7 @@ final class LoomPersistedRegionReader {
         if (!regularFileExists(regionPath)) {
             return null;
         }
-        try (FileChannel file = FileChannel.open(regionPath, StandardOpenOption.READ)) {
+        try (FileChannel file = FileChannel.open(regionPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             int index = (chunkX & 31) + (chunkZ & 31) * 32;
             ByteBuffer location = ByteBuffer.allocate(4);
             readFully(file, location, index * 4L);
@@ -93,7 +93,7 @@ final class LoomPersistedRegionReader {
                 if (size <= 0L || size > MAX_READ_BYTES) {
                     throw new IOException("invalid external Anvil chunk size for " + chunkX + "," + chunkZ);
                 }
-                try (InputStream input = Files.newInputStream(externalPath)) {
+                try (InputStream input = Files.newInputStream(externalPath, LinkOption.NOFOLLOW_LINKS)) {
                     return readNbt(version, input.readNBytes((int) size + 1), chunkX, chunkZ);
                 }
             }
