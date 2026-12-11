@@ -123,6 +123,35 @@ public final class LoomRegionCheckpoint {
         }
     }
 
+    /**
+     * Strict startup comparison for persisted NBT. Unlike loaded-chunk verification, this retains
+     * block entities and compares complete entity data; only established time/light normalization
+     * is applied. No loader, fixture mutator or storage writer is involved.
+     */
+    static void verifyPersisted(int chunkX, int chunkZ, CompoundTag expectedEntry,
+                                CompoundTag actualChunk, CompoundTag actualEntities, CompoundTag actualPoi) {
+        if (actualChunk == null) {
+            throw new IllegalStateException("persisted chunk is missing at " + chunkX + "," + chunkZ);
+        }
+        CompoundTag expectedChunk = expectedEntry.getCompound("Chunk").orElseThrow();
+        logLightDifference(chunkX, chunkZ, expectedChunk, actualChunk);
+        CompoundTag stableExpected = stableChunkNbt(expectedChunk, true);
+        CompoundTag stableActual = stableChunkNbt(actualChunk, true);
+        if (!stableExpected.equals(stableActual)) {
+            LOGGER.warn("LOOM_CHECKPOINT_CHUNK_DIFFERENCE chunk={},{} difference={}", chunkX, chunkZ,
+                    firstDifference(stableExpected, stableActual, ""));
+            throw new IllegalStateException("persisted chunk NBT differs at " + chunkX + "," + chunkZ);
+        }
+        CompoundTag expectedEntities = expectedEntry.getCompound("Entities").orElse(null);
+        if (!java.util.Objects.equals(expectedEntities, actualEntities)) {
+            throw new IllegalStateException("persisted entity NBT differs at " + chunkX + "," + chunkZ);
+        }
+        CompoundTag expectedPoi = expectedEntry.getCompound("POI").orElse(null);
+        if (!java.util.Objects.equals(expectedPoi, actualPoi)) {
+            throw new IllegalStateException("persisted POI NBT differs at " + chunkX + "," + chunkZ);
+        }
+    }
+
     private static String firstDifference(Tag expected, Tag actual, String path) {
         if (java.util.Objects.equals(expected, actual)) {
             return "none";
@@ -176,12 +205,18 @@ public final class LoomRegionCheckpoint {
     }
 
     private static CompoundTag stableChunkNbt(CompoundTag chunk) {
+        return stableChunkNbt(chunk, false);
+    }
+
+    private static CompoundTag stableChunkNbt(CompoundTag chunk, boolean preserveBlockEntities) {
         CompoundTag stable = chunk.copy();
         stable.remove("LastUpdate");
         stable.remove("InhabitedTime");
-        // Block entities can update their configuration while loading or ticking.
-        // The controlled fixture verifies the chest and its contents explicitly.
-        stable.remove("block_entities");
+        if (!preserveBlockEntities) {
+            // Loaded block entities can update while ticking. The explicit fixture verifies its
+            // chest separately; startup's persisted comparison deliberately keeps this list strict.
+            stable.remove("block_entities");
+        }
         stable.put("sections", stableSections(chunk.getListOrEmpty("sections")));
         return stable;
     }

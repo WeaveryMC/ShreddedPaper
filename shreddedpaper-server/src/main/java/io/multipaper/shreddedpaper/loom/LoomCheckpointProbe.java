@@ -27,6 +27,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** Console-only experiment. Captures and restores only an isolated, probe-owned Region. */
@@ -242,6 +244,66 @@ public final class LoomCheckpointProbe {
             });
         } catch (Throwable throwable) {
             completeOffRegion(result, null, throwable);
+        }
+        return result;
+    }
+
+    /**
+     * Deadline-aware startup scheduling. Only a still-queued action may time out. Once admitted,
+     * the action owns all cancellation decisions and the result waits for the scheduler's own
+     * completion (after lock release). An expired queued callback later runs as a no-op.
+     */
+    static <T> CompletableFuture<T> scheduleCall(ServerLevel level, RegionPos region, long deadlineNanos,
+                                                 Supplier<T> action) {
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0L) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Region action admission deadline exceeded"));
+        }
+        final int queued = 0;
+        final int started = 1;
+        final int expired = 2;
+        AtomicInteger state = new AtomicInteger(queued);
+        AtomicReference<T> value = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CompletableFuture<T> result = new CompletableFuture<>();
+        final CompletableFuture<Void> scheduled;
+        try {
+            scheduled = level.chunkScheduler.schedule(region, () -> {
+                if (!state.compareAndSet(queued, started)) {
+                    return;
+                }
+                try {
+                    if (deadlineNanos - System.nanoTime() <= 0L) {
+                        throw new IllegalStateException("Region action admission deadline exceeded");
+                    }
+                    value.set(action.get());
+                } catch (Throwable throwable) {
+                    failure.set(throwable);
+                }
+            });
+        } catch (Throwable throwable) {
+            return CompletableFuture.failedFuture(throwable);
+        }
+        scheduled.whenComplete((ignored, schedulerFailure) -> {
+            Throwable actionFailure = failure.get();
+            if (schedulerFailure != null) {
+                if (actionFailure != null) {
+                    schedulerFailure.addSuppressed(actionFailure);
+                }
+                actionFailure = schedulerFailure;
+            }
+            completeOffRegion(result, value.get(), actionFailure);
+        });
+        try {
+            CompletableFuture.runAsync(() -> {
+                if (state.compareAndSet(queued, expired)) {
+                    result.completeExceptionally(new IllegalStateException("Region action admission deadline exceeded"));
+                }
+            }, CompletableFuture.delayedExecutor(remaining, TimeUnit.NANOSECONDS));
+        } catch (Throwable rejection) {
+            if (state.compareAndSet(queued, expired)) {
+                result.completeExceptionally(rejection);
+            }
         }
         return result;
     }

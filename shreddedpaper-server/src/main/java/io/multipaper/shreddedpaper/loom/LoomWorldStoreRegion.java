@@ -40,7 +40,7 @@ public final class LoomWorldStoreRegion {
     private static final Map<LoomRegionSnapshotOperation.Key, CompletableFuture<SaveResult>> SAVE_RESULTS = new HashMap<>();
     private static final Map<RegionId, LoomRegionSnapshotOperation.Key> ACTIVE_SAVES = new HashMap<>();
     private static final Map<RegionId, CompletableFuture<SaveResult>> ACTIVE_ADMISSIONS = new HashMap<>();
-    private static final Map<RegionId, CompletableFuture<RestoreResult>> ACTIVE_RESTORES = new HashMap<>();
+    private static final Map<RegionId, CompletableFuture<?>> ACTIVE_RESTORES = new HashMap<>();
     private static final Map<RegionId, Version> APPLIED = new ConcurrentHashMap<>();
 
     private LoomWorldStoreRegion() {
@@ -240,6 +240,47 @@ public final class LoomWorldStoreRegion {
         return acquired;
     }
 
+    /**
+     * Recovers one startup target under the caller's shared monotonic deadline. The returned future
+     * completes only after every admitted local operation, ticket and fence has been cleaned up.
+     */
+    static CompletableFuture<String> restoreOnStartup(ServerLevel level, RegionPos region, long deadlineNanos) {
+        String validation = validate(level, region, UUID.randomUUID(), 0L);
+        if (validation != null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(validation));
+        }
+        RegionId id = regionId(level, region);
+        final CompletableFuture<String> result = new CompletableFuture<>();
+        synchronized (SAVE_LOCK) {
+            if (ACTIVE_RESTORES.containsKey(id) || ACTIVE_SAVES.containsKey(id) || ACTIVE_ADMISSIONS.containsKey(id)) {
+                return CompletableFuture.failedFuture(new IllegalStateException(
+                        "another Region snapshot operation is already active for " + id));
+            }
+            ACTIVE_RESTORES.put(id, result);
+        }
+
+        CompletableFuture<LoomWorldStoreStartupRestore.StartupOutcome> execution;
+        try {
+            execution = LoomWorldStoreStartupRestore.execute(level, region, id, deadlineNanos);
+        } catch (Throwable throwable) {
+            execution = CompletableFuture.failedFuture(throwable);
+        }
+        execution.whenComplete((outcome, failure) -> {
+            synchronized (SAVE_LOCK) {
+                ACTIVE_RESTORES.remove(id, result);
+            }
+            if (failure == null) {
+                if (outcome.version() != null) {
+                    APPLIED.put(id, outcome.version());
+                }
+                result.complete(outcome.logRecord());
+            } else {
+                result.completeExceptionally(failure);
+            }
+        });
+        return result;
+    }
+
     public static CompletableFuture<String> restoreRegion(ServerLevel level, RegionPos region) {
         return restore(level, region).thenApply(RestoreResult::commandString);
     }
@@ -354,20 +395,30 @@ public final class LoomWorldStoreRegion {
 
     private static RestoreResult materializeRestored(ServerLevel level, RegionPos region, RegionId id,
                                                      LoadedSnapshot snapshot, long ticket) {
+        LoomRegionRestore.Result restored = materializeSnapshot(level, region, id, snapshot.acquired(),
+                snapshot.capture(), ticket, 0L);
+        APPLIED.put(id, snapshot.version());
+        return new RestoreResult(id, snapshot.acquired().lease().epoch(), snapshot.version(),
+                restored.loadedChunks(), true);
+    }
+
+    /** Zero deadline retains the explicit command's independent drain timeouts. */
+    static LoomRegionRestore.Result materializeSnapshot(ServerLevel level, RegionPos region, RegionId id,
+                                                        AcquiredLease acquired, LoomRegionCheckpoint.Capture capture,
+                                                        long ticket, long deadlineNanos) {
         requireNoPlayers(level);
         requireEmptyTarget(level, region);
-        long targetEpoch = snapshot.acquired().lease().epoch();
-        LoomWriteFence.armRegion(id.world(), id.x(), id.z(), targetEpoch, snapshot.acquired().authorizer());
-        LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, snapshot.capture(),
-                ticket, targetEpoch, null);
+        long targetEpoch = acquired.lease().epoch();
+        LoomWriteFence.armRegion(id.world(), id.x(), id.z(), targetEpoch, acquired.authorizer());
+        LoomRegionRestore.Result restored = LoomRegionRestore.restore(level, region, capture,
+                ticket, targetEpoch, null, deadlineNanos);
         if (restored.epoch() != targetEpoch
                 || restored.loadedChunks() != LoomRegionSnapshotOperation.REGION_CHUNKS) {
             throw new IllegalStateException("Moonrise did not restore the complete Region at the exact target epoch");
         }
-        LoomRegionCheckpoint.verifyRestored(level, region, snapshot.capture());
-        LoomCheckpointFixture.fromCapture(region, snapshot.capture()).verify(level);
-        APPLIED.put(id, snapshot.version());
-        return new RestoreResult(id, targetEpoch, snapshot.version(), restored.loadedChunks(), true);
+        LoomRegionCheckpoint.verifyRestored(level, region, capture);
+        LoomCheckpointFixture.fromCapture(region, capture).verify(level);
+        return restored;
     }
 
     /** Same-version restore deliberately performs no arm, scheduleSave, restore or journal commit. */
@@ -463,9 +514,9 @@ public final class LoomWorldStoreRegion {
         });
     }
 
-    private static <T> CompletableFuture<T> cleanup(CompletableFuture<T> execution, ServerLevel level, RegionPos region,
-                                                    long ticket, AtomicBoolean ticketHeld,
-                                                    AtomicReference<AcquiredLease> acquiredReference) {
+    static <T> CompletableFuture<T> cleanup(CompletableFuture<T> execution, ServerLevel level, RegionPos region,
+                                            long ticket, AtomicBoolean ticketHeld,
+                                            AtomicReference<AcquiredLease> acquiredReference) {
         return execution.handle((value, failure) -> {
             CompletableFuture<Void> release = ticketHeld.get()
                     ? LoomCheckpointProbe.release(level, region, ticket)
@@ -719,8 +770,8 @@ public final class LoomWorldStoreRegion {
     private record StaleProbe(byte[] payload, long sequence) {
     }
 
-    private record AcquiredLease(RegionControlClient control, Lease lease,
-                                 LoomWriteFence.CommitAuthorizer authorizer) {
+    record AcquiredLease(RegionControlClient control, Lease lease,
+                         LoomWriteFence.CommitAuthorizer authorizer) {
     }
 
     private record LoadedSnapshot(AcquiredLease acquired, LoomRegionCheckpoint.Capture capture, Version version) {
