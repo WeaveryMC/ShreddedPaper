@@ -58,13 +58,16 @@ LEVEL_SEED = "848269240"
 
 COMMITTED = re.compile(
     r"LOOM_WORLDSTORE_COMMITTED epoch=(\d+) sequence=(\d+) fixture=(\w+)\b"
-    r".*?\boperation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r" world=minecraft:overworld\b.*?\boperation=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b")
 RESTORED = re.compile(
     r"LOOM_WORLDSTORE_REGION_RESTORED epoch=(\d+) writtenEpoch=(\d+) sequence=(\d+) "
     r"chunks=(\d+) reused=([A-Za-z0-9_-]+)")
 STATUS = re.compile(r"LOOM_WORLDSTORE_STATUS sequence=(\d+) epoch=(\d+) writer=(\S+)")
-STALE = re.compile(r"LOOM_WORLDSTORE_STALE_REJECTED epoch=(\d+) status=([^,\s]+)")
+STALE = re.compile(r"LOOM_WORLDSTORE_STALE_REJECTED epoch=(\d+)\b.*?\bstatus=([^,\s]+)")
+AUTO_SAVE_PAUSED = re.compile(r"LOOM_WORLDSTORE_AUTO_SAVE_PAUSED\b")
+AUTO_SAVE_RESUMED = re.compile(r"LOOM_WORLDSTORE_AUTO_SAVE_RESUMED\b")
+AUTO_SAVE_STOPPED = re.compile(r"LOOM_WORLDSTORE_AUTO_SAVE_STOPPED\b")
 FAILURE = re.compile(r"LOOM_WORLDSTORE_[A-Z_]*FAILED")
 TRANSIENT = re.compile(
     r"UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|Unavailable|DeadlineExceeded|"
@@ -78,7 +81,7 @@ CORRUPTION = re.compile(
 def receipt(match):
     epoch, sequence, fixture, operation = (
         int(match.group(1)), int(match.group(2)), match.group(3).lower(), match.group(4).lower())
-    if fixture not in ("stone", "gold"):
+    if fixture not in ("checkpoint", "stone", "gold"):
         raise RuntimeError(f"unexpected WorldStore fixture in log: {fixture}")
     return epoch, sequence, fixture, operation
 
@@ -192,12 +195,15 @@ def region_file(directory):
     chunk_z = REGION_Z * REGION_SIZE
     file_x = chunk_x >> 5
     file_z = chunk_z >> 5
+    # Audit only Overworld CHUNK_DATA. Entity/POI stores and other dimensions use
+    # the same filename but have independent Region sequences and semantics.
     world = directory / "world"
     if not world.exists():
         return None
-    paths = list(world.rglob(f"r.{file_x}.{file_z}.mca"))
+    paths = [path for path in world.rglob(f"r.{file_x}.{file_z}.mca")
+             if path.parent.name == "region" and "DIM-1" not in path.parts and "DIM1" not in path.parts]
     if len(paths) > 1:
-        raise RuntimeError(f"multiple Region files in {world}: {paths}")
+        raise RuntimeError(f"multiple Overworld chunk Region files in {world}: {paths}")
     return paths[0] if paths else None
 
 
@@ -425,6 +431,10 @@ def run(args, root, children):
 
         b, b_directory = server("node-b", "node-b", address_b, AUTO_SAVE_MILLIS_B,
                                 "node-b-minecraft.log")
+        # Keep the scheduler from advancing v1 between the two restores and the
+        # stale-owner check. pause() waits for any already admitted attempt.
+        send_message(b, f"{COMMAND} pause-region-auto-save", AUTO_SAVE_PAUSED, 60,
+                     tolerate_failures=True)
         if region_file(b_directory) is not None:
             raise RuntimeError("B has the test Region file before the restore")
         # The Java restore emits REGION_RESTORED only after verifying the
@@ -473,6 +483,9 @@ def run(args, root, children):
         print(f"A stale epoch rejected: epoch={stale_epoch} status={stale_status}; "
               f"sequence stayed {after_stale[0]}", flush=True)
 
+        # Only now may B's fixed-delay scheduler capture the restored state as v2.
+        send_message(b, f"{COMMAND} resume-region-auto-save", AUTO_SAVE_RESUMED, 30)
+
         # A is no longer needed; closing it also prevents its automatic timer
         # from firing again during the second recovery.
         a.close()
@@ -484,13 +497,16 @@ def run(args, root, children):
             raise RuntimeError(
                 "B's automatic save was not version 2 at epoch 2: "
                 f"epoch={epoch_b_auto} sequence={sequence_b_auto}")
+        # Freeze the scheduler before auditing; otherwise a healthy next periodic
+        # cycle could legitimately allocate sequence 3 while status is being read.
+        send_message(b, f"{COMMAND} stop-region-auto-save", AUTO_SAVE_STOPPED, 30)
         status_b = region_status(b)
         if status_b != (2, 2, "node-b"):
             raise RuntimeError(f"unexpected B Region status after its automatic save: {status_b}")
         print(f"B auto-saved v2: epoch={epoch_b_auto} sequence={sequence_b_auto} "
               f"fixture={fixture_b_auto} operation={operation_b_auto}", flush=True)
-        # Kill first; inspecting the Region file after the crash keeps the
-        # one-second automatic interval from allocating a third sequence.
+        # Auto-save admissions are stopped, so no later periodic operation can
+        # allocate a third sequence while the crashed Region file is inspected.
         b.crash()
         assert_region_file(b_directory)
         b_receipts = all_receipts(b)
@@ -498,12 +514,11 @@ def run(args, root, children):
             raise RuntimeError(f"B allocated an unexpected sequence before the crash: {b_receipts}")
         print("B was killed after version 2; no extra B sequence was allocated", flush=True)
 
-        # A fresh JVM starts with an empty world while B's lease is still live,
-        # so any early automatic attempt is refused. It restores version 2 only
-        # after the drained lease permits epoch 3.
+        # A fresh JVM starts with an empty world and automatic saving disabled.
+        # It restores version 2 only after the drained lease permits epoch 3.
         drained_by = time.monotonic() + LEASE_SECONDS + 0.5
         fresh, fresh_directory = server("node-a-recovery", "node-a", address_a,
-                                        AUTO_SAVE_MILLIS_A, "node-a-recovery-minecraft.log")
+                                        0, "node-a-recovery-minecraft.log")
         if region_file(fresh_directory) is not None:
             raise RuntimeError("the recovery JVM has the test Region file before the restore")
         time.sleep(max(0.0, drained_by - time.monotonic()))
@@ -610,7 +625,7 @@ def main():
             for child in children:
                 with child.log.open(errors="replace") as log:
                     print(f"--- {child.log.name} ---", flush=True)
-                    print("".join(deque(log, maxlen=40)), flush=True)
+                    print("".join(deque(log, maxlen=200)), flush=True)
             raise
         if any(child.process.poll() is None for child in children):
             raise RuntimeError("a disposable process was not reaped")

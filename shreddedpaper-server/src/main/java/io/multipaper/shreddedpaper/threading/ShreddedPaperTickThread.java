@@ -54,6 +54,17 @@ public class ShreddedPaperTickThread extends TickThread {
         if (runtime != null) {
             runtime.stopAdmissions();
         }
+        io.multipaper.shreddedpaper.loom.LoomWorldStoreAutoSave autoSave =
+                io.multipaper.shreddedpaper.loom.LoomWorldStoreAutoSave.get();
+        if (autoSave != null) {
+            // Wait before stopping the tick executor: an admitted capture releases its chunk
+            // tickets on that executor, and no new snapshot may follow the server's final save.
+            try {
+                autoSave.close();
+            } catch (Throwable throwable) {
+                LOGGER.warn("Failed to finish Loom Region auto-save during shutdown", throwable);
+            }
+        }
         executor.shutdown();
         try {
             executor.awaitTermination(5, TimeUnit.SECONDS);
@@ -71,13 +82,26 @@ public class ShreddedPaperTickThread extends TickThread {
     /** Called by MinecraftServer after the final save and Moonrise RegionFile I/O flush. */
     public static void closeLoom() {
         Throwable failure = null;
+        try {
+            io.multipaper.shreddedpaper.loom.LoomWorldStoreAutoSave autoSave =
+                    io.multipaper.shreddedpaper.loom.LoomWorldStoreAutoSave.get();
+            if (autoSave != null) {
+                autoSave.close();
+            }
+        } catch (Throwable throwable) {
+            failure = throwable;
+        }
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
         try {
             if (runtime != null) {
                 runtime.close();
             }
         } catch (Throwable throwable) {
-            failure = throwable;
+            if (failure == null) {
+                failure = throwable;
+            } else {
+                failure.addSuppressed(throwable);
+            }
         }
         try {
             io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();

@@ -1,0 +1,149 @@
+# Loom Region tick 控制原型
+
+[English](LOOM_INTEGRATION.md) | **简体中文**
+
+Loom 是一个实验性的分布式 Minecraft 服务端项目。这里的集成与 Fabric Loom Gradle 插件无关。
+
+`shreddedpaper.yml` 中可选的 `loom` 配置用于连接本机 Loom sidecar，默认关闭。
+
+## 已实现范围
+
+- 在 tick 线程之外获取并续租完整 3×3 Region tick 足迹，不发布只完成一部分的足迹。
+- 通过 `loom.owned-regions` 限制分配的 Region 中心；所有权失败按 Region 隔离，不使全局区块系统崩溃。
+- 原子安装每个 Region 的共享 authorizer 和 epoch，使用 close generation 与 authorizer 所有者身份拒绝过期重装和越权清理。
+- 在真实 `_tickRegion` 前再次校验锁定的 Region 集合，固定本次 tick 写入的 epoch，并在成功完成前重新校验。异步 tick 后的 track/flush 后续工作恢复 ShreddedPaperTickThread worker 亲和性。
+- 在真实 Moonrise commit 与 `finishWrite` 边界执行 fencing；没有 authorizer 的正 epoch、已关闭 fence 和足迹外写入全部失败关闭。
+- 最终保存前停止新 tick/探针和 tick 执行器，但最终 Moonrise RegionFile I/O flush 后才关闭 Loom 客户端与 fence。
+- 支持 `minecraft:overworld` 等带命名空间的 world ID，存储路径转义命名空间分隔符。
+- 提供默认关闭、仅控制台可用的 `loom-tick-probe`，用于隔离 tick 集成测试。
+
+先从固定的 Loom 协议仓库启动开发 sidecar，再配置 `loom.enabled` 和匹配的 `loom.node-id`。sidecar 必须使用 loopback gRPC。
+
+## 隔离 Region checkpoint 探针
+
+独立的 `loom.checkpoint-probe-enabled` 默认关闭。它只在不启用 tick guard 的情况下启用控制台 checkpoint 实验，不要求 sidecar，只能用于无玩家的一次性世界。
+
+`/loom-checkpoint-probe restore <region-x> <region-z>` 加载完整 8×8 Region，捕获区块/方块实体、实体切片和 POI NBT，写入带版本和 SHA-256 的 checkpoint；修改确定的箱子、命名实体和 POI fixture，再通过真实 Moonrise unload、有序保存和 reload 生命周期恢复。探针还注入一笔旧 epoch 写入并要求在 Region 前进后被丢弃。其显式 local-probe authorizer 不能替代普通运行时 tick admission 或共享/已关闭 fence。
+
+独立运行命令为 `scripts/test-checkpoint-probe.sh /path/to/shreddedpaper-paperclip.jar /path/to/java`。它创建临时服务端目录，等待有界启动与探针结果，并在退出时停止进程、删除文件。
+
+该实验不在 JVM 间传输数据，不恢复玩家或插件状态，不提供共享 world-store commit fence，也不证明自动 failover。区块比较排除正常 tick 会改变的 `LastUpdate` 和 `InhabitedTime`。Starlight 光照数组、状态和纯光照 section 会被规范化，因为相邻区块与加载顺序可能重算它们；`Heightmaps`、方块状态、生物群系、结构和其他非光照字段仍严格比较。动态方块实体配置通过受控箱子 fixture 校验；实体比较类型/UUID 身份集合，命名实体 fixture 另外校验详细状态。
+
+## 有序双 JVM checkpoint 交接
+
+默认关闭的 `loom.migration-probe-enabled` 启用仅控制台的双 JVM 有序交接实验。它需要无玩家的一次性世界、一个共享 coordinator、两个使用独立 checkpoint 目录的 sidecar，以及 loopback JVM-to-sidecar gRPC。sidecar 通过认证的 `/loom/checkpoint/0.2.0` libp2p stream 交换 checkpoint，coordinator 只保存元数据。两个一次性世界使用相同固定种子，因为这一 Region 切片不迁移 level 元数据；结构 NBT 仍严格比较，不以“种子相关”为理由忽略。
+
+`loom-migration-probe prepare` 捕获源 epoch checkpoint，排空 Moonrise，准备下一权威 epoch，导出 checkpoint，并注入带唯一标记的旧 epoch 写入。只有真实 commit 边界返回 `STALE_DISCARDED` 且 Region 文件没有该标记时，准备才成功。`accept` 使用权威 join 计划，等待 drain 截止时间和安全余量，激活目标，并在恢复期间续租。目标校验区块、实体、POI 和 fixture，随后在 Region 线程外再次续租；只有真实新 epoch 写入返回 `COMMITTED` 且磁盘标记唯一可读，才发送绑定校验和的恢复回执。`complete` 携带 checkpoint ID，源 sidecar 必须看到匹配的持久化目标回执才转发完成。
+
+commit 授权只覆盖迁移 Region。旧 epoch/非 owner 写入按 stale 丢弃。租约到期、coordinator 中断、身份错误、畸形响应等非 stale 授权失败保留写入并报告失败，不删除当前数据，也不卡死 Moonrise I/O。未注册的普通 Region 不发起授权 RPC。源端失败或完成后仍受 fencing，清理不会偷偷恢复 local-only 写入。
+
+一次性运行脚本：
+
+```bash
+scripts/test-migration-probe.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+scripts/test-migration-probe.sh --corrupt-checkpoint /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+普通模式还检查过早完成、源端真实 stale commit、完成后的目标所有权，以及 coordinator 停止后没有磁盘标记的 `AUTHORIZATION_FAILED`。中断断言不接受自然租约到期作为证据。损坏模式要求目标恢复与源端完成都失败且不产生恢复回执，随后源端旧写入必须被 stale-discard 且不落盘。这些只是 loopback、一次性世界集成检查，不是公网或生产证据。
+
+## 在线不相交 Region tick 原型
+
+`loom.owned-regions` 是可选的 `x,z` Region 中心列表，应用于所有维度。一次性在线脚本把 Region `100,100` 分给节点 A、`104,100` 分给节点 B；它们的 3×3 锁足迹和 Moonrise `.mca` 文件不相交。之后允许 A 尝试 `104,100`，证明共享权威在区块加载或 tick-start 回调前拒绝重叠获取。
+
+`loom-tick-probe <region-x> <region-z> [iterations [run-id]]` 只在完整租约足迹和本地写 fence 就绪后启动，并在 Level 执行器上加载真实区块。开始/完成记录包含 run ID、owner、epoch、租约到期时间、单调时钟和墙钟时间。脚本还验证续租、未分配 Region 隔离、sidecar/coordinator 中断，以及失败后不得落盘的标记 Moonrise 写入。
+
+为得到确定的并发证据，脚本只在临时测试环境设置 `LOOM_TICK_PROBE_BARRIER_DIR`、`LOOM_TICK_PROBE_BARRIER_RUN=baseline` 和 `LOOM_TICK_PROBE_BARRIER_PARTIES=2`。两个 JVM 都写入 admission 后到达记录，才继续 baseline tick。这是证明受保护区间重叠的测试 rendezvous，不是性能基准或生产 barrier。
+
+运行命令：
+
+```bash
+scripts/test-online-region-ticks.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+## WorldStore 单区块日志试验
+
+显式启用的 `loom.world-store-probe-enabled` 只能用于 8×8 Region 的空一次性服务端。它把显式选中的一笔 `CHUNK_DATA` 保存发送给共享主存储，并要求收到持久化回执后才完成该探针写入。目标在自己的租约下读取最新版本并通过 Moonrise 物化区块。普通保存不会被重定向，日志恢复也不依赖源 worker 的 Region 文件。
+
+运行隔离崩溃测试：
+
+```bash
+python3 -I scripts/test_worldstore_probe.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+脚本使用带独立 `--world-store` 目录的共享 Region 权威，检查两个 fixture 版本，强制停止源 JVM 和主存储，重启主存储，再在第二个一次性世界检查最新版本。单区块试验不包含实体、POI 或整区恢复。保存与重试契约见 Loom ADR 0010。
+
+## 完整 Region 快照试验
+
+同一个隔离 WorldStore 探针可以把完整 8×8 Region 保存为一份不可变 `moonrise-region-checkpoint-v1` payload。清单与全部 64 个区块/实体/POI 条目共享一次 journal 提交和一个 Region 序号，不是 192 次独立写入。快照前序形成独立链，提交序号仍与单区块 journal 共享。payload 上限为 64 MiB。
+
+只能在一次性探针配置中设置 `loom.world-store-auto-save-interval-millis` 和 `loom.world-store-auto-save-regions: ["100,100"]`，两项默认都禁用。Region 列表与 `owned-regions` 一样应用于所有维度，但每个维度有独立的 world/epoch/sequence 状态。每个任务采用固定延迟，不与自身重叠。捕获和 POI 加载在 Region 调度锁内进行，checkpoint 编码和存储 RPC 在锁外进行。新 operation 必须先证明本地物化基线就是远端最新快照；空目标或旧目标必须先恢复，不能覆盖该快照。失败 operation 保留原 epoch、前序和原始字节。
+
+首次恢复要求精确的下一权威 epoch 和空目标，并经过真实 Moonrise unload/save/flush/reload 生命周期。重复同一版本只做校验，不追加 journal；不同版本不能覆盖已物化目标。受控写入 drain 后，操作只移除自己安装的 armed authorizer，并把 Region 恢复为普通未 fencing 写入。所有权丢失仍必须 close，而不是 disarm。
+
+控制台命令包括 `save-region`、`restore-region`、`region-status` 和仅用于负向测试的 `stale-region`。显式重试已完成保存时，通过 RPC 重放相同 operation ID、前序和原始 payload，并要求返回原回执。`pause-region-auto-save`、`resume-region-auto-save` 和 `stop-region-auto-save` 是确定性测试控制，不是生产管理 API。
+
+使用 Java 25 或更新版本运行两次恢复验收：
+
+```bash
+python3 -I scripts/test_worldstore_region.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+这是周期 checkpoint 恢复，不是连续 WAL、普通 `save-all` 拦截、玩家/插件状态迁移、跨 Region 一致性、自动 failover 或零 RPO/RTO。journal、续租、重放和恢复边界见 Loom ADR 0011。
+
+## 限制
+
+这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、level 元数据或插件状态。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
+
+tick 探针仅用于隔离测试，在公网或生产服务端必须保持关闭。
+
+## 验证
+
+Loom 仓库的 Go 与 Java 集成测试覆盖租约获取、续租、释放、epoch fencing、并发写入和控制面交接状态。ShreddedPaper 冒烟测试在临时世界中启动真实 paperclip，执行一次使用九份租约的真实 Region tick，停止 sidecar，并验证下一次 tick 失败且没有虚假完成通知。
+
+继承的 Paper registry 测试在未修改的上游基线上也会在初始化阶段失败。该问题继续保留在 CI 中，不能算作 Loom 测试通过。
+
+### WorldStore 单区块崩溃恢复（2026-12-11）
+
+本地 Paperclip 构建通过双 JVM WorldStore 脚本。A 在 epoch 1 保存石头（序号 1），再保存金块（序号 2）。强制结束 A 和主存储后，主存储重开同一日志。B 开始时没有目标 Region 文件，取得 epoch 2，两次都验证恢复了金块，来源均为 epoch 1、序号 2。B 正常关闭，脚本删除一次性世界。该证据只覆盖显式单区块探针，不覆盖普通自动保存或全世界恢复。
+
+### 完整 Region 自动恢复证据（2026-12-11）
+
+本地 Java 25 验收使用的 paperclip SHA-256 为 `ec40554ec3f026a50f84296c3b600f9514bbf864fb4e61d0645350fb93540a5c`。Loom 的 `go test -race ./...`、`go vet ./...` 和三个命令构建均通过；Java 桥接 21 项测试、ShreddedPaper 57 项 Loom 专项测试通过。旧单区块双 JVM 崩溃脚本也在该 paperclip 上通过。
+
+整区脚本中，A 自动提交 epoch 1、序号 1。主存储被强制停止并在相同认证 loopback 端点重启后，两次使用相同 operation ID、前序和原始 payload 的显式 RPC replay 都返回序号 1。B 取得 epoch 2，两次恢复全部 64 个区块，并验证唯一命名实体、含 diamond 的箱子和 HOME POI。第一次恢复写入快照，重复恢复报告 `reused=True`；Overworld `.mca` 头部恰好包含预期的 64 个占用槽位。A 的 epoch-1 写入被 `FAILED_PRECONDITION` 拒绝，序号没有前进。
+
+随后 B 自动提交 epoch 2、序号 2。审计前停止自动 admission，随后强制结束 B，没有额外序号。全新恢复 JVM 取得 epoch 3，两次恢复序号 2，均包含 64 个区块和相同 fixture 校验，没有追加快照。最终审计只有 A={1}、B={2}。字节损坏的 payload 副本和截断数据库副本都在主存储启动时被拒绝，没有成功恢复记录。全部 JVM、sidecar 和主进程均被回收，临时目录已删除。
+
+该证据只覆盖一次性 loopback 世界中的显式周期快照试验，不证明连续 WAL、换 epoch 后的丢失回执解析、玩家/插件迁移、公网/NAT、自动 failover、生产性能或零 RPO/RTO。
+
+### 在线不相交 tick 证据（2026-12-10）
+
+干净 runner 构建 [48572305237](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48572305237) 完成 Apply Patches、Build 和 paperclip 上传，对应提交 `80f3cd9`。继承测试报告 147 项、107 项已知 registry 初始化失败，Loom 专项没有失败。验收 paperclip 的 SHA-256 为 `a78da4942094ba89559e41908f11e9668052f7a0f48f472b6e4bbe7c2f788898`。
+
+完整 `scripts/test-online-region-ticks.sh` 在不相交 Region `100,100` 和 `104,100` 上匹配了 24 对真实 admission 后 tick，并用双进程 barrier 证明重叠。两个节点都延长租约且保持 epoch 1。竞争 Region 在加载/启动前被拒绝，未分配 Region 没有使区块系统崩溃。sidecar 和 coordinator 中断后，区块 832,800 与 800,800 的真实 queued-epoch Moonrise 写入返回 `AUTHORIZATION_FAILED/REGION_CLOSED`，没有磁盘标记、stale 指标增长或 `authorization_lease_expired=false` 误用；也未发现主线程调度错误或中断前 epoch-0 closed 写入。清理返回 0，进程和临时文件均已删除。
+
+这些只是不相交足迹的 loopback 证据，不证明共享 world-store、同 Region 并发、跨 Region 一致性、公网/NAT、生产性能或自动 failover。
+
+### Checkpoint 证据（2026-12-09）
+
+干净 runner 构建 [48215958605](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48215958605) 完成 Apply Patches、Java 编译和 paperclip 打包。继承测试报告 113 项、107 项已知 `minecraft:max_health` registry 初始化失败；打包作为独立成功步骤记录，没有隐藏测试失败。
+
+两次独立 `scripts/test-checkpoint-probe.sh` 均在全新一次性世界得到：
+
+```text
+LOOM_CHECKPOINT_RESTORED world=minecraft:overworld region=RegionPos[100, 100] chunks=64 epoch=2 fixture=verified staleWritesDiscarded=1
+```
+
+运行验证了箱子/方块状态与内容、命名实体、POI、稳定区块数据、实体身份集合，以及真实 Moonrise commit 边界对旧 epoch 写入的拒绝。这只是单 JVM 隔离世界证据，不是跨 JVM 交接或生产就绪证明。
+
+### 有序双 JVM 证据（2026-12-10）
+
+干净 runner 构建 [48399501593](https://github.com/WeaveryMC/ShreddedPaper/actions/runs/48399501593) 完成 Apply Patches、Build 和 paperclip 上传，对应提交 `f55dcb8`。继承测试报告 114 项、107 项已知 registry 初始化失败；`loom-control` 测试运行，但继承套件不算通过。
+
+多次独立普通运行均完成完整交接。最终固定种子运行报告 `chunks=64`、`fixture_verified=true`、`commit_outcome=COMMITTED` 和 `commit_marker_present=true`，随后出现 `LOOM_MIGRATION_COMPLETE`、`epoch=2 owner=node-b`。退役源端报告 `LOOM_MIGRATION_STALE_PROBE`、`STALE_DISCARDED` 和 `marker_absent=true`。coordinator 停止后，目标真实写入返回 `AUTHORIZATION_FAILED`、`marker_absent=true` 和 `authorization_lease_expired=false`。
+
+最终 `--corrupt-checkpoint` 运行修改源 payload，使 SHA-256 不再匹配元数据。目标以 `DATA_LOSS` 拒绝；源端因为没有目标回执不能完成，旧 epoch 授权也按 stale 拒绝。真实标记源写入被 stale-discard，未落盘，也没有恢复、完成、回执或成功写入记录。
+
+随后使用 `85a859b` paperclip 的回归重复 A→B→A→B。计划依次前进到 epoch 2、3、4，owner 交替；每个目标都恢复 64 个区块、`fixture_verified=true` 和真实 `COMMITTED` 标记，checkpoint 校验和匹配，每个退役源端都出现 `STALE_DISCARDED` 且没有标记。独立损坏回归再次得到 `DATA_LOSS`、无恢复回执、无源端完成，并拒绝真实旧源写入。
+
+这些测试使用相同固定种子的独立临时世界模拟一个共享世界，并使用独立端口、二进制和 checkpoint 目录，退出时清理进程与临时文件。证据不覆盖公网 NAT、连续复制、玩家/插件状态迁移、自动 failover、零 RPO/RTO 或生产就绪。

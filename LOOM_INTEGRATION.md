@@ -1,5 +1,7 @@
 # Loom Region tick-control prototype
 
+**English** | [简体中文](LOOM_INTEGRATION.zh-CN.md)
+
 Loom is an experimental distributed Minecraft server project. This integration is unrelated to the Fabric Loom Gradle plugin.
 
 The optional `loom` configuration in `shreddedpaper.yml` connects ShreddedPaper to a local Loom sidecar. It is disabled by default.
@@ -70,6 +72,24 @@ python3 -I scripts/test_worldstore_probe.py /path/to/shreddedpaper-paperclip.jar
 
 The runner uses a shared Region authority configured with a **separate** `--world-store` directory. It checks two fixture versions, abruptly stops the source JVM and the primary, restarts the primary, and checks the latest version in a second disposable world. Neither entity/POI data nor whole-Region restore is part of this pilot. See Loom's ADR 0010 for the save and retry contract.
 
+## Full-Region snapshot pilot
+
+The same isolated WorldStore probe can also save one complete 8×8 Region as a single immutable `moonrise-region-checkpoint-v1` payload. The manifest and all 64 chunk/entity/POI entries share one journal commit and one Region sequence; this is not 192 independent writes. Snapshot predecessors form their own chain while the commit sequence remains shared with the single-chunk journal. Payloads are limited to 64 MiB.
+
+Set `loom.world-store-auto-save-interval-millis` and `loom.world-store-auto-save-regions: ["100,100"]` only in the disposable probe configuration. Both default to disabled. The Region list has the same all-dimensions meaning as `owned-regions`, with independent world/epoch/sequence state per dimension. Each task uses fixed delay and never overlaps itself. Capture and POI loading happen under the Region scheduler lock; checkpoint encoding and the storage RPC happen outside it. A new operation first proves that the local materialized baseline is the latest remote snapshot. An empty or older target must restore instead of capturing over that snapshot. A failed operation retains its original epoch, predecessor and exact bytes.
+
+Restoration requires the exact next authority epoch, an initially empty target on its first materialization, and the real Moonrise unload/save/flush/reload lifecycle. Repeating the same version only verifies it and never appends a journal entry; a different version cannot overwrite an already materialized target. After controlled writes drain, the operation removes only its own armed authorizer and returns the Region to ordinary unfenced writes. An ownership loss still closes the fence instead of disarming it.
+
+The console commands are `save-region`, `restore-region`, `region-status`, and the negative-only `stale-region`. An explicit retry of a completed save replays the same operation ID, predecessor and exact payload over RPC and requires the original receipt. `pause-region-auto-save`, `resume-region-auto-save`, and `stop-region-auto-save` are deterministic test controls, not production administration APIs.
+
+Run the two-recovery acceptance test with Java 25 or newer:
+
+```bash
+python3 -I scripts/test_worldstore_region.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+This is periodic checkpoint recovery, not continuous WAL, ordinary `save-all` interception, player/plugin-state migration, cross-Region consistency, automatic failover, or zero RPO/RTO. See Loom's ADR 0011 for the journal, lease-renewal, replay, and recovery boundaries.
+
 ## Limits
 
 This is **not yet a distributed world implementation**. It does not continuously replicate live chunks, entities, block entities, players, level metadata, or plugin state. Independent world directories do not become a shared world-store merely because two JVMs tick disjoint Regions. Two JVMs must not tick the same Region or overlapping tick footprints concurrently, and cross-Region consistency is not provided. Ownership cleanup can wait for active commit RPCs bounded by the configured RPC timeout; this prototype does not guarantee world-tick latency or production watchdog behavior during outages.
@@ -85,6 +105,16 @@ The inherited Paper registry test suites currently fail during initialization on
 ### WorldStore single-chunk crash recovery (2026-12-11)
 
 The local Paperclip build passed the dual-JVM WorldStore runner. A saved stone at epoch 1, sequence 1, then gold at sequence 2. After SIGKILL of A and of the primary, the primary reopened the same journal. B began without the target region file, acquired epoch 2, and verified the gold block twice. Both restores came from epoch 1, sequence 2. B shut down cleanly, and the runner removed the disposable worlds. This covers the explicit chunk probe, not normal automatic saves or whole-world recovery.
+
+### Full-Region automatic recovery evidence (2026-12-11)
+
+The local Java 25 acceptance run used paperclip SHA-256 `ec40554ec3f026a50f84296c3b600f9514bbf864fb4e61d0645350fb93540a5c`. Loom passed `go test -race ./...`, `go vet ./...`, and all three command builds; the Java bridge passed 21 tests, and ShreddedPaper passed 57 focused Loom tests. The legacy single-chunk dual-JVM crash runner also passed on this paperclip.
+
+In the full-Region runner, A automatically committed epoch 1, sequence 1. After the primary was killed and restarted on the same authenticated loopback endpoint, two explicit RPC replays of the same operation ID, predecessor and exact payload returned sequence 1. B acquired epoch 2, restored all 64 chunks twice, and verified the unique named entity, the chest containing a diamond, and HOME POI. The first restore wrote the snapshot and the repeat reported `reused=True`; the Overworld `.mca` header contained exactly the expected 64 occupied slots. A's epoch-1 write was rejected with `FAILED_PRECONDITION` and did not advance the sequence.
+
+B then automatically committed epoch 2, sequence 2. Automatic admissions were stopped before the audit, and B was killed without an extra sequence. A fresh recovery JVM acquired epoch 3, restored sequence 2 twice with all 64 chunks and the same fixture checks, and added no snapshot. The final audit contained A={1}, B={2}. Byte-corrupted payload and truncated-database copies were both rejected during primary startup; neither produced a successful restore. Every JVM, sidecar and primary was reaped and the temporary directories were removed.
+
+This verifies the explicit periodic-snapshot pilot on disposable loopback worlds. It does not establish continuous WAL, lost-receipt resolution after an epoch change, player/plugin migration, public/NAT behavior, automatic failover, production performance, or zero RPO/RTO.
 
 ### Online disjoint-tick evidence (2026-12-10)
 
