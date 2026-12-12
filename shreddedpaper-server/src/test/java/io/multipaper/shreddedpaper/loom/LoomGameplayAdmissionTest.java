@@ -16,21 +16,57 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class LoomGameplayAdmissionTest {
     @Test
-    void restrictedTargetsCoverEveryConfiguredCenterInEveryInitialDimension() {
+    void restrictedTargetsContainOnlyOwnedSpawnCenters() {
         List<LoomGameplayAdmission.WorldSpawn> worlds = List.of(
-                new LoomGameplayAdmission.WorldSpawn("minecraft:overworld", 0, 0),
-                new LoomGameplayAdmission.WorldSpawn("minecraft:the_nether", 4, -2),
-                new LoomGameplayAdmission.WorldSpawn("minecraft:the_end", -8, 3));
+                new LoomGameplayAdmission.WorldSpawn("minecraft:overworld", 100, 100),
+                new LoomGameplayAdmission.WorldSpawn("minecraft:the_nether", 104, 100),
+                new LoomGameplayAdmission.WorldSpawn("minecraft:the_end", 108, 100));
 
         List<RegionId> targets = LoomGameplayAdmission.startupTargets(worlds,
                 Set.of(new LoomGameplayAdmission.Center(100, 100),
                         new LoomGameplayAdmission.Center(104, 100)));
 
-        assertEquals(6, targets.size());
-        for (String world : List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end")) {
-            assertEquals(List.of(new RegionId(world, 100, 100), new RegionId(world, 104, 100)),
-                    targets.stream().filter(target -> target.world().equals(world)).toList());
-        }
+        assertEquals(List.of(new RegionId("minecraft:overworld", 100, 100),
+                new RegionId("minecraft:the_nether", 104, 100)), targets);
+    }
+
+    @Test
+    void nonSpawnConfiguredCenterRemainsOnDemand() {
+        List<RegionId> targets = LoomGameplayAdmission.startupTargets(List.of(
+                new LoomGameplayAdmission.WorldSpawn("world", 100, 100)),
+                Set.of(new LoomGameplayAdmission.Center(100, 100),
+                        new LoomGameplayAdmission.Center(104, 100)));
+        List<RegionId> attempted = new ArrayList<>();
+
+        List<LoomGameplayAdmission.Ready> ready = LoomGameplayAdmission.admitAll(targets, "node-a", target -> {
+            attempted.add(target);
+            return CompletableFuture.completedFuture(7L);
+        }, ignored -> { });
+
+        assertEquals(List.of(new RegionId("world", 100, 100)), targets);
+        assertEquals(targets, attempted);
+        assertEquals(1, ready.size());
+    }
+
+    @Test
+    void unownedSpawnProducesNoTargetsAndEmptyAdmissionIsNoOp() {
+        List<RegionId> targets = LoomGameplayAdmission.startupTargets(List.of(
+                new LoomGameplayAdmission.WorldSpawn("minecraft:overworld", 0, 0),
+                new LoomGameplayAdmission.WorldSpawn("minecraft:the_nether", 0, 0)),
+                Set.of(new LoomGameplayAdmission.Center(100, 100),
+                        new LoomGameplayAdmission.Center(104, 100)));
+        AtomicInteger acquisitions = new AtomicInteger();
+        List<LoomGameplayAdmission.Ready> published = new ArrayList<>();
+
+        List<LoomGameplayAdmission.Ready> ready = LoomGameplayAdmission.admitAll(targets, "node-a", target -> {
+            acquisitions.incrementAndGet();
+            return CompletableFuture.failedFuture(new IllegalStateException("must not acquire"));
+        }, published::add);
+
+        assertTrue(targets.isEmpty());
+        assertTrue(ready.isEmpty());
+        assertEquals(0, acquisitions.get());
+        assertTrue(published.isEmpty());
     }
 
     @Test

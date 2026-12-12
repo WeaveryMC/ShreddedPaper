@@ -72,8 +72,9 @@ public final class LoomGameplayAdmission {
     }
 
     /**
-     * Computes one deterministic startup target per configured center and initial dimension. With no
-     * allowlist, each dimension's actual configured spawn center is admitted instead.
+     * Computes at most one startup target per initial dimension: its actual spawn center when this
+     * node owns it. Other configured centers remain on-demand so startup cannot take another node's
+     * spawn lease. With no allowlist, every initial dimension's spawn center is admitted.
      */
     static List<RegionId> startupTargets(Collection<WorldSpawn> worlds, Set<Center> configuredCenters) {
         Objects.requireNonNull(worlds, "worlds");
@@ -93,12 +94,9 @@ public final class LoomGameplayAdmission {
 
         TreeSet<RegionId> targets = new TreeSet<>(REGION_ORDER);
         for (WorldSpawn world : uniqueWorlds.values()) {
-            if (configuredCenters.isEmpty()) {
-                targets.add(new RegionId(world.world(), world.spawnRegionX(), world.spawnRegionZ()));
-            } else {
-                for (Center center : configuredCenters) {
-                    targets.add(new RegionId(world.world(), center.x(), center.z()));
-                }
+            Center spawnCenter = new Center(world.spawnRegionX(), world.spawnRegionZ());
+            if (configuredCenters.isEmpty() || configuredCenters.contains(spawnCenter)) {
+                targets.add(new RegionId(world.world(), spawnCenter.x(), spawnCenter.z()));
             }
         }
         return validateFootprints(targets);
