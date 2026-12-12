@@ -79,6 +79,26 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
+@@ -301,3 +_,21 @@
++// ShreddedPaper start - Real loopback player client
++tasks.register<JavaExec>("realPlayerClient") {
++    group = "verification"
++    description = "Run a separate-process real loopback Minecraft player"
++    mainClass.set("io.multipaper.shreddedpaper.loom.LoomRealPlayerClient")
++    classpath(sourceSets.test.get().runtimeClasspath)
++    workingDir = temporaryDir
++    standardInput = System.`in`
++    javaLauncher.set(project.javaToolchains.launcherFor {
++        languageVersion.set(JavaLanguageVersion.of(25))
++    })
++    jvmArgs("--enable-native-access=ALL-UNNAMED")
++    systemProperty("joml.nounsafe", true)
++}
++// ShreddedPaper end - Real loopback player client
++
+ tasks.withType<io.papermc.paperweight.tasks.CreateBundlerJar>().configureEach {
+     extraManifestMainAttributes = mapOf(
+         "Enable-Native-Access" to "ALL-UNNAMED",
 @@ -381,5 +_,17 @@
  tasks.registerRunTask("runPaperclip") {
      description = "Spin up a test server from the Mojang mapped Paperclip jar"
