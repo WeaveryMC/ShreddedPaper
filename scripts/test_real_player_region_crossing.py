@@ -17,11 +17,12 @@ After the player is READY and PLACED, the harness keeps the client online for at
 least five seconds, validates the membership/lease records, issues an ordinary
 save-all flush, and runs :shreddedpaper-server:gameplayDiskAudit while the
 player is still online.  The client then disconnects through its stdin contract,
-exactly one LOOM_REGION_QUIT record with present=false must be observed (a
-regionMissing=true suffix is allowed), the server stops normally, and the disk
-audit is repeated.  Any LOOM_REGION_ERROR record fails the run.  The audit is
-authoritative for play_time growth, playerdata Pos in Region 101,100, the gold
-inventory entry, and the exact target block.
+exactly one LOOM_REGION_QUIT record after the disconnect request must report the
+correct player and destination, and absence from both the source and destination
+Regions.  The server then stops normally and the disk audit is repeated.  Any
+LOOM_REGION_ERROR record fails the run.  The audit is authoritative for play_time
+growth, playerdata Pos in Region 101,100, the gold inventory entry, and the exact
+target block.
 
 All listeners, identities, binaries, worlds, plugins, logs, and temporary files
 are disposable loopback-only artifacts and are removed on exit.  This runner
@@ -158,8 +159,10 @@ class Lease:
 @dataclass(frozen=True)
 class Quit:
     player: str
+    region: tuple
     present: bool
     region_missing: object
+    source_present: bool
 
 
 def single_field(line, name, required=True):
@@ -271,34 +274,36 @@ def parse_quit_line(line):
         return None
     if QUIT_ERROR_FIELD.search(line):
         raise RuntimeError(f"quit record reports an error or exception: {line.strip()}")
-    raw_player = single_field(line, "player", required=False)
-    if raw_player is None:
-        player = None
-    else:
-        try:
-            player = str(uuidlib.UUID(raw_player))
-        except ValueError:
-            if raw_player != PLAYER_NAME:
-                raise RuntimeError(
-                    f"quit record has an invalid player identity {raw_player!r}: {line.strip()}")
-            player = raw_player
+    raw_player = single_field(line, "player")
+    try:
+        player = str(uuidlib.UUID(raw_player))
+    except ValueError as exception:
+        raise RuntimeError(
+            f"quit record has an invalid player UUID {raw_player!r}: {line.strip()}") from exception
+    region = parse_region_pair(single_field(line, "region"), "quit region")
+    source_region = parse_region_pair(
+        single_field(line, "sourceRegion"), "quit sourceRegion")
     present_raw = single_field(line, "present").lower()
-    if present_raw not in ("false", "0", "no"):
+    if present_raw != "false":
         raise RuntimeError(
             f"quit record must explicitly report present=false, got {present_raw!r}: {line.strip()}")
-    missing_raw = single_field(line, "regionMissing", required=False)
-    if missing_raw is None:
-        missing = None
-    else:
-        missing_text = missing_raw.lower()
-        if missing_text in ("true", "1", "yes"):
-            missing = True
-        elif missing_text in ("false", "0", "no"):
-            missing = False
-        else:
-            raise RuntimeError(
-                f"quit record has a non-boolean regionMissing value {missing_raw!r}: {line.strip()}")
-    return Quit(player, False, missing)
+    missing = parse_boolean_field(line, "regionMissing")
+    if parse_boolean_field(line, "sourcePresent"):
+        raise RuntimeError(
+            f"quit record must explicitly report sourcePresent=false: {line.strip()}")
+    parse_boolean_field(line, "sourceRegionMissing")
+    if source_region != REGION_FROM or region != REGION_TO:
+        raise RuntimeError(
+            f"quit record covers {source_region}->{region}; expected "
+            f"{REGION_FROM}->{REGION_TO}: {line.strip()}")
+    return Quit(player, region, False, missing, False)
+
+
+def parse_boolean_field(line, name):
+    raw = single_field(line, name).lower()
+    if raw not in ("true", "false"):
+        raise RuntimeError(f"log record has a non-boolean {name}={raw!r}: {line.strip()}")
+    return raw == "true"
 
 
 def collect_records(text):
@@ -380,11 +385,13 @@ def validate_quit(records, expected_uuid, required=False):
         raise RuntimeError(
             f"expected exactly one {QUIT_TOKEN} record, found {len(records)}")
     record = records[0]
-    if record.player is not None and record.player not in (expected_uuid, PLAYER_NAME):
+    if record.player != expected_uuid:
         raise RuntimeError(
-            f"quit player {record.player} does not match the real client UUID {expected_uuid} "
-            f"or name {PLAYER_NAME}")
-    # present=false is enforced while parsing; present=true or an error field is never success.
+            f"quit player {record.player} does not match the real client UUID {expected_uuid}")
+    if record.region != REGION_TO or record.present or record.source_present:
+        raise RuntimeError(
+            f"quit record does not prove removal from {REGION_FROM} and {REGION_TO}: {record}")
+    # Identity, coordinates and both membership checks are enforced while parsing.
     return record
 
 
@@ -439,10 +446,12 @@ def await_crossing_records(server, client, expected_uuid, seconds=MEMBERSHIP_TIM
         time.sleep(min(remaining, 0.25))
 
 
-def await_quit_record(server, expected_uuid, seconds=QUIT_TIMEOUT):
+def await_quit_record(server, expected_uuid, log_offset, seconds=QUIT_TIMEOUT):
     deadline = time.monotonic() + seconds
     while True:
-        text = server.log.read_text(errors="replace")
+        # Only the post-disconnect suffix is quit evidence. The full log remains
+        # authoritative for the single membership and lease observations.
+        text = GAMEPLAY.read_log_since(server, log_offset)
         reject_region_errors(text, "the Region quit observation")
         _, _, quit_records = collect_records(text)
         if quit_records:
@@ -784,6 +793,11 @@ def run(args, root, children, clients):
              "-jar", str(args.paperclip), "--nogui"],
             "server.log", cwd=server_directory, console=True)
         epoch = await_crossing_startup(server)
+        # Registration failure must stop the acceptance before launching a
+        # client, rather than becoming an ambiguous membership timeout.
+        REGION.wait_message(
+            server, re.compile(r"\bLOOM_REGION_OBSERVER_READY\b"),
+            30, 0, tolerate_failures=True)
 
         client = GAMEPLAY.ClientProcess(
             GAMEPLAY.client_command(gradle, server_port, PLAYER_NAME, SPAWN, TARGET),
@@ -849,10 +863,9 @@ def run(args, root, children, clients):
             CLIENT_DISCONNECT_TIMEOUT, leave_offset, tolerate_failures=True)
         print("the real client disconnected and the server observed the departure", flush=True)
 
-        # A normal disconnect must produce exactly one quit observation.  The
-        # plugin may add the optional normal regionMissing=true suffix, but an
-        # explicit present=false and no observer error are mandatory.
-        quit_record, _ = await_quit_record(server, identifier)
+        # A normal disconnect must produce exactly one post-request observation
+        # proving this UUID is absent from both tested Regions.
+        quit_record, _ = await_quit_record(server, identifier, leave_offset)
 
         STARTUP.stop_server(server, timeout=SERVER_STOP_TIMEOUT)
         print("the formal server stopped normally", flush=True)
@@ -930,9 +943,10 @@ def print_summary(summary):
         f"state=LEADER expiry={destination.expiry_text}", flush=True)
     if quit_record is None:
         raise RuntimeError("the validated summary is missing the mandatory quit record")
-    suffix = ("" if quit_record.region_missing is None
-              else f" regionMissing={str(quit_record.region_missing).lower()}")
-    print(f"  quit: present=false{suffix} (exactly one valid LOOM_REGION_QUIT required)",
+    suffix = f" regionMissing={str(quit_record.region_missing).lower()}"
+    print(f"  quit: player={quit_record.player} region={REGION_TO_TEXT} present=false "
+          f"sourceRegion={REGION_FROM_TEXT} sourcePresent=false{suffix} "
+          "(exactly one valid post-disconnect LOOM_REGION_QUIT required)",
           flush=True)
     print(
         f"  readiness: {REGION_FROM_TEXT} owner=node-a epoch>0 before Done "

@@ -126,7 +126,8 @@
 +    destinationDirectory.set(layout.buildDirectory.dir("test-plugins"))
 +    includeEmptyDirs = false
 +    from(sourceSets.test.get().output) {
-+        include("io/multipaper/shreddedpaper/loom/LoomRegionMembershipPlugin.class")
++        // Keep observer state records and other nested classes with their entry point.
++        include("io/multipaper/shreddedpaper/loom/LoomRegionMembershipPlugin*.class")
 +        include("gameplay-observer/plugin.yml")
 +        eachFile {
 +            if (path == "gameplay-observer/plugin.yml") {

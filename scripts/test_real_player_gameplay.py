@@ -176,31 +176,52 @@ def discover_free_tcp_ports(count=2):
             candidate.close()
 
 
+def process_group_exists(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_process_group(process, group, timeout):
+    deadline = time.monotonic() + timeout
+    while process_group_exists(group):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if process.poll() is None:
+            try:
+                process.wait(timeout=min(remaining, 0.1))
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(min(remaining, 0.1))
+    return True
+
+
 def terminate_process_group(process, grace=10):
-    """Kill a start_new_session Gradle process and its JavaExec child."""
-    if process.poll() is not None:
-        return
-    try:
-        group = os.getpgid(process.pid)
-    except ProcessLookupError:
-        return
-    try:
-        os.killpg(group, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=grace)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
+    """Kill a start_new_session group even after its launcher has exited."""
+    # start_new_session makes the launcher PID the process-group ID. Retaining
+    # that integer still works after poll/wait reaps the launcher itself.
+    group = process.pid
+    if process_group_exists(group):
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not wait_process_group(process, group, grace):
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if not wait_process_group(process, group, 10):
+                raise RuntimeError(f"process group {group} did not terminate")
+    if process.poll() is None:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired as exception:
+            raise RuntimeError(f"process launcher {process.pid} did not terminate") from exception
 
 
 def tail(text, lines=120):
@@ -228,8 +249,7 @@ class GradleProcess:
     def close(self):
         if self._closed:
             return
-        if self.process.poll() is None:
-            terminate_process_group(self.process)
+        terminate_process_group(self.process)
         try:
             self._file.close()
         except OSError:
@@ -342,8 +362,7 @@ class ClientProcess:
     def close(self):
         if self._closed:
             return
-        if self.process.poll() is None:
-            terminate_process_group(self.process)
+        terminate_process_group(self.process)
         try:
             if self.process.stdin is not None:
                 self.process.stdin.close()
