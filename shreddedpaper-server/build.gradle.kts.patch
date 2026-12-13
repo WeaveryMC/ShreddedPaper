@@ -99,7 +99,7 @@
  tasks.withType<io.papermc.paperweight.tasks.CreateBundlerJar>().configureEach {
      extraManifestMainAttributes = mapOf(
          "Enable-Native-Access" to "ALL-UNNAMED",
-@@ -381,5 +_,17 @@
+@@ -381,5 +_,35 @@
  tasks.registerRunTask("runPaperclip") {
      description = "Spin up a test server from the Mojang mapped Paperclip jar"
      classpath(tasks.createPaperclipJar.flatMap { it.outputZip })
@@ -116,4 +116,22 @@
 +        languageVersion.set(JavaLanguageVersion.of(25))
 +    })
 +    standardInput = System.`in`
++}
++
++tasks.register<Jar>("gameplayObserverPluginJar") {
++    group = "build"
++    description = "Package the read-only Loom Region membership gameplay observer"
++    dependsOn(tasks.named("testClasses"))
++    archiveFileName.set("LoomRegionMembership.jar")
++    destinationDirectory.set(layout.buildDirectory.dir("test-plugins"))
++    includeEmptyDirs = false
++    from(sourceSets.test.get().output) {
++        include("io/multipaper/shreddedpaper/loom/LoomRegionMembershipPlugin.class")
++        include("gameplay-observer/plugin.yml")
++        eachFile {
++            if (path == "gameplay-observer/plugin.yml") {
++                path = "plugin.yml"
++            }
++        }
++    }
 +}

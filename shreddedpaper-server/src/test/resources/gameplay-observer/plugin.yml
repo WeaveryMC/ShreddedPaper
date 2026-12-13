@@ -1,0 +1,4 @@
+name: LoomRegionMembership
+main: io.multipaper.shreddedpaper.loom.LoomRegionMembershipPlugin
+version: '1.0'
+api-version: '26.3'

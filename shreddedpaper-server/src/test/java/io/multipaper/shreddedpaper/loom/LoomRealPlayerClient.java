@@ -40,6 +40,7 @@ import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket;
+import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundConfigurationAcknowledgedPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
@@ -251,6 +252,7 @@ public final class LoomRealPlayerClient {
         // one in the same player tick, even when a timer appears to space packets out.
         this.connection.send(new ServerboundMovePlayerPacket.PosRot(
                 destinationX, destinationY, destinationZ, yaw, pitch, true, false));
+        this.connection.send(ServerboundClientTickEndPacket.INSTANCE);
         this.position = new PositionMoveRotation(
                 new Vec3(destinationX, destinationY, destinationZ), Vec3.ZERO, yaw, pitch);
     }
@@ -401,6 +403,11 @@ public final class LoomRealPlayerClient {
             }
             case "handleMovePlayer" -> {
                 ClientboundPlayerPositionPacket packet = (ClientboundPlayerPositionPacket) args[0];
+                if (this.initialTeleport.getCount() == 0L) {
+                    this.fail("server sent a position correction after the initial teleport (id=" + packet.id()
+                            + "); the real client movement was not accepted", null);
+                    return;
+                }
                 PositionMoveRotation absolute = PositionMoveRotation.calculateAbsolute(this.position, packet.change(), packet.relatives());
                 this.position = absolute;
                 this.connection.send(new ServerboundAcceptTeleportationPacket(packet.id(), absolute.position().x,
