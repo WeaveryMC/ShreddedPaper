@@ -17,9 +17,11 @@ After the player is READY and PLACED, the harness keeps the client online for at
 least five seconds, validates the membership/lease records, issues an ordinary
 save-all flush, and runs :shreddedpaper-server:gameplayDiskAudit while the
 player is still online.  The client then disconnects through its stdin contract,
-the server observes the departure and stops normally, and the disk audit is
-repeated.  The audit is authoritative for play_time growth, playerdata Pos in
-Region 101,100, the gold inventory entry, and the exact target block.
+exactly one LOOM_REGION_QUIT record with present=false must be observed (a
+regionMissing=true suffix is allowed), the server stops normally, and the disk
+audit is repeated.  Any LOOM_REGION_ERROR record fails the run.  The audit is
+authoritative for play_time growth, playerdata Pos in Region 101,100, the gold
+inventory entry, and the exact target block.
 
 All listeners, identities, binaries, worlds, plugins, logs, and temporary files
 are disposable loopback-only artifacts and are removed on exit.  This runner
@@ -87,6 +89,7 @@ CLIENT_DISCONNECT_TIMEOUT = GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT
 SERVER_STOP_TIMEOUT = GAMEPLAY.SERVER_STOP_TIMEOUT
 GRADLE_TIMEOUT = GAMEPLAY.GRADLE_TIMEOUT
 MEMBERSHIP_TIMEOUT = 120
+QUIT_TIMEOUT = 60
 OBSERVER_TASK = ":gameplayObserverPluginJar"
 OBSERVER_PLUGIN_NAME = "LoomRegionMembership.jar"
 OBSERVER_PLUGIN_PATH = REPO_ROOT / "shreddedpaper-server" / "build" / "test-plugins" / OBSERVER_PLUGIN_NAME
@@ -113,6 +116,7 @@ ISO_EXPIRY = re.compile(
 QUIT_ERROR_FIELD = re.compile(r"\b(?:error|exception|failed|failure)\b", re.IGNORECASE)
 CROSSING_FORBIDDEN_LITERALS = (
     "LOOM_GAMEPLAY_FAIL_STOP",
+    "LOOM_REGION_ERROR",
     "RegionNotAssigned",
     "Skipping Loom Region tick",
     "moved too quickly",
@@ -365,12 +369,16 @@ def validate_leases(records, observed_at):
     return by_region[REGION_FROM][0], by_region[REGION_TO][0]
 
 
-def validate_quit(records, expected_uuid):
+def validate_quit(records, expected_uuid, required=False):
     if not records:
+        if required:
+            raise RuntimeError(
+                f"expected exactly one {QUIT_TOKEN} record with present=false after the "
+                "real disconnect, found none")
         return None
     if len(records) != 1:
         raise RuntimeError(
-            f"expected at most one {QUIT_TOKEN} record, found {len(records)}")
+            f"expected exactly one {QUIT_TOKEN} record, found {len(records)}")
     record = records[0]
     if record.player is not None and record.player not in (expected_uuid, PLAYER_NAME):
         raise RuntimeError(
@@ -380,18 +388,28 @@ def validate_quit(records, expected_uuid):
     return record
 
 
-def validate_crossing_log(text, expected_uuid, lease_observed_at):
+def validate_crossing_log(text, expected_uuid, lease_observed_at, require_quit=False):
+    reject_region_errors(text, "the Region log validation")
     memberships, leases, quits = collect_records(text)
     membership = validate_membership(memberships, expected_uuid)
     source_lease, destination_lease = validate_leases(leases, lease_observed_at)
-    quit_record = validate_quit(quits, expected_uuid)
+    quit_record = validate_quit(quits, expected_uuid, required=require_quit)
     return membership, source_lease, destination_lease, quit_record
+
+
+def reject_region_errors(text, phase):
+    index = text.find("LOOM_REGION_ERROR")
+    if index >= 0:
+        raise RuntimeError(
+            f"the observer plugin reported LOOM_REGION_ERROR during {phase}: "
+            f"{GAMEPLAY.line_at(text, index)}")
 
 
 def await_crossing_records(server, client, expected_uuid, seconds=MEMBERSHIP_TIMEOUT):
     deadline = time.monotonic() + seconds
     while True:
         text = server.log.read_text(errors="replace")
+        reject_region_errors(text, "the Region membership observation")
         memberships, leases, _ = collect_records(text)
         if len(memberships) > 1:
             validate_membership(memberships, expected_uuid)
@@ -417,6 +435,33 @@ def await_crossing_records(server, client, expected_uuid, seconds=MEMBERSHIP_TIM
             raise RuntimeError(
                 f"timed out after {seconds}s waiting for one {MEMBERSHIP_TOKEN} record and "
                 f"two {LEASE_TOKEN} records in {server.log.name}; output tail:\n"
+                f"{GAMEPLAY.tail(text)}")
+        time.sleep(min(remaining, 0.25))
+
+
+def await_quit_record(server, expected_uuid, seconds=QUIT_TIMEOUT):
+    deadline = time.monotonic() + seconds
+    while True:
+        text = server.log.read_text(errors="replace")
+        reject_region_errors(text, "the Region quit observation")
+        _, _, quit_records = collect_records(text)
+        if quit_records:
+            record = validate_quit(quit_records, expected_uuid, required=True)
+            print(
+                "quit record: present=false"
+                + ("" if record.region_missing is None
+                   else f" regionMissing={str(record.region_missing).lower()}"),
+                flush=True)
+            return record, text
+        if server.process.poll() is not None:
+            raise RuntimeError(
+                f"{server.log.name} exited before logging the required {QUIT_TOKEN} "
+                f"with present=false; output tail:\n{GAMEPLAY.tail(text)}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"timed out after {seconds}s waiting for exactly one {QUIT_TOKEN} record "
+                f"with present=false in {server.log.name}; output tail:\n"
                 f"{GAMEPLAY.tail(text)}")
         time.sleep(min(remaining, 0.25))
 
@@ -804,19 +849,10 @@ def run(args, root, children, clients):
             CLIENT_DISCONNECT_TIMEOUT, leave_offset, tolerate_failures=True)
         print("the real client disconnected and the server observed the departure", flush=True)
 
-        # The plugin may record its quit observation.  Accept only an explicit
-        # present=false record; regionMissing=true is an optional normal suffix.
-        after_quit_text = server.log.read_text(errors="replace")
-        _, _, quit_records = collect_records(after_quit_text)
-        quit_record = validate_quit(quit_records, identifier)
-        if quit_record is None:
-            print("no optional LOOM_REGION_QUIT record was emitted", flush=True)
-        else:
-            print(
-                "quit record: present=false"
-                + ("" if quit_record.region_missing is None
-                   else f" regionMissing={str(quit_record.region_missing).lower()}"),
-                flush=True)
+        # A normal disconnect must produce exactly one quit observation.  The
+        # plugin may add the optional normal regionMissing=true suffix, but an
+        # explicit present=false and no observer error are mandatory.
+        quit_record, _ = await_quit_record(server, identifier)
 
         STARTUP.stop_server(server, timeout=SERVER_STOP_TIMEOUT)
         print("the formal server stopped normally", flush=True)
@@ -843,11 +879,12 @@ def run(args, root, children, clients):
             "(after normal stop)", flush=True)
 
         # Re-parse the complete log after shutdown.  This fails if shutdown or
-        # quit handling added a reverse/duplicate membership or an unexpected
-        # lease record after the online observation.
+        # quit handling added a reverse/duplicate membership, an unexpected
+        # lease record, or a missing/duplicate valid quit observation.
         final_text = server.log.read_text(errors="replace")
+        reject_region_errors(final_text, "the final Region log audit")
         membership, source_lease, destination_lease, quit_record = validate_crossing_log(
-            final_text, identifier, lease_observed_at)
+            final_text, identifier, lease_observed_at, require_quit=True)
 
         forbidden_paths = (
             server.log,
@@ -892,11 +929,11 @@ def print_summary(summary):
         f"expiry={source.expiry_text}; {REGION_TO_TEXT} owner=node-a epoch={destination.epoch} "
         f"state=LEADER expiry={destination.expiry_text}", flush=True)
     if quit_record is None:
-        print("  quit: no optional LOOM_REGION_QUIT record (present=false not required)", flush=True)
-    else:
-        suffix = ("" if quit_record.region_missing is None
-                  else f" regionMissing={str(quit_record.region_missing).lower()}")
-        print(f"  quit: present=false{suffix}", flush=True)
+        raise RuntimeError("the validated summary is missing the mandatory quit record")
+    suffix = ("" if quit_record.region_missing is None
+              else f" regionMissing={str(quit_record.region_missing).lower()}")
+    print(f"  quit: present=false{suffix} (exactly one valid LOOM_REGION_QUIT required)",
+          flush=True)
     print(
         f"  readiness: {REGION_FROM_TEXT} owner=node-a epoch>0 before Done "
         f"(reported epoch={summary['epoch']}); 101,100 readiness not required", flush=True)
@@ -916,11 +953,11 @@ def print_summary(summary):
         f"(grew by {summary['play_time_after_stop'] - summary['play_time_online']}); "
         "same playerdata and exact target checks", flush=True)
     print(
-        "  forbidden conditions: none (LOOM_GAMEPLAY_FAIL_STOP, RegionNotAssigned, "
-        "Skipping Loom Region tick, AUTHORIZATION_FAILED, STALE_DISCARDED, REGION_CLOSED, "
-        "UNFENCED_WRITE, moved too quickly/wrongly, invalid_player_movement, position "
-        "correction, off-main/chunk-system crash, LOOM_TICK_PROBE, LOOM_WORLDSTORE_, "
-        "transfer/handoff)", flush=True)
+        "  forbidden conditions: none (LOOM_GAMEPLAY_FAIL_STOP, LOOM_REGION_ERROR, "
+        "RegionNotAssigned, Skipping Loom Region tick, AUTHORIZATION_FAILED, "
+        "STALE_DISCARDED, REGION_CLOSED, UNFENCED_WRITE, moved too quickly/wrongly, "
+        "invalid_player_movement, position correction, off-main/chunk-system crash, "
+        "LOOM_TICK_PROBE, LOOM_WORLDSTORE_, transfer/handoff)", flush=True)
     print(
         "  cleanup: all disposable processes (authority, sidecar, setup/formal JVMs, client, "
         "Gradle invocations), plugin copy, world, and temporary directory were removed",
