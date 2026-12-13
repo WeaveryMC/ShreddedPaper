@@ -45,8 +45,7 @@ public class ShreddedPaperChunkTicker {
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
 
         level.getChunkSource().tickingRegions.forEach(region -> {
-            if (loom != null && !loom.owns(region.getRegionPos())) {
-                // An allowlisted node must not tick, load or spawn for a Region it does not own.
+            if (skipUnownedRegion(level, region, loom)) {
                 return;
             }
             futures.add(this.tickRegion(level, region, filteredSpawningCategories, spawnState, true));
@@ -68,6 +67,19 @@ public class ShreddedPaperChunkTicker {
         return future;
     }
 
+    private static boolean skipUnownedRegion(ServerLevel level, LevelChunkRegion region,
+                                             io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom) {
+        if (loom == null || loom.owns(region.getRegionPos())) {
+            return false;
+        }
+        // Empty foreign Regions stay isolated; a player here would otherwise never tick again.
+        io.multipaper.shreddedpaper.loom.LoomGameplayAdmission.handleRegionFailure(level, region.getRegionPos(),
+                region.getPlayers().size(), new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
+                        WorldUtil.getWorldName(level), region.getRegionPos().x, region.getRegionPos().z,
+                        "Region center is not listed in loom.owned-regions"));
+        return true;
+    }
+
     /** processTrackQueue has been renamed to newTrackerTick */
     private CompletableFuture<Void> processTrackQueueInParallel(ServerLevel level) {
         level.getChunkSource().mainThreadProcessor.managedBlock(() -> level.chunkScheduler.getRegionLocker().globalLock().tryWriteLock() != 0);
@@ -79,7 +91,7 @@ public class ShreddedPaperChunkTicker {
             trackedEntitiesWorkerList.clear();
             level.getChunkSource().tickingRegions.forEach(
                     region -> {
-                        if (loom != null && !loom.owns(region.getRegionPos())) {
+                        if (skipUnownedRegion(level, region, loom)) {
                             return;
                         }
                         region.forEachTrackedEntity(trackedEntitiesWorkerList::add);
@@ -114,9 +126,9 @@ public class ShreddedPaperChunkTicker {
     /**
      * Runs one Region tick behind the Loom lease and write fence.
      *
-     * <p>Ownership and acquisition failures are per-Region outcomes: they are logged, the Region
-     * is skipped and the chunk system is never marked crashed. Every other failure (including an
-     * unexpected exception from the tick body itself) keeps the existing crash semantics.</p>
+     * <p>Ownership and acquisition failures skip an empty Region without crashing the chunk system.
+     * An occupied Region instead requests fail-stop shutdown, because skipping it would freeze a
+     * player. Every other failure keeps the existing chunk-system crash semantics.</p>
      *
      * @param isolateOwnershipFailure true for the chunk tick batch, where a skipped Region must
      *                               not fail the whole world tick; false for direct probes, which
@@ -157,9 +169,12 @@ public class ShreddedPaperChunkTicker {
             io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException ownershipFailure =
                     io.multipaper.shreddedpaper.loom.LoomRegionRuntime.ownershipFailure(error);
             if (ownershipFailure != null) {
-                // Expected control-plane outcome. Isolate it to this Region: the world tick, the
-                // other Regions and the JVM must all keep running.
-                LOGGER.warn("Skipping Loom Region tick for {}: {}", region.getRegionPos(), ownershipFailure.getMessage());
+                boolean occupied = io.multipaper.shreddedpaper.loom.LoomGameplayAdmission.handleRegionFailure(
+                        level, region.getRegionPos(), region.getPlayers().size(), ownershipFailure);
+                if (!occupied) {
+                    // An empty foreign/failed Region remains isolated from the rest of the world tick.
+                    LOGGER.warn("Skipping Loom Region tick for {}: {}", region.getRegionPos(), ownershipFailure.getMessage());
+                }
                 if (isolateOwnershipFailure) {
                     return null;
                 }

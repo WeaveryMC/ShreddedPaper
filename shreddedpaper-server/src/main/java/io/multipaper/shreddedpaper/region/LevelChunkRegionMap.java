@@ -205,9 +205,27 @@ public class LevelChunkRegionMap {
         RegionPos toRegion = RegionPos.forChunk(player.chunkPosition());
 
         if (!fromRegion.equals(toRegion)) {
+            LevelChunkRegion from = getOrCreate(fromRegion);
+            LevelChunkRegion to = getOrCreate(toRegion);
+            if (io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom.enabled) {
+                io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom =
+                        io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
+                if (loom == null || !loom.owns(toRegion)) {
+                    String reason = loom == null
+                            ? "Loom is enabled but its Region runtime is unavailable"
+                            : "Region center is not listed in loom.owned-regions; cross-node player migration is unsupported";
+                    io.multipaper.shreddedpaper.loom.LoomGameplayAdmission.handleRegionFailure(this.level, toRegion,
+                            from.getPlayers().size() + to.getPlayers().size(),
+                            new io.multipaper.shreddedpaper.loom.LoomRegionRuntime.RegionNotAssignedException(
+                                    ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.level),
+                                    toRegion.x, toRegion.z, reason));
+                    // Never publish a local cross-node move or an epoch-0 write around the guard.
+                    return;
+                }
+            }
             player.previousChunkPosRegion = player.chunkPosition();
-            getOrCreate(fromRegion).removePlayer(player);
-            getOrCreate(toRegion).addPlayer(player);
+            from.removePlayer(player);
+            to.addPlayer(player);
         }
     }
 

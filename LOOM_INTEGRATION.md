@@ -60,6 +60,18 @@ The command is:
 scripts/test-online-region-ticks.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
+## Real-player ordinary tick and save slice
+
+The ordinary tick guard can also run a bounded real-player slice without enabling any no-player probe. Before POSTWORLD plugins, player connections, the first world save, and the ready announcement, the server admits each initial dimension's actual spawn Region when that center is locally owned; other configured centers remain on-demand. Admission uses the same lease and fence path as ticks. A join waits for its actual spawn footprint with bounded acquisition and is explicitly disconnected if that Region cannot be admitted. Empty-Region ownership failures remain isolated; losing admission for a Region containing players requests an orderly abnormal stop rather than silently freezing player and quit work.
+
+The disposable acceptance runner starts two JVMs on the same fixed seed. Node A owns Region `100,100` and node B owns `104,100`, with disjoint 3×3 footprints. Two independent Java test-client processes use real loopback TCP handshake/login/configuration/play packets, move, and place a gold block through creative-inventory and item-use packets. They are not embedded-channel mock players and no console command performs the placement. Both players remain online during an ordinary `save-all flush` and then disconnect normally.
+
+```bash
+python3 -I scripts/test_real_player_gameplay.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+The runner requires Overworld admission before `Done (` and checks persisted player tick statistics, player NBT position/inventory, and the exact target block in the Anvil chunk both online and after a normal stop. The audit waits only for asynchronous player-file writes; it does not retry a missing Region block and hide a Moonrise save failure. Player data remains local to each node: this slice does not migrate it, include it in Region checkpoints, or provide cross-Region consistency.
+
 ## WorldStore chunk journal pilot
 
 The opt-in `loom.world-store-probe-enabled` experiment is only for disposable, empty servers with 8×8 Regions. It sends an explicitly selected `CHUNK_DATA` save to the shared primary and requires a durable receipt before finishing that probe write. The target reads the latest stored version under its own lease and materializes the chunk through Moonrise. No normal saves are redirected, and journal recovery does not rely on the source worker's Region files.
@@ -126,6 +138,16 @@ The tick-probe setting is for isolated tests only and must remain disabled on pu
 The Loom repository's Go and Java integration tests cover lease acquisition, renewal, release, epoch fencing, concurrent writes, and control-plane transfer state. The ShreddedPaper smoke test launches a real paperclip in a temporary world, executes a real Region tick with nine leases, stops the sidecar, and verifies that a subsequent tick fails without a false completion notification.
 
 Issue #2's inherited registry initialization failure has been fixed at the test bootstrap boundary. The full inherited and Loom suites now run together instead of stopping at the old `max_health` cascade; see the baseline-recovery evidence below. Historical CI records may still mention the previous 107 failures.
+
+### Real-player ordinary gameplay evidence (2026-12-13)
+
+The final acceptance used Loom `aa4a9aff8c1339ccb3111d02a1fbf909868abe5a`, paperclip SHA-256 `9198c8235127ca48591c0f5b0e9448d6c51f3f77a86a077cf5f720e77e07a6de`, and the paperclip-compatible vanilla jar SHA-256 `d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64`. Both sidecars completed an authenticated acquire/renew/release preflight. A and B then announced Overworld readiness at epoch 1 for Regions `100,100` and `104,100` before `Done (`.
+
+Two independent TCP clients completed login, configuration, PLAY, teleport confirmation, and player-loaded notification, then moved and placed gold through creative-inventory/item-use packets. A was `LoomGameplayA` (`8d7b5c01-dfa4-36a8-9e83-51780610b3ff`) at `12806,101,12806`; B was `LoomGameplayB` (`5868c968-aaae-380b-9b2d-d361c25bffcd`) at `13318,101,12806`. Both stayed online during ordinary `save-all flush` and disconnected normally.
+
+Read-only disk audits passed online and after normal shutdown. A's play time was 106 online and 412 after stop; B's was 181 and 479. Player NBT position and gold inventory, exact target block state, and statistics all matched. No authorization failure, stale discard, closed/unfenced write, off-main failure, tick probe, or WorldStore probe/auto-save was present. Every disposable process and temporary directory was removed.
+
+The final full Java regression passed **10,394 server tests (22 skipped) with zero failures/errors**, and the focused Loom suite passed **102 tests**. Loom's Go race suite and vet passed, and the region-client suite passed 23 tests. This proves only the bounded two-player ordinary-tick/save slice, not player migration, a replicated shared world-store, cross-Region consistency, production performance, public networking, or automatic failover.
 
 ### Startup recovery evidence (2026-12-11)
 
