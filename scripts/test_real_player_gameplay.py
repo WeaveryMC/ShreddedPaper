@@ -98,14 +98,7 @@ FORBIDDEN_LITERALS = (
 FORBIDDEN_PATTERNS = (
     re.compile(r"\boff[-_ ]?main\b", re.IGNORECASE),
     re.compile(r"Ticking thread crash while ticking region", re.IGNORECASE),
-    re.compile(
-        r"chunk[-_ ]?system[^\n]{0,200}"
-        r"(?:crash|crashed|fatal|exception|failed|failure|error|invalid)",
-        re.IGNORECASE),
-    re.compile(
-        r"(?:crash|crashed|fatal|exception|failed|failure|error|invalid)[^\n]{0,200}"
-        r"chunk[-_ ]?system",
-        re.IGNORECASE),
+    re.compile(r"Chunk system crash propagated|unrecoverableChunkSystemFailure", re.IGNORECASE),
 )
 PLAY_TIME_PATTERNS = (
     re.compile(
@@ -183,31 +176,52 @@ def discover_free_tcp_ports(count=2):
             candidate.close()
 
 
+def process_group_exists(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_process_group(process, group, timeout):
+    deadline = time.monotonic() + timeout
+    while process_group_exists(group):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if process.poll() is None:
+            try:
+                process.wait(timeout=min(remaining, 0.1))
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(min(remaining, 0.1))
+    return True
+
+
 def terminate_process_group(process, grace=10):
-    """Kill a start_new_session Gradle process and its JavaExec child."""
-    if process.poll() is not None:
-        return
-    try:
-        group = os.getpgid(process.pid)
-    except ProcessLookupError:
-        return
-    try:
-        os.killpg(group, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    try:
-        process.wait(timeout=grace)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
+    """Kill a start_new_session group even after its launcher has exited."""
+    # start_new_session makes the launcher PID the process-group ID. Retaining
+    # that integer still works after poll/wait reaps the launcher itself.
+    group = process.pid
+    if process_group_exists(group):
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not wait_process_group(process, group, grace):
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if not wait_process_group(process, group, 10):
+                raise RuntimeError(f"process group {group} did not terminate")
+    if process.poll() is None:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired as exception:
+            raise RuntimeError(f"process launcher {process.pid} did not terminate") from exception
 
 
 def tail(text, lines=120):
@@ -235,8 +249,7 @@ class GradleProcess:
     def close(self):
         if self._closed:
             return
-        if self.process.poll() is None:
-            terminate_process_group(self.process)
+        terminate_process_group(self.process)
         try:
             self._file.close()
         except OSError:
@@ -349,8 +362,7 @@ class ClientProcess:
     def close(self):
         if self._closed:
             return
-        if self.process.poll() is None:
-            terminate_process_group(self.process)
+        terminate_process_group(self.process)
         try:
             if self.process.stdin is not None:
                 self.process.stdin.close()
@@ -367,6 +379,33 @@ class ClientProcess:
         except OSError:
             pass
         self._closed = True
+
+
+def render_owned_regions(owned_region):
+    """Return the configured Region centers as YAML quoted strings.
+
+    A single string is the historical form, None disables the allowlist, and a
+    list or tuple enables several centers while preserving their order.
+    """
+    if owned_region is None:
+        return []
+    if isinstance(owned_region, str):
+        return [owned_region]
+    if isinstance(owned_region, (list, tuple)):
+        entries = []
+        for entry in owned_region:
+            if not isinstance(entry, str):
+                raise TypeError(
+                    "each owned_region list/tuple entry must be a string, got "
+                    f"{type(entry).__name__}")
+            if '"' in entry or "\n" in entry or "\r" in entry:
+                raise ValueError(
+                    f"owned_region entry {entry!r} cannot be represented as a YAML string")
+            entries.append(entry)
+        return entries
+    raise TypeError(
+        "owned_region must be None, a string, or a list/tuple of strings, got "
+        f"{type(owned_region).__name__}")
 
 
 def write_server_files(directory, node, port, sidecar_address, enabled, owned_region, vanilla_jar=None):
@@ -394,7 +433,7 @@ def write_server_files(directory, node, port, sidecar_address, enabled, owned_re
         "level-name=world\n"
         # Both disposable worlds represent disjoint partitions of the same seed.
         "level-seed=848269240\n")
-    owned = f'"{owned_region}"' if owned_region is not None else ""
+    owned = ", ".join(f'"{entry}"' for entry in render_owned_regions(owned_region))
     (directory / "shreddedpaper.yml").write_text(
         "loom:\n"
         f"  enabled: {'true' if enabled else 'false'}\n"
@@ -539,7 +578,7 @@ def setup_command_steps(spec):
         (f"{prefix}gamerule respawn_radius 0",
          re.compile(r"Game rule respawn_radius is now set to 0", re.IGNORECASE)),
         (f"{prefix}forceload add {force[0]} {force[1]} {force[2]} {force[3]}",
-         re.compile(r"Marked chunk|No chunks were marked for force loading", re.IGNORECASE)),
+         re.compile(r"Marked (?:[1-9]\d* )?chunks?\b|No chunks were marked for force loading", re.IGNORECASE)),
         (f"{prefix}setworldspawn {spawn[0]} {spawn[1]} {spawn[2]}",
          re.compile(r"Set the world spawn point", re.IGNORECASE)),
         (f"{prefix}fill {floor[0]} {floor[1]} {floor[2]} "

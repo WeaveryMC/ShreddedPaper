@@ -59,9 +59,11 @@ class Child:
         raise RuntimeError(f"timed out waiting for {pattern.pattern} in {self.log.name}")
 
     def startup(self):
+        # Cold control-plane startup can wait on a busy host's disk. Keep the
+        # integration wait bounded without changing production RPC deadlines.
         # The primary emits indented JSON; sidecars may emit it on one line.
         record = ""
-        for line in self.lines(20):
+        for line in self.lines(60):
             if not record and not line.startswith("{"):
                 continue
             record += line

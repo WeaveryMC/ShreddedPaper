@@ -139,15 +139,17 @@ Loom 仓库的 Go 与 Java 集成测试覆盖租约获取、续租、释放、ep
 
 Issue #2 的继承 registry 初始化失败已在测试 bootstrap 边界修复。完整继承测试和 Loom 测试现在会一起执行，不再停在旧 `max_health` 级联异常；证据见下文“测试基线恢复”。历史 CI 记录仍可能提到此前的 107 项失败。
 
-### 真实玩家普通玩法验证证据（2026-12-13）
+### 真实玩家普通玩法验证证据（2026-12-14）
 
-最终验收使用 Loom `aa4a9aff8c1339ccb3111d02a1fbf909868abe5a`、paperclip SHA-256 `9198c8235127ca48591c0f5b0e9448d6c51f3f77a86a077cf5f720e77e07a6de`，以及与 paperclip 匹配的原版 jar SHA-256 `d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64`。两个 sidecar 均通过带认证的 acquire/renew/release preflight。随后 A、B 分别在 `Done (` 前完成 Overworld Region `100,100` 和 `104,100` 的 epoch-1 准入。
+最终验收使用 Loom `1bfe79d77ab6717fb6a4fc3236161b016be44f39`、paperclip SHA-256 `6aa6aed44b57c0d6284805376a8829baaccae8ddfd2b735abf13c5d80ca877a2`，以及与 paperclip 匹配的原版 jar SHA-256 `d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64`。两个 sidecar 均通过带认证的 acquire/renew/release preflight。随后 A、B 分别在 `Done (` 前完成 Overworld Region `100,100` 和 `104,100` 的 epoch-1 准入。
 
 两个独立 TCP 客户端完成 login、configuration、PLAY、传送确认和玩家加载完成通知，再通过真实移动及创造模式物品栏/物品使用数据包放置金块。A 为 `LoomGameplayA`（`8d7b5c01-dfa4-36a8-9e83-51780610b3ff`），目标 `12806,101,12806`；B 为 `LoomGameplayB`（`5868c968-aaae-380b-9b2d-d361c25bffcd`），目标 `13318,101,12806`。两名玩家在线时执行普通 `save-all flush`，随后正常断开。
 
-只读磁盘审计在线及正常停服后均通过。A 的 play_time 分别为 106 和 412，B 分别为 181 和 479。玩家 NBT 位置与金块物品栏、精确目标方块状态和统计全部匹配。日志中没有授权失败、stale discard、closed/unfenced write、off-main 错误、tick 探针或 WorldStore 探针/自动保存。全部一次性进程和临时目录均已清理。
+只读磁盘审计在线及正常停服后均通过。A 的 play_time 分别为 107 和 370，B 分别为 149 和 402。玩家 NBT 位置与金块物品栏、精确目标方块状态和统计全部匹配。日志中没有授权失败、stale discard、closed/unfenced write、off-main 错误、tick 探针或 WorldStore 探针/自动保存。全部一次性进程和临时目录均已清理。
 
-最终完整 Java 回归通过 **10,394 个服务端测试（22 个跳过），零失败、零错误**；Loom 聚焦套件通过 **102 项测试**。Loom 的 Go race 全套测试和 vet 通过，region-client 通过 23 项测试。该证据只覆盖受限的双玩家普通 tick/保存切片，不证明玩家迁移、已复制的共享 world-store、跨 Region 一致性、生产性能、公网能力或自动 failover。
+另一项单 JVM 跨界验收使用一名真实 TCP 玩家，从 `12926.5,101,12804.5` 移动到 `12930,101,12806`。观察插件报告 membership 从 `100,100` 到 `101,100`，`fromCount=0`、`toCount=1`，两个 Region 都是 `node-a` 的 epoch-1 LEADER。玩家 NBT Pos 属于 `101,100`，chunk `808,800` 的目标位置精确为金块，play_time 从在线 107 增长到正常停服后的 1470。主动断开后恰好一条 quit 记录匹配玩家 UUID 与目标 Region，并证明源、目标 Region 均无该玩家。没有位置纠正、反向或重复 membership、transfer、ownership 失败或其他禁止的 tick/存储状态。
+
+两项最终玩法验收在同一主机上顺序运行，未放宽正式租约或 RPC 截止时间。最终完整 Java 回归通过 **10,394 个服务端测试（22 个跳过），零失败、零错误**；Loom 聚焦套件通过 **102 项测试**。35 项验收工具回归通过，覆盖严格 quit 证据和 launcher 退出后的进程组清理。Loom 的 Go race 全套测试和 vet 通过，region-client 通过 23 项测试。该证据只覆盖受限的双玩家普通 tick/保存切片和同一 JVM 相邻跨界切片，不证明玩家迁移、已复制的共享 world-store、跨 Region 一致性、生产性能、公网能力或自动 failover。
 
 ### 启动恢复验证证据（2026-12-11）
 
