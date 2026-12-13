@@ -8,6 +8,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.StringTag;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -54,7 +55,7 @@ public final class LoomGameplayDiskAudit {
 
     static long run(Options options) throws IOException, InterruptedException {
         Path world = options.serverDir().resolve(options.worldName());
-        Path regionDirectory = world.resolve("region");
+        Path regionDirectory = regionDirectory(world);
 
         // The Region file and its exact block must already be durable. Never retry this read:
         // retrying would hide a failed Moonrise save behind a later successful flush.
@@ -105,6 +106,12 @@ public final class LoomGameplayDiskAudit {
             }
             Thread.sleep(PLAYER_FILE_POLL_INTERVAL_MILLIS);
         }
+    }
+
+    static Path regionDirectory(Path world) {
+        Path dimensionScoped = world.resolve("dimensions").resolve("minecraft")
+                .resolve("overworld").resolve("region");
+        return Files.isDirectory(dimensionScoped) ? dimensionScoped : world.resolve("region");
     }
 
     static long readPlayTime(Path path, long minimum) throws IOException {
@@ -319,12 +326,18 @@ public final class LoomGameplayDiskAudit {
         String[] names = new String[palette.size()];
         for (int index = 0; index < names.length; index++) {
             final int entryIndex = index;
-            CompoundTag entry = palette.getCompound(index)
-                    .orElseThrow(() -> new IOException("block_states palette entry " + entryIndex
-                            + " is not a compound"));
-            String name = entry.getString("Name")
-                    .orElseThrow(() -> new IOException("block_states palette entry " + entryIndex
-                            + " has no Name"));
+            String name;
+            if (palette.get(index) instanceof StringTag stringEntry) {
+                // Default BlockStates use only their namespaced block ID in 26.3.
+                name = stringEntry.value();
+            } else if (palette.get(index) instanceof CompoundTag compoundEntry) {
+                name = compoundEntry.getString("Name")
+                        .orElseThrow(() -> new IOException("block_states palette entry " + entryIndex
+                                + " has no Name"));
+            } else {
+                throw new IOException("block_states palette entry " + entryIndex
+                        + " is neither a default-state string nor a compound");
+            }
             if (name.isBlank()) {
                 throw new IOException("block_states palette entry " + entryIndex
                         + " has an empty Name");

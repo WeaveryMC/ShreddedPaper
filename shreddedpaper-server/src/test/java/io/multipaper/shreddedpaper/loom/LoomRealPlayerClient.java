@@ -10,6 +10,7 @@ import net.minecraft.core.LayeredRegistryAccess;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.DisconnectionDetails;
@@ -41,6 +42,7 @@ import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket;
 import net.minecraft.network.protocol.game.ServerboundConfigurationAcknowledgedPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.login.ClientLoginPacketListener;
@@ -94,7 +96,6 @@ public final class LoomRealPlayerClient {
     private static final long CONNECT_TIMEOUT_SECONDS = 60L;
     private static final long ACTION_TIMEOUT_SECONDS = 45L;
     private static final int MAIN_HAND_MENU_SLOT = 36;
-    private static final double MOVEMENT_STEP = 0.10D;
 
     private final Options options;
     private final UUID uuid;
@@ -161,6 +162,7 @@ public final class LoomRealPlayerClient {
 
         this.await(this.playLogin, CONNECT_TIMEOUT_SECONDS, "PLAY login");
         this.await(this.initialTeleport, CONNECT_TIMEOUT_SECONDS, "initial teleport");
+        this.connection.send(new ServerboundPlayerLoadedPacket());
         PositionMoveRotation spawn = this.position;
         this.requireClose(spawn.position().x, this.options.x(), "spawn x");
         this.requireClose(spawn.position().y, this.options.y(), "spawn y");
@@ -190,18 +192,29 @@ public final class LoomRealPlayerClient {
         }
         GlobalConfiguration configuration = new GlobalConfiguration();
         configuration.packetLimiter = configuration.new PacketLimiter();
+        // Paper applies this counter to a headless NMS client too. Normal chunk sync
+        // exceeds the default rate and makes the client kick itself with an invalid
+        // outbound disconnect packet. This is not a server-side rate-limit change.
+        configuration.packetLimiter.allPackets = new GlobalConfiguration.PacketLimiter.PacketLimit(
+                0.0, 0.0, GlobalConfiguration.PacketLimiter.PacketLimit.ViolateAction.DROP);
+        configuration.packetLimiter.overrides = Map.of();
         configuration.misc = configuration.new Misc();
         Field instance = GlobalConfiguration.class.getDeclaredField("instance");
         instance.setAccessible(true);
         instance.set(null, configuration);
 
-        // ShreddedPaper's production Connection.flushQueue consults the static server even for a
-        // client-side NMS socket. Supply only its thread-query stub in this separate test process;
-        // no server world, PlayerList, or simulated player is created.
+        // ShreddedPaper's Connection and Paper's ItemComponentSanitizer consult the static
+        // server even for client-side NMS sockets. Supply only thread-query defaults and the
+        // synchronized registry; no server world, PlayerList, or simulated player is created.
         Field server = MinecraftServer.class.getDeclaredField("SERVER");
         server.setAccessible(true);
         if (server.get(null) == null) {
-            server.set(null, Mockito.mock(MinecraftServer.class));
+            server.set(null, Mockito.mock(MinecraftServer.class, invocation -> {
+                if (invocation.getMethod().getName().equals("registryAccess")) {
+                    return this.registryAccess;
+                }
+                return Mockito.RETURNS_DEFAULTS.answer(invocation);
+            }));
         }
     }
 
@@ -226,28 +239,20 @@ public final class LoomRealPlayerClient {
     }
 
     private void moveNearTarget() throws Exception {
-        PositionMoveRotation start = this.position;
+        this.throwIfFailed();
         double destinationX = this.target.getX() - 0.5D;
         double destinationY = this.options.y();
         double destinationZ = this.target.getZ() - 0.5D;
-        double dx = destinationX - start.position().x;
-        double dy = destinationY - start.position().y;
-        double dz = destinationZ - start.position().z;
-        int steps = Math.max(1, (int) Math.ceil(Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz))) / MOVEMENT_STEP));
         Vec3 lookFrom = new Vec3(destinationX, destinationY + 1.62D, destinationZ);
         Vec3 lookDelta = new Vec3(this.target.getX() + 0.5D, this.target.getY(), this.target.getZ() + 0.5D).subtract(lookFrom);
         float yaw = (float) (Math.atan2(-lookDelta.x, lookDelta.z) * 180.0D / Math.PI);
         float pitch = (float) (-Math.atan2(lookDelta.y, Math.sqrt(lookDelta.x * lookDelta.x + lookDelta.z * lookDelta.z)) * 180.0D / Math.PI);
-        for (int step = 1; step <= steps; step++) {
-            this.throwIfFailed();
-            double fraction = (double) step / (double) steps;
-            double x = start.position().x + dx * fraction;
-            double y = start.position().y + dy * fraction;
-            double z = start.position().z + dz * fraction;
-            this.connection.send(new ServerboundMovePlayerPacket.PosRot(x, y, z, yaw, pitch, true, false));
-            this.position = new PositionMoveRotation(new Vec3(x, y, z), Vec3.ZERO, yaw, pitch);
-            Thread.sleep(35L);
-        }
+        // Send exactly one position-bearing packet. Minecraft 26.3 rejects a second
+        // one in the same player tick, even when a timer appears to space packets out.
+        this.connection.send(new ServerboundMovePlayerPacket.PosRot(
+                destinationX, destinationY, destinationZ, yaw, pitch, true, false));
+        this.position = new PositionMoveRotation(
+                new Vec3(destinationX, destinationY, destinationZ), Vec3.ZERO, yaw, pitch);
     }
 
     private void awaitStdinAndDisconnect() throws Exception {
@@ -361,6 +366,11 @@ public final class LoomRealPlayerClient {
         LayeredRegistryAccess<RegistryLayer> layered = RegistryLayer.createRegistryAccess()
                 .replaceFrom(RegistryLayer.WORLD, loaded);
         this.registryAccess = layered.compositeAccess();
+        // Vanilla applies item components only after resources and tags are ready. The
+        // composite context already contains static Blocks/Items and dynamic tags such as
+        // damage_type:is_fire, so one initialization covers both holder sets.
+        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(this.registryAccess)
+                .forEach(pending -> pending.apply());
         this.connection.setupInboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(
                 RegistryFriendlyByteBuf.decorator(this.registryAccess)), this.gameListener);
         this.connection.send(ServerboundFinishConfigurationPacket.INSTANCE);

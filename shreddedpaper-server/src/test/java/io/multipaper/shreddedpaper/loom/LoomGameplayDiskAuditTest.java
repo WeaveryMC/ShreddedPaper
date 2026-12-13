@@ -39,6 +39,22 @@ final class LoomGameplayDiskAuditTest {
     }
 
     @Test
+    void readsDefaultBlockStatesFromStringPaletteEntries() throws Exception {
+        CompoundTag single = chunk(section(0, stringPalette(GOLD_BLOCK), null));
+        assertEquals(GOLD_BLOCK, LoomGameplayDiskAudit.readBlockName(
+                single, BASE_X + 5, 5, BASE_Z + 6));
+
+        ListTag palette = stringPalette("minecraft:air", GOLD_BLOCK);
+        long[] data = new long[256];
+        data[0] = 1L; // The first cell selects gold; all other cells select air.
+        CompoundTag packed = chunk(section(0, palette, data));
+        assertEquals(GOLD_BLOCK, LoomGameplayDiskAudit.readBlockName(
+                packed, BASE_X, 0, BASE_Z));
+        assertEquals("minecraft:air", LoomGameplayDiskAudit.readBlockName(
+                packed, BASE_X + 1, 0, BASE_Z));
+    }
+
+    @Test
     void acceptsAnEmptyPackedDataArrayForASingleEntryPalette() throws Exception {
         CompoundTag chunk = chunk(section(0, palette(GOLD_BLOCK), new long[0]));
 
@@ -167,6 +183,18 @@ final class LoomGameplayDiskAuditTest {
                 () -> LoomGameplayDiskAudit.parsePlayTime("not json", 0L));
         assertThrows(IOException.class,
                 () -> LoomGameplayDiskAudit.parsePlayTime("[]", 0L));
+    }
+
+    @Test
+    void prefersTheDimensionScopedRegionLayout(@TempDir Path world) throws Exception {
+        Path scoped = world.resolve("dimensions").resolve("minecraft")
+                .resolve("overworld").resolve("region");
+        Files.createDirectories(scoped);
+
+        assertEquals(scoped, LoomGameplayDiskAudit.regionDirectory(world));
+        Path legacyWorld = world.resolve("legacy");
+        assertEquals(legacyWorld.resolve("region"),
+                LoomGameplayDiskAudit.regionDirectory(legacyWorld));
     }
 
     @Test
@@ -326,6 +354,14 @@ final class LoomGameplayDiskAuditTest {
         section.putByte("Y", (byte) y);
         section.put("block_states", blockStates);
         return section;
+    }
+
+    private static ListTag stringPalette(String... names) {
+        ListTag palette = new ListTag();
+        for (String name : names) {
+            palette.add(StringTag.valueOf(name));
+        }
+        return palette;
     }
 
     private static ListTag palette(String... names) {

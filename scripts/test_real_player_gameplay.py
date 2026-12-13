@@ -36,6 +36,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -56,11 +57,11 @@ OWNER_B = "node-b"
 PLAYER_NAME_A = "LoomGameplayA"
 PLAYER_NAME_B = "LoomGameplayB"
 SPAWN_A = (12804.5, 101.0, 12804.5)
-SPAWN_B = (13316.5, 101.0, 13316.5)
+SPAWN_B = (13316.5, 101.0, 12804.5)
 SPAWN_BLOCK_A = (12804, 101, 12804)
-SPAWN_BLOCK_B = (13316, 101, 13316)
+SPAWN_BLOCK_B = (13316, 101, 12804)
 TARGET_A = (12806, 101, 12806)
-TARGET_B = (13318, 101, 13318)
+TARGET_B = (13318, 101, 12806)
 CHUNK_A = (800, 800)
 CHUNK_B = (832, 800)
 AUDIT_MIN_PLAY_TIME = 40
@@ -149,6 +150,19 @@ def gradle_prefix():
     if not os.access(wrapper, os.X_OK):
         raise RuntimeError(f"the Gradle wrapper is not executable: {wrapper}")
     return [str(wrapper)]
+
+
+def maven_prefix():
+    configured = os.environ.get("LOOM_MVN_CMD")
+    if configured:
+        command = shlex.split(configured)
+        if not command:
+            raise RuntimeError("LOOM_MVN_CMD is empty")
+        return command
+    executable = shutil.which("mvn")
+    if executable is None:
+        raise RuntimeError("Maven is required for the control-plane preflight; set LOOM_MVN_CMD")
+    return [executable]
 
 
 def discover_free_tcp_ports(count=2):
@@ -355,14 +369,19 @@ class ClientProcess:
         self._closed = True
 
 
-def write_server_files(directory, node, port, sidecar_address, enabled, owned_region):
+def write_server_files(directory, node, port, sidecar_address, enabled, owned_region, vanilla_jar=None):
     """Write one disposable server directory and its Loom configuration."""
     directory.mkdir(parents=True, exist_ok=True)
+    if vanilla_jar is not None:
+        cache = directory / "cache"
+        cache.mkdir(exist_ok=True)
+        shutil.copyfile(vanilla_jar, cache / "mojang_26.3.jar")
     (directory / "eula.txt").write_text("eula=true\n")
     (directory / "server.properties").write_text(
         "server-ip=127.0.0.1\n"
         f"server-port={port}\n"
         "online-mode=false\n"
+        "white-list=false\n"
         "enforce-secure-profile=false\n"
         "gamemode=creative\n"
         f"max-players=2\n"
@@ -372,7 +391,9 @@ def write_server_files(directory, node, port, sidecar_address, enabled, owned_re
         "allow-flight=true\n"
         "enable-query=false\n"
         "enable-rcon=false\n"
-        "level-name=world\n")
+        "level-name=world\n"
+        # Both disposable worlds represent disjoint partitions of the same seed.
+        "level-seed=848269240\n")
     owned = f'"{owned_region}"' if owned_region is not None else ""
     (directory / "shreddedpaper.yml").write_text(
         "loom:\n"
@@ -387,8 +408,8 @@ def write_server_files(directory, node, port, sidecar_address, enabled, owned_re
         f"  owned-regions: [{owned}]\n"
         f"  node-id: '{node}'\n"
         f"  sidecar-address: '{sidecar_address}'\n"
-        "  lease-duration-millis: 60000\n"
-        "  renewal-interval-millis: 10000\n"
+        "  lease-duration-millis: 300000\n"
+        "  renewal-interval-millis: 15000\n"
         "  tick-safety-margin-millis: 250\n"
         "  acquisition-timeout-millis: 10000\n"
         "  rpc-timeout-millis: 5000\n")
@@ -403,23 +424,25 @@ def read_log_since(child, offset):
 def parse_gameplay_ready_line(line):
     if GAMEPLAY_READY not in line:
         raise RuntimeError(f"not a gameplay readiness line: {line.strip()}")
+    world = re.search(r"\bworld=([^\s]+)", line)
     region = re.search(r"\bregion=(-?\d+),(-?\d+)\b", line)
     owner = re.search(r"\bowner=([^\s,]+)", line)
     epoch = re.search(r"\bepoch=(\d+)\b", line)
-    if region is None or owner is None or epoch is None:
+    if world is None or region is None or owner is None or epoch is None:
         raise RuntimeError(
-            f"malformed {GAMEPLAY_READY} line (region/owner/epoch required): {line.strip()}")
-    return (int(region.group(1)), int(region.group(2))), owner.group(1), int(epoch.group(1))
+            f"malformed {GAMEPLAY_READY} line (world/region/owner/epoch required): {line.strip()}")
+    return world.group(1), (int(region.group(1)), int(region.group(2))), owner.group(1), int(epoch.group(1))
 
 
 def await_gameplay_startup(child, expected_region, expected_owner, seconds=SERVER_READY_TIMEOUT):
-    """Wait for both Done and the core readiness record, without assuming order."""
+    """Require Overworld admission before the server announces Done."""
     records = []
-    done = False
     for line in child.lines(seconds, 0):
         text = line.rstrip("\r\n")
         if GAMEPLAY_READY in text:
-            region, owner, epoch = parse_gameplay_ready_line(text)
+            world, region, owner, epoch = parse_gameplay_ready_line(text)
+            if world != "minecraft:overworld":
+                continue
             if region != expected_region:
                 raise RuntimeError(
                     f"{child.log.name}: readiness Region {region} does not match "
@@ -432,21 +455,19 @@ def await_gameplay_startup(child, expected_region, expected_owner, seconds=SERVE
                 raise RuntimeError(f"{child.log.name}: readiness epoch is not positive: {text.strip()}")
             records.append((text, epoch))
         if DONE.search(text):
-            done = True
-        if done and records:
-            break
-    if not done:
-        raise RuntimeError(f"timed out after {seconds}s waiting for Done ( in {child.log.name}")
-    if not records:
-        raise RuntimeError(
-            f"{child.log.name} reached Done without a matching {GAMEPLAY_READY} record")
-    epochs = {epoch for _, epoch in records}
-    if len(epochs) != 1:
-        raise RuntimeError(f"{child.log.name}: readiness reported multiple epochs: {sorted(epochs)}")
-    epoch = epochs.pop()
-    print(f"{child.log.name}: {GAMEPLAY_READY} region={expected_region[0]},{expected_region[1]} "
-          f"owner={expected_owner} epoch={epoch}", flush=True)
-    return epoch
+            if not records:
+                raise RuntimeError(
+                    f"{child.log.name} reached Done before Overworld {GAMEPLAY_READY}")
+            epochs = {epoch for _, epoch in records}
+            if len(epochs) != 1:
+                raise RuntimeError(
+                    f"{child.log.name}: readiness reported multiple epochs: {sorted(epochs)}")
+            epoch = epochs.pop()
+            print(f"{child.log.name}: {GAMEPLAY_READY} region={expected_region[0]},{expected_region[1]} "
+                  f"owner={expected_owner} epoch={epoch} preceded Done", flush=True)
+            return epoch
+    raise RuntimeError(
+        f"timed out after {seconds}s waiting for ordered Overworld admission and Done in {child.log.name}")
 
 
 def ordinary_save(server):
@@ -504,45 +525,74 @@ def assert_server_kept_player(server, name, phase):
             f"{line_at(text, departed.start())}")
 
 
-def setup_commands(spec):
+def setup_command_steps(spec):
+    """Return mutations and their completion records in strict console order."""
     spawn = spec["spawn_block"]
     target = spec["target"]
     floor = spec["floor"]
     air = spec["air"]
     force = spec["forceload"]
-    tokens = spec["tokens"]
     prefix = "execute in minecraft:overworld run "
+    changed_or_noop = re.compile(r"Changed the block at|Could not set the block", re.IGNORECASE)
+    filled_or_noop = re.compile(r"Successfully filled|No blocks were filled", re.IGNORECASE)
     return [
-        f"{prefix}forceload add {force[0]} {force[1]} {force[2]} {force[3]}",
-        f"{prefix}setworldspawn {spawn[0]} {spawn[1]} {spawn[2]}",
-        f"{prefix}fill {floor[0]} {floor[1]} {floor[2]} "
-        f"{floor[3]} {floor[4]} {floor[5]} minecraft:stone",
-        f"{prefix}fill {air[0]} {air[1]} {air[2]} "
-        f"{air[3]} {air[4]} {air[5]} minecraft:air",
-        f"{prefix}setblock {target[0]} {target[1] - 1} {target[2]} minecraft:stone",
-        f"{prefix}setblock {target[0]} {target[1]} {target[2]} minecraft:air",
-        f"execute in minecraft:overworld if block {spawn[0]} {spawn[1] - 1} {spawn[2]} "
-        f"minecraft:stone run say {tokens['floor']}",
-        f"execute in minecraft:overworld if block {spawn[0]} {spawn[1]} {spawn[2]} "
-        f"minecraft:air run say {tokens['space']}",
-        f"execute in minecraft:overworld if block {target[0]} {target[1] - 1} {target[2]} "
-        f"minecraft:stone run say {tokens['below']}",
-        f"execute in minecraft:overworld if block {target[0]} {target[1]} {target[2]} "
-        f"minecraft:air run say {tokens['target']}",
+        (f"{prefix}gamerule respawn_radius 0",
+         re.compile(r"Game rule respawn_radius is now set to 0", re.IGNORECASE)),
+        (f"{prefix}forceload add {force[0]} {force[1]} {force[2]} {force[3]}",
+         re.compile(r"Marked chunk|No chunks were marked for force loading", re.IGNORECASE)),
+        (f"{prefix}setworldspawn {spawn[0]} {spawn[1]} {spawn[2]}",
+         re.compile(r"Set the world spawn point", re.IGNORECASE)),
+        (f"{prefix}fill {floor[0]} {floor[1]} {floor[2]} "
+         f"{floor[3]} {floor[4]} {floor[5]} minecraft:stone", filled_or_noop),
+        (f"{prefix}fill {air[0]} {air[1]} {air[2]} "
+         f"{air[3]} {air[4]} {air[5]} minecraft:air", filled_or_noop),
+        (f"{prefix}setblock {target[0]} {target[1] - 1} {target[2]} minecraft:stone",
+         changed_or_noop),
+        (f"{prefix}setblock {target[0]} {target[1]} {target[2]} minecraft:air",
+         changed_or_noop),
     ]
+
+
+def setup_verification_commands(spec):
+    spawn = spec["spawn_block"]
+    target = spec["target"]
+    tokens = spec["tokens"]
+    return [
+        (f"execute in minecraft:overworld if block {spawn[0]} {spawn[1] - 1} {spawn[2]} "
+         f"minecraft:stone run say {tokens['floor']}", tokens["floor"]),
+        (f"execute in minecraft:overworld if block {spawn[0]} {spawn[1]} {spawn[2]} "
+         f"minecraft:air run say {tokens['space']}", tokens["space"]),
+        (f"execute in minecraft:overworld if block {target[0]} {target[1] - 1} {target[2]} "
+         f"minecraft:stone run say {tokens['below']}", tokens["below"]),
+        (f"execute in minecraft:overworld if block {target[0]} {target[1]} {target[2]} "
+         f"minecraft:air run say {tokens['target']}", tokens["target"]),
+    ]
+
+
+def setup_commands(spec):
+    return [command for command, _ in setup_command_steps(spec)] + [
+        command for command, _ in setup_verification_commands(spec)]
+
+
+def send_setup_command(child, command, completion):
+    """Wait for each Region-scheduled mutation before issuing the next command."""
+    offset = child.log.stat().st_size
+    child.command(command)
+    for line in child.lines(SETUP_TIMEOUT, offset):
+        if completion.search(line) is not None:
+            return
+        failure = SETUP_COMMAND_FAILURE.search(line)
+        if failure is not None:
+            raise RuntimeError(f"setup command failed in {child.log.name}: {line.strip()}")
+    raise RuntimeError(f"timed out waiting for setup command completion in {child.log.name}: {command}")
 
 
 def prepare_setup_world(child, spec):
     offset = child.log.stat().st_size
-    for command in setup_commands(spec):
-        child.command(command)
-    REGION.wait_message(
-        child, re.compile(r"world spawn point", re.IGNORECASE), SETUP_TIMEOUT, offset,
-        tolerate_failures=True)
-    for token in spec["tokens"].values():
-        REGION.wait_message(
-            child, re.compile(re.escape(token)), SETUP_TIMEOUT, offset,
-            tolerate_failures=True)
+    for command, completion in setup_command_steps(spec):
+        send_setup_command(child, command, completion)
+    for command, token in setup_verification_commands(spec):
+        send_setup_command(child, command, re.compile(re.escape(token)))
     save_offset = child.log.stat().st_size
     child.command("save-all flush")
     REGION.wait_message(child, SAVED, 180, save_offset, tolerate_failures=True)
@@ -690,9 +740,30 @@ def print_diagnostics(children, clients):
             print(tail(text, 200), flush=True)
 
 
+def validate_fixture_coordinates():
+    fixtures = (
+        ("A", REGION_A, SPAWN_A, TARGET_A, CHUNK_A),
+        ("B", REGION_B, SPAWN_B, TARGET_B, CHUNK_B),
+    )
+    for label, region, spawn, target, chunk in fixtures:
+        spawn_region = (int(spawn[0] // 128), int(spawn[2] // 128))
+        target_region = (target[0] // 128, target[2] // 128)
+        target_chunk = (target[0] // 16, target[2] // 16)
+        spawn_chunk = (int(spawn[0]) // 16, int(spawn[2]) // 16)
+        if spawn_region != region or target_region != region:
+            raise RuntimeError(
+                f"fixture {label} spawn/target is outside Region {region}: "
+                f"spawn Region={spawn_region}, target Region={target_region}")
+        if target_chunk != chunk or spawn_chunk != chunk:
+            raise RuntimeError(
+                f"fixture {label} spawn/target chunk does not match audit chunk {chunk}: "
+                f"spawn={spawn_chunk}, target={target_chunk}")
+
+
 def run(args, root, children, clients):
-    if abs(REGION_A[0] - REGION_B[0]) <= 2 or abs(REGION_A[1] - REGION_B[1]) <= 2:
+    if abs(REGION_A[0] - REGION_B[0]) <= 2 and abs(REGION_A[1] - REGION_B[1]) <= 2:
         raise RuntimeError("the two Region centers must have disjoint 3x3 footprints")
+    validate_fixture_coordinates()
 
     print("building disposable Loom coordinator, sidecar, and transport binaries", flush=True)
     binaries = REGION.build_binaries(args.loom, root)
@@ -716,6 +787,7 @@ def run(args, root, children, clients):
             child = launch(
                 [binaries["loom-sidecar"], "--identity", str(keys[node]),
                  "--node-id", node, "--authority", address, "--listen", REGION.LOOPBACK,
+                 "--checkpoint-store", str(root / f"{node}-checkpoints"), *allow,
                  "--grpc", "127.0.0.1:0"],
                 f"{node}-sidecar.log")
             grpc_address = child.startup()["grpc_address"]
@@ -724,29 +796,12 @@ def run(args, root, children, clients):
                 raise RuntimeError(f"{node} did not advertise a loopback ephemeral gRPC address")
             return grpc_address
 
-        coordinator = primary(REGION.LOOPBACK, "authority.log")
-        startup = coordinator.startup()
-        address = next(
-            item for item in startup["listen_addresses"]
-            if item.startswith("/ip4/127.0.0.1/udp/"))
-        if not re.fullmatch(r"/ip4/127\.0\.0\.1/udp/[1-9]\d*/quic-v1/p2p/[^/]+", address):
-            raise RuntimeError("the authority did not advertise a disposable loopback endpoint")
-        print(f"authority listening at {address}", flush=True)
-
-        sidecar_a = sidecar(OWNER_A)
-        sidecar_b = sidecar(OWNER_B)
-        print(f"sidecar A gRPC={sidecar_a}; sidecar B gRPC={sidecar_b}", flush=True)
-
-        # Discover the fixed Minecraft ports only after the sidecars hold their
-        # own ephemeral loopback TCP listeners, so the three TCP ports differ.
-        port_a, port_b = discover_free_tcp_ports(2)
-        print(f"Minecraft TCP endpoints: A=127.0.0.1:{port_a} B=127.0.0.1:{port_b}",
-              flush=True)
-
         server_dir_a = root / "server-a"
         server_dir_b = root / "server-b"
-        write_server_files(server_dir_a, OWNER_A, port_a, sidecar_a, False, None)
-        write_server_files(server_dir_b, OWNER_B, port_b, sidecar_b, False, None)
+        # Setup needs no client or control-plane connection. Use an ephemeral game
+        # port and a deliberately unreachable placeholder while Loom is disabled.
+        write_server_files(server_dir_a, OWNER_A, 0, "127.0.0.1:1", False, None, args.vanilla_jar)
+        write_server_files(server_dir_b, OWNER_B, 0, "127.0.0.1:1", False, None, args.vanilla_jar)
 
         setup_specs = (
             ("a", server_dir_a, {
@@ -765,9 +820,9 @@ def run(args, root, children, clients):
             ("b", server_dir_b, {
                 "spawn_block": SPAWN_BLOCK_B,
                 "target": TARGET_B,
-                "forceload": (13312, 13312, 13327, 13327),
-                "floor": (13314, 100, 13314, 13318, 100, 13318),
-                "air": (13314, 101, 13314, 13318, 103, 13318),
+                "forceload": (13312, 12800, 13327, 12815),
+                "floor": (13314, 100, 12802, 13318, 100, 12806),
+                "air": (13314, 101, 12802, 13318, 103, 12806),
                 "tokens": {
                     "floor": "LOOM_SETUP_B_FLOOR",
                     "space": "LOOM_SETUP_B_SPACE",
@@ -789,10 +844,61 @@ def run(args, root, children, clients):
             STARTUP.stop_server(setup, timeout=SERVER_STOP_TIMEOUT)
             print(f"setup {label.upper()} completed and stopped normally", flush=True)
 
+        # Start the control plane only after both setup JVMs have stopped. Match
+        # the known-good online runner, including checkpoint stores and identities.
+        coordinator = primary(REGION.LOOPBACK, "authority.log")
+        startup = coordinator.startup()
+        address = next(
+            item for item in startup["listen_addresses"]
+            if item.startswith("/ip4/127.0.0.1/udp/"))
+        if not re.fullmatch(r"/ip4/127\.0\.0\.1/udp/[1-9]\d*/quic-v1/p2p/[^/]+", address):
+            raise RuntimeError("the authority did not advertise a disposable loopback endpoint")
+        print(f"authority listening at {address}", flush=True)
+
+        sidecar_a = sidecar(OWNER_A)
+        sidecar_b = sidecar(OWNER_B)
+        print(f"sidecar A gRPC={sidecar_a}; sidecar B gRPC={sidecar_b}", flush=True)
+
+        # Exercise authenticated acquisition, renewal, and release before spending
+        # time on the formal JVMs. The independent world names cannot collide with
+        # the gameplay Regions, and every preflight lease is released before continuing.
+        transient_startup = re.compile(
+            r"DEADLINE_EXCEEDED|UNAVAILABLE|CANCELLED|Connection refused|connect failed|"
+            r"timed out|TimeoutException|worker did not acquire its complete tick footprint",
+            re.IGNORECASE)
+        for owner, grpc_address in ((OWNER_A, sidecar_a), (OWNER_B, sidecar_b)):
+            command = maven_prefix() + [
+                "-q", "-f", str(args.loom / "java" / "region-client" / "pom.xml"),
+                "test-compile", "exec:java",
+                f"-Dexec.args={grpc_address} {owner} integration_preflight_{owner} 1",
+            ]
+            for attempt in range(1, 5):
+                log = root / f"preflight-{owner}-attempt-{attempt}.log"
+                preflight = GradleProcess(command, log, args.loom)
+                children.append(preflight)
+                stack.callback(preflight.close)
+                code = preflight.wait(120)
+                preflight.close()
+                text = log.read_text(errors="replace")
+                if code == 0:
+                    print(f"control-plane preflight passed for {owner} on attempt {attempt}: "
+                          "acquire/renew/release", flush=True)
+                    break
+                if attempt == 4 or transient_startup.search(text) is None:
+                    raise RuntimeError(
+                        f"control-plane preflight failed for {owner} on attempt {attempt} "
+                        f"with exit {code}:\n{tail(text)}")
+                time.sleep(1.0)
+
+        # Discover fixed client ports after the sidecars hold their own listeners.
+        port_a, port_b = discover_free_tcp_ports(2)
+        print(f"Minecraft TCP endpoints: A=127.0.0.1:{port_a} B=127.0.0.1:{port_b}",
+              flush=True)
+
         # Formal acceptance: normal ticking, one owned Region per server, and
         # every probe/auto-save/auto-restore path explicitly disabled.
-        write_server_files(server_dir_a, OWNER_A, port_a, sidecar_a, True, REGION_TEXT_A)
-        write_server_files(server_dir_b, OWNER_B, port_b, sidecar_b, True, REGION_TEXT_B)
+        write_server_files(server_dir_a, OWNER_A, port_a, sidecar_a, True, REGION_TEXT_A, args.vanilla_jar)
+        write_server_files(server_dir_b, OWNER_B, port_b, sidecar_b, True, REGION_TEXT_B, args.vanilla_jar)
 
         server_a = launch(
             [args.java, "-Xms256m", "-Xmx2g", "-XX:ActiveProcessorCount=4",
@@ -992,8 +1098,10 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Set LOOM_GRADLE_CMD to override the Gradle command "
-               "(default: the Gradle wrapper at the repository root).")
+        epilog="Set LOOM_GRADLE_CMD and LOOM_MVN_CMD to override build tools "
+               "(default: the repository Gradle wrapper and mvn from PATH).")
+    parser.add_argument("--vanilla-jar", type=lambda value: Path(value).resolve(strict=True),
+                        help="Optional local Mojang 26.3 server jar; preseed every paperclip cache")
     parser.add_argument("paperclip", type=lambda value: Path(value).resolve(strict=True),
                         help="Paperclip jar for the disposable servers")
     parser.add_argument("loom", type=lambda value: Path(value).resolve(strict=True),

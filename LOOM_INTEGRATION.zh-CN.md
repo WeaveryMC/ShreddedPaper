@@ -60,6 +60,18 @@ scripts/test-migration-probe.sh --corrupt-checkpoint /path/to/shreddedpaper-pape
 scripts/test-online-region-ticks.sh /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
+## 真实玩家普通 tick 与保存切片
+
+普通 tick guard 也可以在不启用任何无玩家探针的情况下运行一个受限的真实玩家切片。服务端在 POSTWORLD 插件、玩家连接、首次世界保存和就绪公告之前，对每个初始维度中由本节点拥有的实际出生点 Region 完成预准入；其他配置中心仍按需获取。准入使用与 tick 相同的租约和 fence 路径。玩家加入时通过有界获取等待实际出生点足迹；无法准入时会明确断开连接。空 Region 的 ownership 故障仍隔离处理；有玩家的 Region 失去准入则请求异常但有序地停服，不再静默冻结玩家和退出任务。
+
+一次性验收脚本让两个 JVM 使用相同固定种子。节点 A 拥有 Region `100,100`，节点 B 拥有 `104,100`，两者的 3×3 足迹不相交。两个独立 Java 测试客户端进程通过真实 loopback TCP handshake/login/configuration/play 数据包进入服务器，执行移动，并通过创造模式物品栏和物品使用数据包放置金块。它们不是 embedded-channel 模拟玩家，控制台也不代替玩家放置。两名玩家在线时执行普通 `save-all flush`，随后正常断开。
+
+```bash
+python3 -I scripts/test_real_player_gameplay.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+脚本要求 Overworld 在 `Done (` 前完成准入，并在在线及正常停服后检查持久化的玩家 tick 统计、玩家 NBT 位置/物品栏和 Anvil 区块中的精确目标方块。审计只等待异步玩家文件落盘；缺少 Region 方块时不会通过重试掩盖 Moonrise 保存失败。玩家数据仍保存在各节点本地：本切片不迁移玩家数据，不把它纳入 Region checkpoint，也不提供跨 Region 一致性。
+
 ## WorldStore 单区块日志试验
 
 显式启用的 `loom.world-store-probe-enabled` 只能用于 8×8 Region 的空一次性服务端。它把显式选中的一笔 `CHUNK_DATA` 保存发送给共享主存储，并要求收到持久化回执后才完成该探针写入。目标在自己的租约下读取最新版本并通过 Moonrise 物化区块。普通保存不会被重定向，日志恢复也不依赖源 worker 的 Region 文件。
@@ -126,6 +138,16 @@ tick 探针仅用于隔离测试，在公网或生产服务端必须保持关闭
 Loom 仓库的 Go 与 Java 集成测试覆盖租约获取、续租、释放、epoch fencing、并发写入和控制面交接状态。ShreddedPaper 冒烟测试在临时世界中启动真实 paperclip，执行一次使用九份租约的真实 Region tick，停止 sidecar，并验证下一次 tick 失败且没有虚假完成通知。
 
 Issue #2 的继承 registry 初始化失败已在测试 bootstrap 边界修复。完整继承测试和 Loom 测试现在会一起执行，不再停在旧 `max_health` 级联异常；证据见下文“测试基线恢复”。历史 CI 记录仍可能提到此前的 107 项失败。
+
+### 真实玩家普通玩法验证证据（2026-12-13）
+
+最终验收使用 Loom `aa4a9aff8c1339ccb3111d02a1fbf909868abe5a`、paperclip SHA-256 `9198c8235127ca48591c0f5b0e9448d6c51f3f77a86a077cf5f720e77e07a6de`，以及与 paperclip 匹配的原版 jar SHA-256 `d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64`。两个 sidecar 均通过带认证的 acquire/renew/release preflight。随后 A、B 分别在 `Done (` 前完成 Overworld Region `100,100` 和 `104,100` 的 epoch-1 准入。
+
+两个独立 TCP 客户端完成 login、configuration、PLAY、传送确认和玩家加载完成通知，再通过真实移动及创造模式物品栏/物品使用数据包放置金块。A 为 `LoomGameplayA`（`8d7b5c01-dfa4-36a8-9e83-51780610b3ff`），目标 `12806,101,12806`；B 为 `LoomGameplayB`（`5868c968-aaae-380b-9b2d-d361c25bffcd`），目标 `13318,101,12806`。两名玩家在线时执行普通 `save-all flush`，随后正常断开。
+
+只读磁盘审计在线及正常停服后均通过。A 的 play_time 分别为 106 和 412，B 分别为 181 和 479。玩家 NBT 位置与金块物品栏、精确目标方块状态和统计全部匹配。日志中没有授权失败、stale discard、closed/unfenced write、off-main 错误、tick 探针或 WorldStore 探针/自动保存。全部一次性进程和临时目录均已清理。
+
+最终完整 Java 回归通过 **10,394 个服务端测试（22 个跳过），零失败、零错误**；Loom 聚焦套件通过 **102 项测试**。Loom 的 Go race 全套测试和 vet 通过，region-client 通过 23 项测试。该证据只覆盖受限的双玩家普通 tick/保存切片，不证明玩家迁移、已复制的共享 world-store、跨 Region 一致性、生产性能、公网能力或自动 failover。
 
 ### 启动恢复验证证据（2026-12-11）
 
