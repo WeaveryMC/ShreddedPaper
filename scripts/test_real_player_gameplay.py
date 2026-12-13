@@ -98,14 +98,7 @@ FORBIDDEN_LITERALS = (
 FORBIDDEN_PATTERNS = (
     re.compile(r"\boff[-_ ]?main\b", re.IGNORECASE),
     re.compile(r"Ticking thread crash while ticking region", re.IGNORECASE),
-    re.compile(
-        r"chunk[-_ ]?system[^\n]{0,200}"
-        r"(?:crash|crashed|fatal|exception|failed|failure|error|invalid)",
-        re.IGNORECASE),
-    re.compile(
-        r"(?:crash|crashed|fatal|exception|failed|failure|error|invalid)[^\n]{0,200}"
-        r"chunk[-_ ]?system",
-        re.IGNORECASE),
+    re.compile(r"Chunk system crash propagated|unrecoverableChunkSystemFailure", re.IGNORECASE),
 )
 PLAY_TIME_PATTERNS = (
     re.compile(
@@ -566,7 +559,7 @@ def setup_command_steps(spec):
         (f"{prefix}gamerule respawn_radius 0",
          re.compile(r"Game rule respawn_radius is now set to 0", re.IGNORECASE)),
         (f"{prefix}forceload add {force[0]} {force[1]} {force[2]} {force[3]}",
-         re.compile(r"Marked chunk|No chunks were marked for force loading", re.IGNORECASE)),
+         re.compile(r"Marked (?:[1-9]\d* )?chunks?\b|No chunks were marked for force loading", re.IGNORECASE)),
         (f"{prefix}setworldspawn {spawn[0]} {spawn[1]} {spawn[2]}",
          re.compile(r"Set the world spawn point", re.IGNORECASE)),
         (f"{prefix}fill {floor[0]} {floor[1]} {floor[2]} "

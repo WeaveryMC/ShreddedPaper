@@ -90,7 +90,7 @@ SERVER_STOP_TIMEOUT = GAMEPLAY.SERVER_STOP_TIMEOUT
 GRADLE_TIMEOUT = GAMEPLAY.GRADLE_TIMEOUT
 MEMBERSHIP_TIMEOUT = 120
 QUIT_TIMEOUT = 60
-OBSERVER_TASK = ":gameplayObserverPluginJar"
+OBSERVER_TASK = ":shreddedpaper-server:gameplayObserverPluginJar"
 OBSERVER_PLUGIN_NAME = "LoomRegionMembership.jar"
 OBSERVER_PLUGIN_PATH = REPO_ROOT / "shreddedpaper-server" / "build" / "test-plugins" / OBSERVER_PLUGIN_NAME
 
