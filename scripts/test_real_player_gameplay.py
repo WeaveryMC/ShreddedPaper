@@ -369,6 +369,33 @@ class ClientProcess:
         self._closed = True
 
 
+def render_owned_regions(owned_region):
+    """Return the configured Region centers as YAML quoted strings.
+
+    A single string is the historical form, None disables the allowlist, and a
+    list or tuple enables several centers while preserving their order.
+    """
+    if owned_region is None:
+        return []
+    if isinstance(owned_region, str):
+        return [owned_region]
+    if isinstance(owned_region, (list, tuple)):
+        entries = []
+        for entry in owned_region:
+            if not isinstance(entry, str):
+                raise TypeError(
+                    "each owned_region list/tuple entry must be a string, got "
+                    f"{type(entry).__name__}")
+            if '"' in entry or "\n" in entry or "\r" in entry:
+                raise ValueError(
+                    f"owned_region entry {entry!r} cannot be represented as a YAML string")
+            entries.append(entry)
+        return entries
+    raise TypeError(
+        "owned_region must be None, a string, or a list/tuple of strings, got "
+        f"{type(owned_region).__name__}")
+
+
 def write_server_files(directory, node, port, sidecar_address, enabled, owned_region, vanilla_jar=None):
     """Write one disposable server directory and its Loom configuration."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -394,7 +421,7 @@ def write_server_files(directory, node, port, sidecar_address, enabled, owned_re
         "level-name=world\n"
         # Both disposable worlds represent disjoint partitions of the same seed.
         "level-seed=848269240\n")
-    owned = f'"{owned_region}"' if owned_region is not None else ""
+    owned = ", ".join(f'"{entry}"' for entry in render_owned_regions(owned_region))
     (directory / "shreddedpaper.yml").write_text(
         "loom:\n"
         f"  enabled: {'true' if enabled else 'false'}\n"
