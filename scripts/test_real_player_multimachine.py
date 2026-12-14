@@ -237,6 +237,12 @@ def validate_port(value, label, allow_zero=False):
     return value
 
 
+def validate_process_id(value, label):
+    require(isinstance(value, int) and not isinstance(value, bool) and value > 1,
+            f"{label} must be a process ID greater than 1, got {value!r}")
+    return value
+
+
 def validate_absolute_remote_path(value, label):
     require(isinstance(value, str) and value.startswith("/"),
             f"{label} must be an absolute remote path: {value!r}")
@@ -567,9 +573,20 @@ class SshHost:
 
     def launch_process(self, label, script, remote_log, remote_pid, remote_fifo, local_log):
         self.run(script, timeout=SSH_QUICK_TIMEOUT)
-        pgid = wait_remote_pgid(self, remote_pid, self.root, label)
         console_class = RemoteConsole if remote_fifo else RemoteLog
         console = console_class(self, remote_log, remote_fifo, local_log, label)
+        try:
+            pgid = wait_remote_pgid(self, remote_pid, self.root, label)
+        except BaseException as failure:
+            try:
+                recorded = self.run(f"cat {shlex.quote(remote_pid)} 2>/dev/null || true",
+                                    timeout=SSH_QUICK_TIMEOUT, check=False).stdout.strip()
+                if recorded.isdigit() and int(recorded) > 1:
+                    stop_remote_process(RemoteProcess(
+                        self, label, int(recorded), remote_pid, console))
+            except Exception as cleanup_failure:
+                failure.add_note(f"launch cleanup also failed: {cleanup_failure}")
+            raise
         process = RemoteProcess(self, label, pgid, remote_pid, console)
         console.sync()
         print(f"{self.label}: started {label} PGID={pgid}", flush=True)
@@ -831,7 +848,7 @@ class RemoteProcess:
 
 def pgid_probe_script(pid, marker):
     """Verify PID == PGID == SID and the run marker using only /proc."""
-    validate_port(pid, "recorded remote PID")
+    validate_process_id(pid, "recorded remote PID")
     return (
         f"pid={pid}\n"
         "if [ -r \"/proc/$pid/stat\" ]; then\n"
@@ -845,7 +862,7 @@ def pgid_probe_script(pid, marker):
 
 def group_members_script(pgid, marker=None):
     """Print the live members of one PGID, optionally only marker-matching ones."""
-    validate_port(pgid, "recorded remote PGID")
+    validate_process_id(pgid, "recorded remote PGID")
     lines = [
         f"pgid={pgid}\n",
         "for stat in /proc/[0-9]*/stat; do\n",
@@ -934,7 +951,7 @@ def group_exists(host, pgid):
 
 def signal_remote_group(host, pgid, signal_name, label):
     """Signal only a currently marked exact PGID, never a recycled individual PID."""
-    validate_port(pgid, "recorded remote PGID")
+    validate_process_id(pgid, "recorded remote PGID")
     require(remote_group_members(host, pgid, host.root),
             f"{label}: process group {pgid} lost its run marker; refusing to signal")
     host.run(f"kill -{signal_name} -- -{pgid}", timeout=SSH_QUICK_TIMEOUT, check=False)

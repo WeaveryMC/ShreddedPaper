@@ -545,6 +545,31 @@ class LaunchScriptTest(unittest.TestCase):
         self.assertIn("mkdir -p /run/server /run/proc", script)
 
 
+class LaunchFailureTest(unittest.TestCase):
+    def test_large_linux_pid_is_not_mistaken_for_a_port(self):
+        self.assertEqual(RUNNER.validate_process_id(3727707, "large PID"), 3727707)
+        self.assertIn("pid=3727707", RUNNER.pgid_probe_script(3727707, MARKER))
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.validate_process_id(1, "init PGID")
+
+    def test_launch_validation_failure_attempts_verified_cleanup(self):
+        session = RUNNER.SshSession("/run/known", "/run/cm", False)
+        host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+        host.root = "/run/loom-root"
+        host.run = mock.Mock(return_value=RUNNER._Completed(0, "3727707", ""))
+        host._run_bytes = mock.Mock(return_value=RUNNER._Completed(0, b"", b""))
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(RUNNER, "wait_remote_pgid",
+                                   side_effect=MIGRATION.MigrationError("bad pgid")), \
+                    mock.patch.object(RUNNER, "stop_remote_process") as stop:
+                with self.assertRaises(MIGRATION.MigrationError):
+                    host.launch_process("server-a", "true", "/run/log", "/run/pid", None,
+                                        Path(directory) / "local.log")
+            process = stop.call_args.args[0]
+            self.assertEqual(process.pgid, 3727707)
+            self.assertEqual(process.remote_pid, "/run/pid")
+
+
 class TarSafetyTest(unittest.TestCase):
     def test_relative_path_gate(self):
         self.assertEqual(RUNNER.validate_relative_path("world/players/data/x.dat",
