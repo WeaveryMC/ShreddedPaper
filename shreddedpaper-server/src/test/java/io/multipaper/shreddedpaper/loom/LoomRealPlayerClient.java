@@ -86,6 +86,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -111,6 +112,9 @@ public final class LoomRealPlayerClient {
     private EventLoopGroupHolder eventLoopGroupHolder;
     private volatile Session session;
     private volatile int expectedTransferDisconnectSession = -1;
+    private RegistryAccess sharedRegistryAccess;
+    private Map<ResourceKey<? extends Registry<?>>, List<net.minecraft.core.RegistrySynchronization.PackedRegistryEntry>> sharedRegistryEntries = Map.of();
+    private Map<ResourceKey<? extends Registry<?>>, TagNetworkSerialization.NetworkPayload> sharedRegistryTags = Map.of();
 
     private LoomRealPlayerClient(Options options) {
         this.options = options;
@@ -477,23 +481,37 @@ public final class LoomRealPlayerClient {
         if (networked.isEmpty()) {
             throw new IOException("server completed configuration without synchronized registries");
         }
-        List<HolderLookup.RegistryLookup<?>> staticRegistries = new ArrayList<>();
-        RegistryLayer.STATIC_ACCESS.registries().forEach(entry -> staticRegistries.add(entry.value()));
-        for (Map.Entry<ResourceKey<? extends Registry<?>>, TagNetworkSerialization.NetworkPayload> entry
-                : current.registryTags.entrySet()) {
-            RegistryLayer.STATIC_ACCESS.lookup(entry.getKey())
-                    .ifPresent(registry -> bindNetworkTags(registry, entry.getValue()));
+        if (current.id > 1) {
+            // PaperRegistryAccess and component initializers are process-global and cannot be
+            // initialized twice. Reuse them only when the target supplied identical data.
+            if (this.sharedRegistryAccess == null
+                    || !Objects.equals(this.sharedRegistryEntries, current.registryEntries)
+                    || !Objects.equals(this.sharedRegistryTags, current.registryTags)) {
+                throw new IOException("transferred registry data differs from the initial session");
+            }
+            current.registryAccess = this.sharedRegistryAccess;
+        } else {
+            List<HolderLookup.RegistryLookup<?>> staticRegistries = new ArrayList<>();
+            RegistryLayer.STATIC_ACCESS.registries().forEach(entry -> staticRegistries.add(entry.value()));
+            for (Map.Entry<ResourceKey<? extends Registry<?>>, TagNetworkSerialization.NetworkPayload> entry
+                    : current.registryTags.entrySet()) {
+                RegistryLayer.STATIC_ACCESS.lookup(entry.getKey())
+                        .ifPresent(registry -> bindNetworkTags(registry, entry.getValue()));
+            }
+            RegistryAccess.Frozen loaded = RegistryDataLoader.load(networked, ResourceProvider.EMPTY, staticRegistries,
+                    RegistryDataLoader.SYNCHRONIZED_REGISTRIES, Runnable::run).join();
+            LayeredRegistryAccess<RegistryLayer> layered = RegistryLayer.createRegistryAccess()
+                    .replaceFrom(RegistryLayer.WORLD, loaded);
+            current.registryAccess = layered.compositeAccess();
+            // Vanilla applies item components only after resources and tags are ready. The
+            // composite context already contains static Blocks/Items and dynamic tags such as
+            // damage_type:is_fire, so one initialization covers both holder sets.
+            BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(current.registryAccess)
+                    .forEach(pending -> pending.apply());
+            this.sharedRegistryAccess = current.registryAccess;
+            this.sharedRegistryEntries = Map.copyOf(current.registryEntries);
+            this.sharedRegistryTags = Map.copyOf(current.registryTags);
         }
-        RegistryAccess.Frozen loaded = RegistryDataLoader.load(networked, ResourceProvider.EMPTY, staticRegistries,
-                RegistryDataLoader.SYNCHRONIZED_REGISTRIES, Runnable::run).join();
-        LayeredRegistryAccess<RegistryLayer> layered = RegistryLayer.createRegistryAccess()
-                .replaceFrom(RegistryLayer.WORLD, loaded);
-        current.registryAccess = layered.compositeAccess();
-        // Vanilla applies item components only after resources and tags are ready. The
-        // composite context already contains static Blocks/Items and dynamic tags such as
-        // damage_type:is_fire, so one initialization covers both holder sets.
-        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(current.registryAccess)
-                .forEach(pending -> pending.apply());
         current.connection.setupInboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(
                 RegistryFriendlyByteBuf.decorator(current.registryAccess)), current.gameListener);
         current.connection.send(ServerboundFinishConfigurationPacket.INSTANCE);
