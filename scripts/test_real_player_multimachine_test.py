@@ -436,6 +436,13 @@ class ValidationTest(unittest.TestCase):
                 with self.assertRaises(MIGRATION.MigrationError):
                     RUNNER.validate_one_time_directory("/home/user", bad)
 
+    def test_remote_root_itself_is_not_an_escape(self):
+        root = "/home/user/loom-multimachine.AbC123"
+        self.assertEqual(RUNNER.validate_remote_child(root, root), root)
+        self.assertEqual(RUNNER.validate_remote_child(root, root + "/server"), root + "/server")
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.validate_remote_child(root, root + "-other")
+
     def test_remote_child_paths_cannot_escape(self):
         root = "/home/user/loom-multimachine.abc123"
         self.assertEqual(RUNNER.validate_remote_child(root, root + "/server"),

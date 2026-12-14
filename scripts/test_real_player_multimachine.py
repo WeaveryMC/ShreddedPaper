@@ -285,8 +285,9 @@ def validate_one_time_directory(home, reported):
 
 def validate_remote_child(root, path, label="remote path"):
     validate_absolute_remote_path(path, label)
-    normalized = root.rstrip("/") + "/"
-    require(path.startswith(normalized), f"{label} {path!r} is outside {root!r}")
+    normalized = root.rstrip("/")
+    require(path == normalized or path.startswith(normalized + "/"),
+            f"{label} {path!r} is outside {root!r}")
     require(".." not in PurePosixPath(path).parts, f"{label} contains ..: {path!r}")
     return path
 
