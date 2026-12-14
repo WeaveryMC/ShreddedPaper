@@ -70,7 +70,7 @@ The disposable acceptance runner starts two JVMs on the same fixed seed. Node A 
 python3 -I scripts/test_real_player_gameplay.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
-The runner requires Overworld admission before `Done (` and checks persisted player tick statistics, player NBT position/inventory, and the exact target block in the Anvil chunk both online and after a normal stop. The audit waits only for asynchronous player-file writes; it does not retry a missing Region block and hide a Moonrise save failure. Player data remains local to each node: this slice does not migrate it, include it in Region checkpoints, or provide cross-Region consistency.
+The runner requires Overworld admission before `Done (` and checks persisted player tick statistics, player NBT position/inventory, and the exact target block in the Anvil chunk both online and after a normal stop. The audit waits only for asynchronous player-file writes; it does not retry a missing Region block and hide a Moonrise save failure. Outside the bounded player-session handoff below, player data remains node-local. Region checkpoints still exclude players and do not provide cross-Region consistency.
 
 ## WorldStore chunk journal pilot
 
@@ -150,6 +150,22 @@ Read-only disk audits passed online and after normal shutdown. A's play time was
 A separate single-JVM crossing acceptance used one real TCP player from `12926.5,101,12804.5` to `12930,101,12806`. The observer reported membership from `100,100` to `101,100` with `fromCount=0` and `toCount=1`, and both Regions were `node-a` epoch-1 LEADERs. Player Pos in NBT belonged to `101,100`, gold was exact in chunk `808,800`, and play time grew from 107 online to 1470 after normal stop. Exactly one post-disconnect quit record matched the player's UUID and destination and proved absence from both source and destination. No position correction, reverse/duplicate membership, transfer, ownership failure, or forbidden tick/storage condition occurred.
 
 Both final gameplay acceptances ran sequentially on the same host; production lease and RPC deadlines were not relaxed. The final full Java regression passed **10,394 server tests (22 skipped) with zero failures/errors**, and the focused Loom suite passed **102 tests**. The 35 acceptance-harness regression tests passed, including strict quit evidence and process-group cleanup after launcher exit. Loom's Go race suite and vet passed, and the region-client suite passed 23 tests. This proves only the bounded two-player ordinary-tick/save slice and the adjacent same-JVM crossing slice, not player migration, a replicated shared world-store, cross-Region consistency, production performance, public networking, or automatic failover.
+
+### Real-player A→B session handoff evidence (2026-12-14)
+
+The bounded `loom.player-migration-enabled` experiment transfers a player session without moving a Region. It requires synchronous player saves, an operator-only loopback command, an Overworld source in Region `100,100`, and a target in Region `104,100` whose complete 3×3 footprint is already owned and ticking on B. The source respawn point is reset to B's default. Root vehicles and nonempty ender-pearl references are rejected. No production authentication, automatic failover, shared world-store, or arbitrary-Region migration is provided.
+
+Run the acceptance on disposable worlds with Java 25 or newer:
+
+```bash
+python3 -I scripts/test_real_player_migration.py --vanilla-jar /path/to/mojang_26.3.jar /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+The runner enables the coordinator's independent player-session store and both sidecar proxies. One real client process, `LoomMigrateA` (`333126e9-7d55-3df5-bdc9-317937ed5bb8`), placed gold on A, remained connected through source quiescence and `SEALED`, then followed the vanilla transfer to B with TRANSFER intent. B validated the original snapshot, mapped its world UUID and destination, restored all three player files, reported `TARGET_READY`, and admitted the committed session. The same client process placed the second gold block on B. No Region ownership was transferred.
+
+Play time grew from 107 on A to 2397 online on B and 2765 after B stopped. B's position, gold inventory, statistics, and exact second block passed online and after-stop disk audits; A had no second block. A's playerdata, stats, and advancements were byte-identical after transfer and after stop. The complete sequence was `SEALED → TARGET_READY → COMMITTED → TRANSFER → ADMITTED`, with one UUID and no ordinary login or client restart. All disposable processes, worlds, and temporary files were removed.
+
+The acceptance used Loom `e25d9969101b5961c8163ad1b8c53ec0f24b1294` and paperclip SHA-256 `3bb5cd938ae4995fc1a6ac95b05a45d0d9bba33d9ead374a0d197c6b370233db`. The full Loom suite passed **149 tests with zero failures/errors/skips**. The 36 existing harness regressions and 67 migration anti-fake/order regressions passed. Loom's Go race suite, vet, and 31 Java bridge tests passed. An ordinary dual-JVM gameplay acceptance also passed with the final build. This is evidence for a same-host, offline-mode, two-JVM player-session handoff only—not physical multi-machine availability, production authentication, seamless HA, or a shared world.
 
 ### Startup recovery evidence (2026-12-11)
 
