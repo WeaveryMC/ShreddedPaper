@@ -1488,7 +1488,15 @@ def run(args, root):
                 f"{host.root}/proc/server-{short}.fifo",
                 root / "logs" / f"server-{short}.log")
             register_process(server)
-            epochs[short] = GAMEPLAY.await_gameplay_startup(server, region, node)
+            try:
+                epochs[short] = GAMEPLAY.await_gameplay_startup(server, region, node)
+            except BaseException as failure:
+                try:
+                    print(f"server-{short}: startup failed; log tail:\n"
+                          + GAMEPLAY.tail(server.console.text(), 160), flush=True)
+                except Exception as log_failure:
+                    failure.add_note(f"cannot read startup log: {log_failure}")
+                raise
             servers[short] = server
             print(f"gameplay admission: {short.upper()} port={ports[short]} "
                   f"epoch={epochs[short]}", flush=True)
