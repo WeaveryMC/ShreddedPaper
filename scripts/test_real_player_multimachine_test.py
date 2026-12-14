@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""Pure-local contract tests for the real multi-machine migration runner.
+
+No test invokes SSH, Java, Go, Gradle, Minecraft, a real control plane, or a
+remote host.  Only the standard library, fake host objects, temporary files,
+and in-memory tar streams are used.
+"""
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PLAYER = "LoomMigrateA"
+PLAYER_UUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+TRANSFER_ID = "0123456789abcdef0123456789abcdef"
+CHECKSUM = "a" * 64
+TARGET_PORT = 25566
+MARKER = "/home/user/loom-multimachine.AbC123"
+
+
+def load_runner():
+    spec = importlib.util.spec_from_file_location(
+        "_loom_multimachine_runner_under_test",
+        SCRIPT_DIR / "test_real_player_multimachine.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load the multimachine runner")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+RUNNER = load_runner()
+MIGRATION = RUNNER.MIGRATION
+
+
+def event(kind, side="A", **fields):
+    return MIGRATION.Event(kind, side, fields)
+
+
+def happy_events():
+    return [
+        event("client_ready", "C", name=PLAYER, uuid=PLAYER_UUID),
+        event("client_placed", "C", name=PLAYER, x="12808", y="101", z="12804"),
+        event("migration_sealed", player=PLAYER_UUID, transferId=TRANSFER_ID, epoch="2",
+              target="node-b", checksum=CHECKSUM),
+        event("migration_target_ready", "B", player=PLAYER_UUID,
+              transferId=TRANSFER_ID, epoch="2"),
+        event("migration_committed", player=PLAYER_UUID, transferId=TRANSFER_ID,
+              epoch="2"),
+        event("migration_transfer_sent", player=PLAYER_UUID,
+              transferId=TRANSFER_ID, epoch="2", host="127.0.0.1",
+              port=str(TARGET_PORT)),
+        event("transfer_request", "C", name=PLAYER, uuid=PLAYER_UUID, session="1",
+              host="127.0.0.1", port=str(TARGET_PORT)),
+        event("transfer_connect", "C", name=PLAYER, uuid=PLAYER_UUID, session="2",
+              host="127.0.0.1", port=str(TARGET_PORT), intent="transfer"),
+        event("migration_admitted", "B", player=PLAYER_UUID,
+              transferId=TRANSFER_ID, epoch="2", transferred="true"),
+        event("b_player_joined", "B", name=PLAYER),
+        event("client_reconnected", "C", name=PLAYER, uuid=PLAYER_UUID, session="2"),
+        event("transferred_ready", "C", name=PLAYER, uuid=PLAYER_UUID, session="2",
+              x="13318.5", y="101.0", z="12804.5"),
+        event("migration_source_released", player=PLAYER_UUID,
+              transferId=TRANSFER_ID),
+        event("a_player_left", name=PLAYER),
+        event("transferred_placed", "C", name=PLAYER, uuid=PLAYER_UUID, session="2",
+              x="13320", y="101", z="12804"),
+        event("client_disconnected", "C", name=PLAYER, uuid=PLAYER_UUID, session="2"),
+        event("b_player_left", "B", name=PLAYER),
+    ]
+
+
+def tar_bytes(members):
+    """Build an in-memory tar from a list of (name, data) or (name, TarInfo)."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, payload in members:
+            if isinstance(payload, tarfile.TarInfo):
+                archive.addfile(payload)
+                continue
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+class NormalTimelineTest(unittest.TestCase):
+    def expectation(self):
+        return MIGRATION.MigrationExpectation(player_uuid=PLAYER_UUID,
+                                              target_port=TARGET_PORT)
+
+    def test_complete_normal_handoff_is_reused_without_recovery(self):
+        summary = MIGRATION.validate_migration_events(happy_events(),
+                                                      self.expectation())
+        self.assertNotIn("recovery_admitted", summary["timeline"])
+        for first, second in (
+                ("migration_sealed", "migration_target_ready"),
+                ("migration_target_ready", "migration_committed"),
+                ("migration_committed", "migration_transfer_sent"),
+                ("migration_transfer_sent", "migration_admitted")):
+            self.assertLess(summary["timeline"].index(first),
+                            summary["timeline"].index(second))
+
+    def test_normal_handoff_cannot_be_replaced_by_plain_login(self):
+        events = happy_events()
+        admitted = next(item for item in events
+                        if item.kind == "migration_admitted")
+        admitted.fields["transferred"] = "false"
+        with self.assertRaises(MIGRATION.MigrationError):
+            MIGRATION.validate_migration_events(events, self.expectation())
+
+    def test_commit_before_target_ready_is_rejected(self):
+        events = happy_events()
+        ready = next(item for item in events
+                     if item.kind == "migration_target_ready")
+        committed = next(item for item in events
+                         if item.kind == "migration_committed")
+        events.remove(ready)
+        events.insert(events.index(committed) + 1, ready)
+        for index, record in enumerate(events, 1):
+            record.order = index
+        with self.assertRaises(MIGRATION.MigrationError):
+            MIGRATION.validate_migration_events(events, self.expectation())
+
+    def test_client_restart_and_wrong_forward_port_are_rejected(self):
+        for kind, field, value in (
+                ("transfer_connect", "session", "3"),
+                ("transfer_connect", "intent", "login"),
+                ("transfer_request", "port", str(TARGET_PORT + 1))):
+            with self.subTest(kind=kind, field=field):
+                events = happy_events()
+                record = next(item for item in events if item.kind == kind)
+                record.fields[field] = value
+                with self.assertRaises(MIGRATION.MigrationError):
+                    MIGRATION.validate_migration_events(events, self.expectation())
+
+
+class RecoveryContractTest(unittest.TestCase):
+    def line(self, **overrides):
+        fields = dict(player=PLAYER_UUID, transferId=TRANSFER_ID, epoch="2",
+                      checksum=CHECKSUM, resumed="true")
+        fields.update(overrides)
+        return RUNNER.RECOVERY_ADMITTED_TOKEN + " " + " ".join(
+            f"{key}={value}" for key, value in fields.items())
+
+    def expectation(self):
+        return RUNNER.RecoveryExpectation(PLAYER_UUID, TRANSFER_ID, 2, CHECKSUM)
+
+    def test_recovery_token_is_strict_and_separate_from_normal_admission(self):
+        record = RUNNER.parse_recovery_event(self.line(), self.expectation())
+        self.assertEqual(record.kind, "recovery_admitted")
+        self.assertEqual(record.side, "B")
+        self.assertIsNone(MIGRATION.parse_server_event("B", self.line()))
+
+    def test_recovery_rejects_false_and_bad_credentials(self):
+        cases = (
+            self.line(resumed="false"),
+            self.line(resumed="yes"),
+            self.line(epoch="two"),
+            self.line(checksum="b" * 64),
+            self.line(transferId="XYZ"),
+            self.line(player="not-a-uuid"),
+            RUNNER.RECOVERY_ADMITTED_TOKEN + " player=" + PLAYER_UUID,
+        )
+        for line in cases:
+            with self.subTest(line=line):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.parse_recovery_event(line, self.expectation())
+
+    def test_recovery_without_expectation_validates_the_record_format(self):
+        record = RUNNER.parse_recovery_event(self.line())
+        self.assertEqual(record.fields["resumed"], "true")
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.parse_recovery_event(self.line(resumed="false"))
+
+
+class StaticSafetyContractTest(unittest.TestCase):
+    def text(self):
+        return (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
+
+    def test_no_environment_specific_hosts_credentials_or_jdk(self):
+        text = self.text()
+        for forbidden in (
+                "193.134.209.37", "26666.et.net", "29663.et.net",
+                "29084.et.net", "29478.et.net", "loom-jdk25-m4-",
+                "/var/services/homes/jimo", "jimo"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)
+
+    def test_only_loopback_and_wildcard_ipv4_literals_are_embedded(self):
+        literals = set(re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self.text()))
+        self.assertEqual(literals, {"127.0.0.1", "0.0.0.0"})
+
+    def test_no_name_based_process_matching_or_host_configuration(self):
+        text = self.text()
+        for forbidden in (r"\bpkill\b", r"\bkillall\b", r"\bsystemctl\b",
+                          r"\biptables\b", r"\bnft\b", r"\bdocker\b",
+                          r"easytier-cli"):
+            with self.subTest(forbidden=forbidden):
+                self.assertIsNone(re.search(forbidden, text))
+
+    def test_document_does_not_claim_nat_or_transparent_failover(self):
+        documentation = RUNNER.__doc__.lower()
+        self.assertIn("ssh", documentation)
+        self.assertIn("not nat", documentation)
+        self.assertIn("dns4", documentation)
+        self.assertNotIn("transparent ha", documentation)
+
+    def test_gradle_client_is_disposable_and_uses_loopback(self):
+        command = MIGRATION.client_command(
+            ["gradle", "--no-problems-report"], TARGET_PORT)
+        arguments = next(item for item in command if item.startswith("--args="))
+        self.assertIn(f"127.0.0.1 {TARGET_PORT} {PLAYER}", arguments)
+        self.assertIn("--require-transfer", arguments)
+        self.assertIn("--no-daemon", command)
+        self.assertIn("--no-configuration-cache", command)
+
+    def test_password_is_only_taken_from_the_environment(self):
+        text = self.text()
+        self.assertIn("SSHPASS", text)
+        self.assertIn("sshpass", text)
+        self.assertIn('"-e"', text)
+        self.assertNotIn("--password", text)
+        self.assertNotIn("SSHPASS=", text)
+
+    def test_remote_root_is_a_new_mktemp_directory_under_home(self):
+        text = self.text()
+        self.assertIn('mktemp -d "$HOME/{ONE_TIME_PREFIX}.XXXXXX"', text)
+        self.assertIn("ONE_TIME_PREFIX", text)
+        self.assertIsNone(re.search(r"/home/[a-z]+/loom", text))
+
+    def test_every_wait_is_bounded(self):
+        for name in ("SSH_COMMAND_TIMEOUT", "SSH_QUICK_TIMEOUT", "DEPLOY_TIMEOUT",
+                     "SERVER_STARTUP_TIMEOUT", "SETUP_STARTUP_TIMEOUT",
+                     "SERVER_STOP_TIMEOUT", "GROUP_STOP_GRACE",
+                     "FORWARD_READY_TIMEOUT", "PLAYER_FILE_WAIT_TIMEOUT"):
+            value = getattr(RUNNER, name)
+            self.assertGreater(value, 0, name)
+            self.assertLessEqual(value, 3600, name)
+
+    def test_remote_process_groups_are_signalled_only_by_exact_pgid(self):
+        text = self.text()
+        self.assertIn("kill -{signal_name} -{pgid}", text)
+        self.assertIn('kill -{signal_name} \\"$pid\\"', text)
+        self.assertIsNone(re.search(r"kill -(?:TERM|KILL) [0-9]", text))
+        self.assertIn("pgid_probe_script", text)
+        self.assertIn("group_pids_script", text)
+        self.assertIn("/proc/$pid/stat", text)
+        self.assertNotIn("ps -o pid", text)
+
+    def test_remote_processes_start_with_setsid_and_a_pid_file(self):
+        script = RUNNER.server_script("/opt/jdk/bin/java", "/run/paperclip.jar",
+                                      "/run/server", "/run/proc", "server-a")
+        self.assertIn("setsid sh -c", script)
+        self.assertIn("echo $$ >", script)
+        self.assertIn("mkfifo", script)
+        self.assertIn("exec ", script)
+        self.assertIn("/run/paperclip.jar", script)
+
+
+class SshCommandTest(unittest.TestCase):
+    def endpoint(self):
+        session = RUNNER.SshSession("/tmp/known_hosts", "/tmp/control", False)
+        return session, RUNNER.SshHost(session, "node", "node.example.test",
+                                       "operator", 2222)
+
+    def test_ssh_argv_carries_host_user_port_and_control_master(self):
+        session, endpoint = self.endpoint()
+        argv = RUNNER.build_ssh_argv(session, endpoint, "printf ok")
+        self.assertEqual(argv[0], "ssh")
+        self.assertEqual(argv[-1], "printf ok")
+        self.assertEqual(argv[-2], "operator@node.example.test")
+        self.assertIn("2222", argv)
+        self.assertIn("ControlMaster=auto", argv)
+        self.assertIn("BatchMode=yes", argv)
+        self.assertNotIn("sshpass", argv)
+
+    def test_password_mode_uses_sshpass_env_and_never_argv_password(self):
+        session = RUNNER.SshSession("/tmp/known_hosts", "/tmp/control", True)
+        endpoint = RUNNER.SshHost(session, "node", "node.example.test",
+                                  "operator", 22)
+        argv = RUNNER.build_ssh_argv(session, endpoint, "true")
+        self.assertEqual(argv[:2], ["sshpass", "-e"])
+        self.assertIn("BatchMode=no", argv)
+        self.assertFalse(any("SSHPASS" in item for item in argv))
+
+    def test_client_forward_is_loopback_to_the_magic_domain(self):
+        session, endpoint = self.endpoint()
+        argv = RUNNER.build_forward_argv(session, endpoint, 41000,
+                                         "node-a.example.test", 30000)
+        self.assertIn("-N", argv)
+        self.assertIn("ExitOnForwardFailure=yes", argv)
+        position = argv.index("-L")
+        self.assertEqual(argv[position + 1],
+                         "127.0.0.1:41000:node-a.example.test:30000")
+        self.assertEqual(argv[-1], "operator@node.example.test")
+
+    def test_forward_and_authority_reject_ip_literals(self):
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.authority_multiaddr("127.0.0.1", 5000, "12D3KooExamplePeerIdLongEnough")
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.validate_dns_name("single-label", "domain")
+
+
+class ValidationTest(unittest.TestCase):
+    def test_dns4_names(self):
+        self.assertEqual(RUNNER.validate_dns_name("node-a.example.test", "domain"),
+                         "node-a.example.test")
+        for bad in ("", "node", "10.0.0.1", "/dns4/x/udp/1", "a b.test",
+                    "UPPER.example.test", "a..test"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_dns_name(bad, "domain")
+
+    def test_one_time_directory_must_be_under_home(self):
+        self.assertEqual(
+            RUNNER.validate_one_time_directory("/home/user", MARKER), MARKER)
+        for bad in ("/home/user/other.abcdef", "/home/user/loom-multimachine.",
+                    "/home/other/loom-multimachine.abc123",
+                    "/home/user/../loom-multimachine.abc123", "relative/abc"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_one_time_directory("/home/user", bad)
+
+    def test_remote_child_paths_cannot_escape(self):
+        root = "/home/user/loom-multimachine.abc123"
+        self.assertEqual(RUNNER.validate_remote_child(root, root + "/server"),
+                         root + "/server")
+        for bad in ("/home/user", root + "/../escape", "/tmp/x"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_remote_child(root, bad)
+
+    def test_loopback_and_sidecar_startup(self):
+        self.assertEqual(RUNNER.validate_loopback_address("127.0.0.1:5000", "gRPC"),
+                         5000)
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.validate_loopback_address("0.0.0.0:5000", "gRPC")
+        record = {"node_id": "12D3KooPeer", "grpc_address": "127.0.0.1:5000"}
+        self.assertEqual(RUNNER.parse_sidecar_startup(record, "12D3KooPeer"),
+                         "127.0.0.1:5000")
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.parse_sidecar_startup(record, "12D3KooOther")
+
+    def test_control_plane_port_and_authority_multiaddr(self):
+        startup = {"node_id": "12D3KooPeer",
+                   "listen_addresses": ["/ip4/0.0.0.0/udp/54321/quic-v1"]}
+        self.assertEqual(RUNNER.parse_control_plane_port(startup), 54321)
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.parse_control_plane_port({"listen_addresses": ["/ip4/0.0.0.0/tcp/1"]})
+        self.assertEqual(
+            RUNNER.authority_multiaddr("vps.example.test", 54321,
+                                       "12D3KooWABCDEFGHJKLMNPQRSTUVWXYZ"),
+            "/dns4/vps.example.test/udp/54321/quic-v1/p2p/"
+            "12D3KooWABCDEFGHJKLMNPQRSTUVWXYZ")
+
+    def test_port_discovery_script_is_exact_and_bounded(self):
+        script = RUNNER.discover_port_script(30000, attempts=20)
+        self.assertIn("/proc/net/tcp", script)
+        self.assertIn("printf '%04X'", script)
+        self.assertIn("awk", script)
+        self.assertIn("port=$((port + 1))", script)
+        self.assertIn("i -lt 20", script)
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.discover_port_script(30000, attempts=0)
+
+
+class LaunchScriptTest(unittest.TestCase):
+    def test_coordinator_script_uses_dns4_authority_inputs(self):
+        script = RUNNER.coordinator_script(
+            "/run/loom-coordinator", "/run/coordinator.key", "/run/leases",
+            "/run/worldstore", "/run/player-sessions",
+            "/ip4/0.0.0.0/udp/0/quic-v1", ["node-a=peer-a", "node-b=peer-b"],
+            "/run/coordinator.log", "/run/coordinator.pid")
+        self.assertIn("serve-region-authority", script)
+        self.assertIn("--player-session-store", script)
+        self.assertIn("--listen /ip4/0.0.0.0/udp/0/quic-v1", script)
+        self.assertIn("--allow-worker node-a=peer-a", script)
+        self.assertIn("setsid sh -c", script)
+        self.assertIn("echo $$ >", script)
+
+    def test_sidecar_script_enables_player_sessions_on_loopback_grpc(self):
+        script = RUNNER.sidecar_script(
+            "/run/loom-sidecar", "/run/node-a.key", "node-a",
+            "/dns4/vps.example.test/udp/54321/quic-v1/p2p/peer",
+            "/ip4/127.0.0.1/udp/0/quic-v1", "/run/checkpoints",
+            "127.0.0.1:0", ["node-a=peer-a"], "/run/sidecar.log",
+            "/run/sidecar.pid")
+        self.assertIn("--player-sessions", script)
+        self.assertIn("--authority /dns4/vps.example.test", script)
+        self.assertIn("--grpc 127.0.0.1:0", script)
+        self.assertIn("--checkpoint-store", script)
+
+    def test_launch_scripts_are_valid_posix_shell(self):
+        scripts = (
+            RUNNER.coordinator_script(
+                "/run/loom-coordinator", "/run/coordinator.key", "/run/leases",
+                "/run/worldstore", "/run/player-sessions",
+                "/ip4/0.0.0.0/udp/0/quic-v1", ["node-a=peer-a"],
+                "/run/coordinator.log", "/run/coordinator.pid"),
+            RUNNER.sidecar_script(
+                "/run/loom-sidecar", "/run/node-a.key", "node-a",
+                "/dns4/vps.example.test/udp/54321/quic-v1/p2p/peer",
+                "/ip4/127.0.0.1/udp/0/quic-v1", "/run/checkpoints",
+                "127.0.0.1:0", ["node-a=peer-a"], "/run/sidecar.log",
+                "/run/sidecar.pid"),
+            RUNNER.server_script("/opt/jdk/bin/java", "/run/paperclip.jar",
+                                 "/run/server", "/run/proc", "server-a"),
+            RUNNER.discover_port_script(30000),
+        )
+        for script in scripts:
+            with self.subTest(script=script.splitlines()[0]):
+                completed = subprocess.run(["sh", "-n"], input=script,
+                                           text=True, capture_output=True)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_server_script_keeps_the_console_fifo_writer_open(self):
+        script = RUNNER.server_script("/opt/jdk/bin/java", "/run/paperclip.jar",
+                                      "/run/server", "/run/proc", "server-a")
+        self.assertIn("mkfifo", script)
+        self.assertIn("3>", script)
+        self.assertIn("< /run/proc/server-a.fifo", script)
+        self.assertIn("-XX:ActiveProcessorCount=4", script)
+        self.assertIn("mkdir -p /run/server /run/proc", script)
+
+
+class TarSafetyTest(unittest.TestCase):
+    def test_relative_path_gate(self):
+        self.assertEqual(RUNNER.validate_relative_path("world/players/data/x.dat",
+                                                       "member"),
+                         "world/players/data/x.dat")
+        for bad in ("/etc/passwd", "../escape", "a/../../b", "./a", "a//b",
+                    "a\\b", "", "a\x00b", "a/./b"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_relative_path(bad, "member")
+
+    def test_extract_tar_accepts_only_the_allowlisted_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = tar_bytes([("world/players/stats/x.json", b"{}")])
+            extracted = RUNNER.extract_tar_bytes(
+                data, Path(directory) / "out", {"world/players/stats/x.json"})
+            self.assertEqual(extracted, {"world/players/stats/x.json"})
+            self.assertEqual(
+                (Path(directory) / "out" / "world" / "players" / "stats"
+                 / "x.json").read_bytes(), b"{}")
+
+    def test_extract_tar_rejects_escape_unexpected_links_and_missing(self):
+        cases = (
+            (tar_bytes([("../escape.txt", b"x")]), {"allowed.txt"}),
+            (tar_bytes([("/absolute.txt", b"x")]), {"absolute.txt"}),
+            (tar_bytes([("extra.txt", b"x")]), {"allowed.txt"}),
+            (tar_bytes([("allowed.txt", b"x"), ("allowed.txt", b"y")]),
+             {"allowed.txt"}),
+            (tar_bytes([]), {"allowed.txt"}),
+        )
+        for data, allowed in cases:
+            with self.subTest(allowed=allowed):
+                with tempfile.TemporaryDirectory() as directory:
+                    destination = Path(directory) / "out"
+                    with self.assertRaises(MIGRATION.MigrationError):
+                        RUNNER.extract_tar_bytes(data, destination, allowed)
+                    self.assertFalse((Path(directory) / "escape.txt").exists())
+        link = tarfile.TarInfo("allowed.txt")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(MIGRATION.MigrationError):
+                RUNNER.extract_tar_bytes(tar_bytes([("allowed.txt", link)]),
+                                         Path(directory) / "out", {"allowed.txt"})
+
+    def test_member_limits_and_write_stream(self):
+        self.assertGreaterEqual(RUNNER.tar_member_limit("x.dat"), 64 << 20)
+        self.assertGreaterEqual(RUNNER.tar_member_limit("x.json"), 16 << 20)
+        self.assertGreaterEqual(RUNNER.tar_member_limit("r.0.0.mca"), 64 << 20)
+        self.assertLess(RUNNER.tar_member_limit("x.bin"), 64 << 20)
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            (stage / "logs").mkdir()
+            (stage / "logs" / "a.log").write_bytes(b"hello")
+            buffer = io.BytesIO()
+            RUNNER.write_tar_stream(stage, buffer)
+            names = []
+            with tarfile.open(fileobj=io.BytesIO(buffer.getvalue())) as archive:
+                names = archive.getnames()
+            self.assertIn("logs/a.log", names)
+            self.assertIn("logs", names)
+
+    def test_write_stream_refuses_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            (stage / "target").write_text("x")
+            os.symlink(stage / "target", stage / "link")
+            with self.assertRaises(MIGRATION.MigrationError):
+                RUNNER.write_tar_stream(stage, io.BytesIO())
+
+
+class FakePullHost:
+    label = "fake-node"
+    root = MARKER
+    directory = "world/region"
+
+    def __init__(self, tar_data):
+        self.tar_data = tar_data
+        self.pulled = None
+
+    def region_directory(self, server_directory):
+        return self.directory
+
+    def existing_files(self, server_directory, candidates):
+        return list(candidates)
+
+    def pull_files(self, server_directory, relative_paths):
+        self.pulled = list(relative_paths)
+        return self.tar_data
+
+
+class AuditBundleTest(unittest.TestCase):
+    def advancements(self):
+        return f"world/players/advancements/{PLAYER_UUID}.json"
+
+    def bundle(self, directory):
+        return (f"world/players/data/{PLAYER_UUID}.dat",
+                f"world/players/stats/{PLAYER_UUID}.json",
+                "world/region/r.0.0.mca")
+
+    def test_bundle_pulls_only_player_triple_and_exact_region_file(self):
+        names = (f"world/players/data/{PLAYER_UUID}.dat",
+                 f"world/players/stats/{PLAYER_UUID}.json",
+                 self.advancements(),
+                 "world/region/r.0.0.mca")
+        data = tar_bytes([(names[0], b"data"), (names[1], b"{}"),
+                          (names[2], b"{}"), (names[3], b"anvil")])
+        host = FakePullHost(data)
+        with tempfile.TemporaryDirectory() as directory:
+            destination = RUNNER.pull_audit_bundle(
+                host, "/run/server", PLAYER_UUID, (2, 1),
+                Path(directory) / "bundle")
+            self.assertEqual(host.pulled, list(names))
+            self.assertTrue((Path(destination) / names[0]).is_file())
+
+    def test_bundle_rejects_unexpected_members(self):
+        names = (f"world/players/data/{PLAYER_UUID}.dat",
+                 f"world/players/stats/{PLAYER_UUID}.json",
+                 self.advancements(),
+                 "world/region/r.0.0.mca")
+        data = tar_bytes([(names[0], b"data"), (names[1], b"{}"),
+                          (names[2], b"{}"), (names[3], b"anvil"),
+                          ("world/level.dat", b"x")])
+        host = FakePullHost(data)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(MIGRATION.MigrationError):
+                RUNNER.pull_audit_bundle(host, "/run/server", PLAYER_UUID,
+                                         (2, 1), Path(directory) / "bundle")
+
+    def test_region_file_names_use_chunk_coordinates(self):
+        self.assertEqual(RUNNER.region_file_for((832, 800)), "r.26.25.mca")
+        self.assertEqual(RUNNER.region_file_for((800, 800)), "r.25.25.mca")
+
+
+class FakePgidHost:
+    label = "fake-vps"
+    root = MARKER
+
+    def __init__(self, stubborn=False):
+        self.stubborn = stubborn
+        self.scripts = []
+        self.terminated = False
+        self.killed = False
+
+    def run(self, script, timeout=None, check=True):
+        self.scripts.append(script)
+        if script.startswith("cat "):
+            return RUNNER._Completed(0, "4321", "")
+        if "/proc/$pid/stat" in script:
+            marker_ok = 1 if MARKER in script else 0
+            return RUNNER._Completed(0, f"4321 4321 4321 {marker_ok}\n", "")
+        if script.startswith("kill -TERM"):
+            self.terminated = True
+            return RUNNER._Completed(0, "", "")
+        if script.startswith("kill -KILL"):
+            self.killed = True
+            return RUNNER._Completed(0, "", "")
+        return RUNNER._Completed(0, "", "")
+
+    def text(self, script, timeout=None):
+        self.scripts.append(script)
+        if "/proc/[0-9]*/stat" in script:
+            if self.killed:
+                return ""
+            if self.stubborn:
+                return "4321\n"
+            return "" if self.terminated else "4321\n"
+        return ""
+
+    def _run_bytes(self, script, timeout=None):
+        self.scripts.append(script)
+        if script.startswith("kill -0 -4321"):
+            if self.killed:
+                alive = False
+            elif self.stubborn:
+                alive = True
+            else:
+                alive = not self.terminated
+            return RUNNER._Completed(0 if alive else 1, b"", b"")
+        return RUNNER._Completed(0, b"", b"")
+
+
+class FakeConsole:
+    def __init__(self):
+        self.log = Path("/tmp/fake.log")
+
+    def sync(self):
+        return 0
+
+
+class ProcessGroupTest(unittest.TestCase):
+    def test_stop_signals_only_the_recorded_pgid_with_term(self):
+        host = FakePgidHost()
+        process = RUNNER.RemoteProcess(host, "server-a", 4321, "/run/pid",
+                                       FakeConsole())
+        process.stop(grace=0.1)
+        self.assertTrue(host.terminated)
+        self.assertFalse(host.killed)
+        joined = "\n".join(host.scripts)
+        self.assertIn("kill -TERM -4321", joined)
+        self.assertNotIn("kill -TERM 4321", joined)
+        self.assertNotIn("pkill", joined)
+
+    def test_stubborn_group_falls_back_to_kill(self):
+        host = FakePgidHost(stubborn=True)
+        process = RUNNER.RemoteProcess(host, "server-a", 4321, "/run/pid",
+                                       FakeConsole())
+        process.stop(grace=0.05)
+        self.assertTrue(host.terminated)
+        self.assertTrue(host.killed)
+        joined = "\n".join(host.scripts)
+        self.assertIn("kill -KILL -4321", joined)
+
+    def test_pgid_one_is_never_signalled(self):
+        host = FakePgidHost()
+        process = RUNNER.RemoteProcess(host, "server-a", 1, "/run/pid",
+                                       FakeConsole())
+        with self.assertRaises(MIGRATION.MigrationError):
+            process.stop(grace=0.1)
+        self.assertFalse(host.terminated)
+
+
+class FakeLogHost:
+    label = "fake-node"
+
+    def __init__(self, content=b""):
+        self.content = content
+        self.calls = []
+
+    def _run_bytes(self, script, timeout=None):
+        self.calls.append(script)
+        match = re.search(r"tail -c \+(\d+) ", script)
+        start = int(match.group(1)) - 1
+        return RUNNER._Completed(0, self.content[start:], b"")
+
+
+class RemoteLogTest(unittest.TestCase):
+    def test_remote_log_mirror_yields_only_complete_lines(self):
+        host = FakeLogHost(b"one\ntwo\npart")
+        with tempfile.TemporaryDirectory() as directory:
+            log = RUNNER.RemoteLog(host, "/run/log", None,
+                                   Path(directory) / "mirror.log", "log")
+            lines = list(log.lines(0.05, 0))
+            self.assertEqual(lines, ["one\n", "two\n"])
+            host.content = b"one\ntwo\npartial line\n"
+            lines = list(log.lines(0.05, 0))
+            self.assertEqual(lines, ["one\n", "two\n", "partial line\n"])
+
+    def test_wait_remote_pgid_requires_pid_equals_pgid_equals_sid(self):
+        host = FakePgidHost()
+        self.assertEqual(RUNNER.wait_remote_pgid(host, "/run/pid", MARKER,
+                                                 "label", timeout=0.2), 4321)
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.wait_remote_pgid(host, "/run/pid", "/other/marker",
+                                    "label", timeout=0.2)
+
+    def test_pgid_probe_scripts_use_proc_and_are_valid_shell(self):
+        probe = RUNNER.pgid_probe_script(4321, MARKER)
+        group = RUNNER.group_marker_script(4321, MARKER)
+        for script in (probe, group):
+            self.assertIn("/proc", script)
+            self.assertIn("/stat", script)
+            self.assertIn("sed 's/^.*) //'", script)
+            self.assertIn("tr '", script)
+            self.assertNotIn("ps -o", script)
+            completed = subprocess.run(["sh", "-n"], input=script, text=True,
+                                       capture_output=True)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/proc/$pid/stat", probe)
+        self.assertIn("/proc/[0-9]*/stat", group)
+        self.assertIn(MARKER, probe)
+        self.assertIn(MARKER, group)
+
+    def test_startup_record_parser_handles_pretty_json(self):
+        payload = json.dumps({"node_id": "12D3KooPeer",
+                              "listen_addresses": ["/ip4/0.0.0.0/udp/9/quic-v1"]},
+                             indent=2)
+        class Console:
+            name = "coordinator.log"
+            def lines(self, seconds, offset=0):
+                for line in payload.splitlines(keepends=True):
+                    yield line
+        record = RUNNER.read_remote_startup(Console(), 1)
+        self.assertEqual(record["node_id"], "12D3KooPeer")
+
+
+class ServerConfigurationTest(unittest.TestCase):
+    def test_setup_and_formal_configuration_bind_all_interfaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            setup = Path(directory) / "setup"
+            RUNNER.render_remote_setup_server(
+                setup, "node-a", "127.0.0.1:5000", ["100,100"])
+            properties = (setup / "server.properties").read_text()
+            self.assertIn("server-ip=0.0.0.0\n", properties)
+            self.assertIn("server-port=0\n", properties)
+            formal = Path(directory) / "formal"
+            RUNNER.render_remote_formal_server(
+                formal, "node-a", 30001, "127.0.0.1:5000", ["100,100"])
+            properties = (formal / "server.properties").read_text()
+            self.assertIn("server-ip=0.0.0.0\n", properties)
+            self.assertIn("server-port=30001\n", properties)
+            self.assertIn("accepts-transfers=true\n", properties)
+            MIGRATION.assert_migration_configuration(formal, "node-a", "100,100")
+
+    def test_player_snapshot_digest_and_no_save_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory)
+            for relative in RUNNER.player_relative_paths(PLAYER_UUID):
+                path = server / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode())
+            snapshot = MIGRATION.snapshot_player_files(server, PLAYER_UUID)
+            self.assertEqual(set(snapshot), {"player_data", "stats", "advancements"})
+            self.assertIsNotNone(snapshot["player_data"])
+            MIGRATION.validate_source_unchanged(snapshot, dict(snapshot))
+            changed = dict(snapshot)
+            changed["player_data"] = "b" * 64
+            with self.assertRaises(MIGRATION.MigrationError):
+                MIGRATION.validate_source_unchanged(snapshot, changed)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
