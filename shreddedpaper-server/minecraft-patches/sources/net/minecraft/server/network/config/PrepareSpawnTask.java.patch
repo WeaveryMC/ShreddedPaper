@@ -1,6 +1,6 @@
 --- a/net/minecraft/server/network/config/PrepareSpawnTask.java
 +++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
-@@ -4,6 +_,8 @@
+@@ -4,6 +4,8 @@
  import java.util.Optional;
  import java.util.concurrent.CompletableFuture;
  import java.util.function.Consumer;
@@ -9,7 +9,55 @@
  import net.minecraft.core.BlockPos;
  import net.minecraft.network.Connection;
  import net.minecraft.network.protocol.Packet;
-@@ -132,9 +_,9 @@
+@@ -40,6 +42,7 @@
+     private final com.mojang.authlib.GameProfile profile;
+     private final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener;
+     private boolean newPlayer;
++    private io.multipaper.shreddedpaper.loom.LoomPlayerSession.JoinAdmission loomJoinAdmission; // ShreddedPaper - pollable player-session admission
+ 
+     public PrepareSpawnTask(final MinecraftServer server, final com.mojang.authlib.GameProfile profile, final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener) {
+         this.profile = profile;
+@@ -52,6 +55,16 @@
+ 
+     @Override
+     public void start(final Consumer<Packet<?>> connection) {
++        if (io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom.playerMigrationEnabled) { // ShreddedPaper
++            this.loomJoinAdmission = io.multipaper.shreddedpaper.loom.LoomPlayerSession.beginJoin( // ShreddedPaper
++                this.server, this.nameAndId.id(), this.listener.isTransferred()); // ShreddedPaper - real network transfer intent
++            this.state = new PrepareSpawnTask.AwaitingPlayerSession(); // ShreddedPaper - never block the configuration thread
++            return; // ShreddedPaper
++        } // ShreddedPaper
++        this.startAfterAdmission(); // ShreddedPaper
++    }
++
++    private void startAfterAdmission() { // ShreddedPaper - restored files precede both default player-data loads
+         try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
+             Optional<ValueInput> loadedData = this.server
+                 .getPlayerList()
+@@ -116,6 +129,17 @@
+ 
+     @Override
+     public boolean tick() {
++        if (this.state instanceof PrepareSpawnTask.AwaitingPlayerSession) { // ShreddedPaper
++            io.multipaper.shreddedpaper.loom.LoomPlayerSession.JoinStatus joinStatus = this.loomJoinAdmission.poll(); // ShreddedPaper
++            if (joinStatus == io.multipaper.shreddedpaper.loom.LoomPlayerSession.JoinStatus.PENDING) return false; // ShreddedPaper
++            if (joinStatus == io.multipaper.shreddedpaper.loom.LoomPlayerSession.JoinStatus.FAILED) { // ShreddedPaper
++                LOGGER.warn("Loom player-session admission failed for {}", this.nameAndId.id(), this.loomJoinAdmission.failure()); // ShreddedPaper
++                this.listener.connection.disconnect(net.minecraft.network.chat.Component.literal("Loom player-session admission failed; source fallback is disabled")); // ShreddedPaper
++                this.state = null; // ShreddedPaper
++                return true; // ShreddedPaper
++            } // ShreddedPaper
++            this.startAfterAdmission(); // ShreddedPaper - only after query/acquire/restore completes
++        } // ShreddedPaper
+         return switch (this.state) {
+             case null -> false;
+             case PrepareSpawnTask.Preparing preparing -> {
+@@ -128,13 +152,14 @@
+                 }
+             }
+             case PrepareSpawnTask.Ready ignored -> true;
++            case PrepareSpawnTask.AwaitingPlayerSession ignored -> throw new IllegalStateException("unpolled player-session admission"); // ShreddedPaper
+             default -> throw new MatchException(null, null);
          };
      }
  
@@ -21,22 +69,53 @@
          } else {
              throw new IllegalStateException("Player spawn was not ready");
          }
-@@ -264,7 +_,14 @@
+@@ -147,6 +172,7 @@
+     }
+ 
+     public void close() {
++        if (this.loomJoinAdmission != null) io.multipaper.shreddedpaper.loom.LoomPlayerSession.cancelJoin(this.nameAndId.id(), this.loomJoinAdmission); // ShreddedPaper
+         if (this.state instanceof PrepareSpawnTask.Preparing preparing) {
+             preparing.cancel();
+         }
+@@ -264,7 +290,14 @@
              this.spawnLevel.getChunkSource().addTicketWithRadius(TicketType.PLAYER_SPAWN, ChunkPos.containing(BlockPos.containing(this.spawnPosition)), 3);
          }
  
 -        public ServerPlayer spawn(final Connection connection, final CommonListenerCookie cookie) {
 +        public void spawn(final Connection connection, final CommonListenerCookie cookie) { // ShreddedPaper - return void
++            if (PrepareSpawnTask.this.loomJoinAdmission != null
++                && !PrepareSpawnTask.this.loomJoinAdmission.matchesTransferIntent(cookie.transferred())) { // ShreddedPaper
++                connection.disconnect(net.minecraft.network.chat.Component.literal("Loom transfer intent changed during configuration")); // ShreddedPaper
++                return; // ShreddedPaper
++            } // ShreddedPaper
 +            Runnable scheduleSpawn = () -> ShreddedPaper.ensureSync(this.spawnLevel, BlockPos.containing(this.spawnPosition), () -> { // ShreddedPaper - spawn on spawn positions' thread
 +            if (!connection.isConnected()) return; // ShreddedPaper - ensure still connected before continuing
              ChunkPos spawnChunk = ChunkPos.containing(BlockPos.containing(this.spawnPosition));
              this.spawnLevel.waitForEntities(spawnChunk, 3);
              // Paper start - configuration api - possibly use legacy saved server player instance
-@@ -315,8 +_,14 @@
-                     player.loadAndSpawnEnderPearls(tag);
-                     player.loadAndSpawnParentVehicle(tag);
-                 });
+@@ -310,16 +343,33 @@
+                 }
+                 // Paper end - Entity#getEntitySpawnReason
+                 player.snapTo(this.spawnPosition, this.spawnAngle.x, this.spawnAngle.y);
+-                PrepareSpawnTask.this.server.getPlayerList().placeNewPlayer(connection, player, cookie);
+-                input.ifPresent(tag -> {
+-                    player.loadAndSpawnEnderPearls(tag);
+-                    player.loadAndSpawnParentVehicle(tag);
+-                });
 -                return player;
++                try { // ShreddedPaper - never fall back to the source after a placement failure
++                    PrepareSpawnTask.this.server.getPlayerList().placeNewPlayer(connection, player, cookie);
++                    input.ifPresent(tag -> {
++                        player.loadAndSpawnEnderPearls(tag);
++                        player.loadAndSpawnParentVehicle(tag);
++                    });
++                } catch (RuntimeException | Error placementFailure) { // ShreddedPaper
++                    connection.disconnect(net.minecraft.network.chat.Component.literal("Loom target placement failed; source fallback is disabled")); // ShreddedPaper
++                    throw placementFailure; // ShreddedPaper
++                } // ShreddedPaper
++                if (PrepareSpawnTask.this.loomJoinAdmission != null) { // ShreddedPaper
++                    io.multipaper.shreddedpaper.loom.LoomPlayerSession.joinComplete(PrepareSpawnTask.this.server, player, connection); // ShreddedPaper - asynchronous, same transfer identity
++                } // ShreddedPaper
 +                // return player; // ShreddedPaper - return void
              }
 +            }); // ShreddedPaper - spawn on spawn positions' thread
@@ -48,3 +127,10 @@
          }
      }
  
+-    private sealed interface State permits PrepareSpawnTask.Preparing, PrepareSpawnTask.Ready {
++    private final class AwaitingPlayerSession implements PrepareSpawnTask.State { // ShreddedPaper
++    }
++
++    private sealed interface State permits PrepareSpawnTask.AwaitingPlayerSession, PrepareSpawnTask.Preparing, PrepareSpawnTask.Ready {
+     }
+ }

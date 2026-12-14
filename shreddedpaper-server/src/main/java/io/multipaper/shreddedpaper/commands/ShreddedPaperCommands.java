@@ -15,6 +15,7 @@ public class ShreddedPaperCommands {
                 new LoomTickProbeCommand(),
                 new LoomCheckpointProbeCommand(),
                 new LoomMigrationProbeCommand(),
+                new LoomPlayerMigrationCommand(),
                 new LoomWorldStoreProbeCommand()
         }) {
             COMMANDS.put(command.getName(), command);
