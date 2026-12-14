@@ -21,6 +21,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -159,21 +160,13 @@ public final class LoomPlayerSession implements AutoCloseable {
         }
         return session.call(playerId, () -> {
             PlayerSessionView metadata = session.rpc.query(playerId);
+            require(metadata.playerUuid().equals(playerId), "query returned a different player");
             requireRestorableTarget(metadata, session.nodeId);
             PrepareJoinResult join = session.rpc.prepareJoin(playerId, metadata.transferId(),
-                    metadata.sessionEpoch(), metadata.snapshotChecksum());
+                    metadata.sessionEpoch(), metadata.snapshotChecksum(), true);
             require(join.restoreRequired(), "an already ACTIVE target has no prepare-target snapshot");
-            LoomPlayerSnapshot source = LoomPlayerSnapshot.decode(join.snapshot(), playerId);
             Destination previous = DESTINATIONS.get(playerId);
-            Destination destination;
-            if (previous != null) {
-                require(previous.target().equals(target) && previous.source().equals(source)
-                                && sameTransfer(previous.session(), metadata),
-                        "prepare-target cannot change an existing transfer destination or payload");
-                destination = previous;
-            } else {
-                destination = new Destination(metadata, source, LoomPlayerDestination.apply(source, target), target);
-            }
+            Destination destination = restoreDestination(metadata, join, target, previous);
             destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
                     advancementsFile(server, playerId));
             DESTINATIONS.put(playerId, destination);
@@ -181,7 +174,7 @@ public final class LoomPlayerSession implements AutoCloseable {
             requireRegionRuntime().awaitGameplayWritable(targetRegion).join();
             PlayerSessionView ready = session.rpc.targetReady(playerId, metadata.transferId(),
                     metadata.sessionEpoch(), metadata.snapshotChecksum());
-            require(ready.sessionEpoch() == metadata.sessionEpoch(), "TARGET_READY changed the session epoch");
+            require(sameTransfer(metadata, ready), "TARGET_READY changed the immutable transfer identity");
             return "LOOM_PLAYER_MIGRATION_TARGET_READY player=" + playerId + " transferId="
                     + metadata.transferId() + " epoch=" + metadata.sessionEpoch()
                     + " checksum=" + metadata.snapshotChecksum();
@@ -201,10 +194,21 @@ public final class LoomPlayerSession implements AutoCloseable {
         }
         return session.call(playerId, () -> {
             PlayerSessionView metadata = session.rpc.query(playerId);
+            require(metadata.playerUuid().equals(playerId), "query returned a different player");
             require(metadata.sourceNodeId().equals(session.nodeId)
                             && (metadata.state() == PlayerSessionView.State.TARGET_READY
-                            || metadata.state() == PlayerSessionView.State.COMMITTED),
-                    "source commit requires TARGET_READY (or an idempotent COMMITTED retry)");
+                            || metadata.state() == PlayerSessionView.State.COMMITTED
+                            || metadata.state() == PlayerSessionView.State.ACTIVE),
+                    "source commit requires TARGET_READY or an idempotent COMMITTED/ACTIVE retry");
+            if (metadata.state() == PlayerSessionView.State.ACTIVE) {
+                require(metadata.transferSent() && metadata.ownerNodeId().equals(metadata.targetNodeId())
+                                && !metadata.targetNodeId().isEmpty()
+                                && !metadata.targetNodeId().equals(session.nodeId)
+                                && !metadata.transferId().isEmpty() && metadata.sessionEpoch() > 1
+                                && metadata.transferSourceEpoch() == metadata.sessionEpoch() - 1
+                                && metadata.snapshotChecksum().matches("[0-9a-f]{64}") && metadata.snapshotSize() > 0,
+                        "source ACTIVE retry requires a complete transferred tombstone with transferSent=true");
+            }
             ServerPlayer player = requireOnline(server, playerId);
             if (!LoomPlayerMigration.isPlayerQuiesced(playerId)) {
                 throw new IllegalStateException("source migration barrier is missing; commit is fail-closed");
@@ -214,25 +218,37 @@ public final class LoomPlayerSession implements AutoCloseable {
             }
             PlayerSessionView committed = session.rpc.commit(playerId, metadata.transferId(),
                     metadata.sessionEpoch(), metadata.snapshotChecksum());
-            require(committed.state() == PlayerSessionView.State.COMMITTED
-                            || committed.state() == PlayerSessionView.State.ACTIVE,
+            require((committed.state() == PlayerSessionView.State.COMMITTED
+                            || committed.state() == PlayerSessionView.State.ACTIVE)
+                            && sameTransfer(metadata, committed)
+                            && (!metadata.transferSent() || committed.transferSent()),
                     "Commit did not commit the target session");
             if (LoomPlayerMigration.isTargetReady(playerId)) {
                 LoomPlayerMigration.markCommitted(playerId);
             }
             String committedRecord = "LOOM_PLAYER_MIGRATION_COMMITTED player=" + playerId
                     + " transferId=" + metadata.transferId() + " epoch=" + metadata.sessionEpoch();
-            if (!LoomPlayerMigration.isTransferSent(playerId)) {
-                if (!player.connection.connection.isConnected()) {
-                    throw new IllegalStateException("source player disconnected before transfer");
+            if (!committed.transferSent()) {
+                if (!LoomPlayerMigration.isTransferSent(playerId)) {
+                    if (!player.connection.connection.isConnected()) {
+                        throw new IllegalStateException("source player disconnected before transfer");
+                    }
+                    // Connection.send is thread-safe. Scheduling this on the quiesced player scheduler
+                    // would never run. Mark locally immediately after queuing so a failed Mark RPC retry
+                    // cannot enqueue a second transfer. The Region remains frozen until durable success.
+                    player.connection.send(new ClientboundTransferPacket(host, port));
+                    LoomPlayerMigration.markTransferSent(playerId);
                 }
-                // Connection.send is thread-safe. Scheduling this on the quiesced player scheduler
-                // would never run. Resume the Region only after queuing transfer so onDisconnect can
-                // remove the player; gameplay packets and player saves remain sealed until then.
-                player.connection.send(new ClientboundTransferPacket(host, port));
-                LoomPlayerMigration.markTransferSent(playerId);
-                LoomPlayerMigration.resumeSourceTickForTransfer(playerId);
+                PlayerSessionView marked = session.rpc.markTransferSent(playerId, metadata.transferId(),
+                        metadata.sessionEpoch(), metadata.snapshotChecksum());
+                require(marked.transferSent() && sameTransfer(committed, marked),
+                        "MarkTransferSent did not durably confirm the committed transfer");
             }
+            if (!LoomPlayerMigration.isTransferSent(playerId)) {
+                // An authority-side sent marker is sufficient idempotent evidence; never send twice.
+                LoomPlayerMigration.markTransferSent(playerId);
+            }
+            LoomPlayerMigration.resumeSourceTickForTransfer(playerId);
             return List.of(committedRecord, "LOOM_PLAYER_MIGRATION_TRANSFER_SENT player=" + playerId
                     + " transferId=" + metadata.transferId() + " host=" + host + " port=" + port);
         });
@@ -300,9 +316,13 @@ public final class LoomPlayerSession implements AutoCloseable {
         PlayerSessionView metadata = context.session();
         session.call(playerId, () -> session.rpc.joinComplete(playerId, metadata.transferId(),
                 metadata.sessionEpoch(), metadata.snapshotChecksum())).whenComplete((completed, failure) -> {
+            String recoveryRecord = recoveryRecord(context, failure);
             if (failure == null) {
                 LOGGER.info("LOOM_PLAYER_MIGRATION_ADMITTED player={} transferId={} epoch={} transferred=true",
                         playerId, metadata.transferId(), metadata.sessionEpoch());
+                if (recoveryRecord != null) {
+                    LOGGER.info(recoveryRecord);
+                }
                 return;
             }
             LOGGER.error("LOOM_PLAYER_MIGRATION_ADMIT_FAILED player={} transferId={} error={}",
@@ -330,12 +350,13 @@ public final class LoomPlayerSession implements AutoCloseable {
                 throw new IllegalStateException("TRANSFER intent has no player session to resume");
             }
             PlayerSessionView active = this.rpc.acquire(playerId);
-            return new JoinContext(active, false);
+            return new JoinContext(active, false, false);
         }
+        require(metadata.playerUuid().equals(playerId), "query returned a different player");
         if (metadata.state() == PlayerSessionView.State.ACTIVE && metadata.transferId().isEmpty()) {
             require(!transferredIntent, "TRANSFER intent cannot become a pristine ordinary Acquire");
             require(metadata.ownerNodeId().equals(this.nodeId), "player is ACTIVE on another node");
-            return new JoinContext(this.rpc.acquire(playerId), false);
+            return new JoinContext(this.rpc.acquire(playerId), false, false);
         }
         require(metadata.targetNodeId().equals(this.nodeId) && !metadata.sourceNodeId().equals(this.nodeId),
                 "transferred player is not assigned to this target; source tombstones are rejected");
@@ -346,25 +367,68 @@ public final class LoomPlayerSession implements AutoCloseable {
         if (metadata.state() == PlayerSessionView.State.ACTIVE) {
             require(metadata.ownerNodeId().equals(this.nodeId), "transferred player is ACTIVE on another node");
             PrepareJoinResult join = this.rpc.prepareJoin(playerId, metadata.transferId(),
-                    metadata.sessionEpoch(), metadata.snapshotChecksum());
+                    metadata.sessionEpoch(), metadata.snapshotChecksum(), transferredIntent);
             require(!join.restoreRequired(), "ACTIVE target unexpectedly requires a restore");
-            return new JoinContext(metadata, true);
+            return new JoinContext(metadata, true, false);
         }
         require(metadata.state() == PlayerSessionView.State.COMMITTED
                         && metadata.ownerNodeId().equals(this.nodeId),
                 "target join requires COMMITTED ownership; SEALING/SEALED/TARGET_READY are not admitted");
-        require(transferredIntent, "the first COMMITTED target join requires a real TRANSFER intent");
+        require(transferredIntent || metadata.transferSent(),
+                "an unsent COMMITTED target requires a real TRANSFER intent; ordinary LOGIN requires transferSent=true");
         PrepareJoinResult join = this.rpc.prepareJoin(playerId, metadata.transferId(),
-                metadata.sessionEpoch(), metadata.snapshotChecksum());
-        require(join.restoreRequired(), "COMMITTED target did not return its original snapshot");
-        LoomPlayerSnapshot source = LoomPlayerSnapshot.decode(join.snapshot(), playerId);
+                metadata.sessionEpoch(), metadata.snapshotChecksum(), transferredIntent);
         Destination destination = DESTINATIONS.get(playerId);
+        JoinContext context = recoveryContext(metadata, join, destination, transferredIntent);
+        destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
+                advancementsFile(server, playerId));
+        return context;
+    }
+
+    /** Rebuilds restart-lost destination state only from the same immutable authority snapshot. */
+    static Destination restoreDestination(PlayerSessionView metadata, PrepareJoinResult join,
+                                          LoomPlayerDestination.TargetWorld target, Destination previous) throws IOException {
+        LoomPlayerSnapshot source = originalSnapshot(metadata, join);
+        if (previous != null) {
+            require(previous.target().equals(target) && previous.source().equals(source)
+                            && sameTransfer(previous.session(), metadata),
+                    "prepare-target cannot change an existing transfer destination or payload");
+            return previous;
+        }
+        return new Destination(metadata, source, LoomPlayerDestination.apply(source, target), target);
+    }
+
+    /** Validates the prepared destination before any target file is replaced. */
+    static JoinContext recoveryContext(PlayerSessionView metadata, PrepareJoinResult join,
+                                       Destination destination, boolean transferredIntent) throws IOException {
+        LoomPlayerSnapshot source = originalSnapshot(metadata, join);
         require(destination != null && sameTransfer(destination.session(), metadata)
                         && destination.source().equals(source),
                 "prepare-target must retain a matching destination before a transferred join");
-        destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
-                advancementsFile(server, playerId));
-        return new JoinContext(metadata, true);
+        return new JoinContext(metadata, true,
+                !transferredIntent && metadata.state() == PlayerSessionView.State.COMMITTED
+                        && metadata.transferSent() && join.restoreRequired());
+    }
+
+    private static LoomPlayerSnapshot originalSnapshot(PlayerSessionView metadata, PrepareJoinResult join) throws IOException {
+        Objects.requireNonNull(metadata, "metadata");
+        Objects.requireNonNull(join, "join");
+        require(join.restoreRequired(), "transferred target did not return its original snapshot");
+        require(sameTransfer(metadata, join.session()), "PrepareJoin changed the transfer identity");
+        byte[] snapshot = join.snapshot();
+        require(snapshot.length == metadata.snapshotSize() && checksum(snapshot).equals(metadata.snapshotChecksum()),
+                "PrepareJoin snapshot size or checksum does not match the query");
+        return LoomPlayerSnapshot.decode(snapshot, metadata.playerUuid());
+    }
+
+    static String recoveryRecord(JoinContext context, Throwable failure) {
+        if (failure != null || !context.recovery()) {
+            return null;
+        }
+        PlayerSessionView metadata = context.session();
+        return "LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED player=" + metadata.playerUuid()
+                + " transferId=" + metadata.transferId() + " epoch=" + metadata.sessionEpoch()
+                + " checksum=" + metadata.snapshotChecksum() + " resumed=true";
     }
 
     private static Captured captureOnRegionThread(MinecraftServer server, ServerPlayer player) {
@@ -444,9 +508,12 @@ public final class LoomPlayerSession implements AutoCloseable {
     }
 
     private static boolean sameTransfer(PlayerSessionView left, PlayerSessionView right) {
-        return left.playerUuid().equals(right.playerUuid()) && left.transferId().equals(right.transferId())
+        return left.playerUuid().equals(right.playerUuid()) && left.sourceNodeId().equals(right.sourceNodeId())
+                && left.targetNodeId().equals(right.targetNodeId()) && left.transferId().equals(right.transferId())
                 && left.sessionEpoch() == right.sessionEpoch()
-                && left.snapshotChecksum().equals(right.snapshotChecksum());
+                && left.transferSourceEpoch() == right.transferSourceEpoch()
+                && left.snapshotChecksum().equals(right.snapshotChecksum())
+                && left.snapshotSize() == right.snapshotSize();
     }
 
     static String sealedRecord(UUID playerId, String transferId, long epoch, String target, String checksum) {
@@ -573,7 +640,9 @@ public final class LoomPlayerSession implements AutoCloseable {
         PlayerSessionView seal(UUID playerId, String transferId, long epoch, byte[] snapshot, String checksum);
         PlayerSessionView targetReady(UUID playerId, String transferId, long epoch, String checksum);
         PlayerSessionView commit(UUID playerId, String transferId, long epoch, String checksum);
-        PrepareJoinResult prepareJoin(UUID playerId, String transferId, long epoch, String checksum);
+        PlayerSessionView markTransferSent(UUID playerId, String transferId, long epoch, String checksum);
+        PrepareJoinResult prepareJoin(UUID playerId, String transferId, long epoch, String checksum,
+                                      boolean transferredIntent);
         PlayerSessionView joinComplete(UUID playerId, String transferId, long epoch, String checksum);
         @Override void close();
     }
@@ -593,8 +662,12 @@ public final class LoomPlayerSession implements AutoCloseable {
         @Override public PlayerSessionView commit(UUID id, String transferId, long epoch, String checksum) {
             return this.client.commit(id, transferId, epoch, checksum);
         }
-        @Override public PrepareJoinResult prepareJoin(UUID id, String transferId, long epoch, String checksum) {
-            return this.client.prepareJoin(id, transferId, epoch, checksum);
+        @Override public PlayerSessionView markTransferSent(UUID id, String transferId, long epoch, String checksum) {
+            return this.client.markTransferSent(id, transferId, epoch, checksum);
+        }
+        @Override public PrepareJoinResult prepareJoin(UUID id, String transferId, long epoch, String checksum,
+                                                       boolean transferredIntent) {
+            return this.client.prepareJoin(id, transferId, epoch, checksum, transferredIntent);
         }
         @Override public PlayerSessionView joinComplete(UUID id, String transferId, long epoch, String checksum) {
             return this.client.joinComplete(id, transferId, epoch, checksum);
@@ -635,8 +708,8 @@ public final class LoomPlayerSession implements AutoCloseable {
     }
 
     public enum JoinStatus { PENDING, READY, FAILED }
-    record JoinContext(PlayerSessionView session, boolean transferred) { }
-    private record Destination(PlayerSessionView session, LoomPlayerSnapshot source,
-                               LoomPlayerSnapshot mapped, LoomPlayerDestination.TargetWorld target) { }
+    record JoinContext(PlayerSessionView session, boolean transferred, boolean recovery) { }
+    record Destination(PlayerSessionView session, LoomPlayerSnapshot source,
+                       LoomPlayerSnapshot mapped, LoomPlayerDestination.TargetWorld target) { }
     private record Captured(LoomPlayerSnapshot snapshot) { }
 }
