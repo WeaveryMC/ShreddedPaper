@@ -579,6 +579,35 @@ class LaunchFailureTest(unittest.TestCase):
             self.assertEqual(call.kwargs["env"]["CGO_ENABLED"], "0")
 
 
+class LaunchFailureTest(unittest.TestCase):
+    def test_transient_ssh_failure_is_retried_with_a_bounded_attempt_count(self):
+        failures = [RUNNER._Completed(255, b"", b"Connection timed out during banner exchange")]
+        with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \
+                mock.patch.object(RUNNER.time, "sleep"):
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            result = host._run_bytes("true", timeout=1)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(run.call_count, 2)
+
+    def test_authentication_failure_is_not_retried(self):
+        with mock.patch.object(RUNNER.subprocess, "run",
+                               return_value=RUNNER._Completed(5, b"", b"Permission denied")) as run:
+            session = RUNNER.SshSession("/run/known", "/run/cm", True)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            result = host._run_bytes("true", timeout=1)
+        self.assertEqual(result.returncode, 5)
+        self.assertEqual(run.call_count, 1)
+
+
+class LaunchFailureTest(unittest.TestCase):
+    def test_tar_transport_error_is_transient_but_other_errors_are_not(self):
+        self.assertTrue(RUNNER.is_transient_ssh_failure(
+            MIGRATION.MigrationError("tar push failed with 255: Connection timed out during banner exchange")))
+        self.assertFalse(RUNNER.is_transient_ssh_failure(
+            MIGRATION.MigrationError("tar push failed with 255: Permission denied")))
+
+
 class TarSafetyTest(unittest.TestCase):
     def test_relative_path_gate(self):
         self.assertEqual(RUNNER.validate_relative_path("world/players/data/x.dat",

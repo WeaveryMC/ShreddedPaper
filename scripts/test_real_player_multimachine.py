@@ -128,6 +128,11 @@ RECOVERY_ADMITTED_TOKEN = "LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED"
 SSH_CONNECT_TIMEOUT = 20
 SSH_COMMAND_TIMEOUT = 180
 SSH_QUICK_TIMEOUT = 60
+SSH_MAX_ATTEMPTS = 4
+TRANSIENT_SSH_RE = re.compile(
+    r"banner exchange|connection timed out|connection refused|connection reset|"
+    r"broken pipe|connection closed|no route to host|kex_exchange_identification|"
+    r"operation timed out", re.IGNORECASE)
 DEPLOY_TIMEOUT = 1800
 LOG_POLL_SECONDS = 0.3
 MAX_LOG_BYTES = 64 << 20
@@ -440,14 +445,20 @@ class SshHost:
 
     def _run_bytes(self, script, timeout):
         argv = self.build_argv(script)
-        try:
-            return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=timeout)
-        except subprocess.TimeoutExpired as exception:
-            first_line = script.splitlines()[0] if script.splitlines() else script
-            raise MigrationError(
-                f"{self.label}: SSH command timed out after {timeout}s: "
-                + first_line) from exception
+        for attempt in range(1, SSH_MAX_ATTEMPTS + 1):
+            try:
+                completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, timeout=timeout)
+            except subprocess.TimeoutExpired as exception:
+                first_line = script.splitlines()[0] if script.splitlines() else script
+                raise MigrationError(
+                    f"{self.label}: SSH command timed out after {timeout}s: "
+                    + first_line) from exception
+            if not is_transient_ssh_failure(completed) or attempt == SSH_MAX_ATTEMPTS:
+                return completed
+            print(f"{self.label}: transient SSH transport failure; retrying "
+                  f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
+            time.sleep(attempt)
 
     def create_one_time_root(self):
         home = self.text('printf %s "$HOME"', timeout=SSH_QUICK_TIMEOUT)
@@ -484,6 +495,17 @@ class SshHost:
 
 
     def push_tree(self, local_directory, remote_directory):
+        for attempt in range(1, SSH_MAX_ATTEMPTS + 1):
+            try:
+                return self._push_tree_once(local_directory, remote_directory)
+            except MigrationError as exception:
+                if not is_transient_ssh_failure(exception) or attempt == SSH_MAX_ATTEMPTS:
+                    raise
+                print(f"{self.label}: transient tar transport failure; retrying "
+                      f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
+                time.sleep(attempt)
+
+    def _push_tree_once(self, local_directory, remote_directory):
         validate_remote_child(self.root, remote_directory)
         script = (
             "set -e\n"
@@ -598,6 +620,21 @@ class SshHost:
         return process
 
 
+def is_transient_ssh_failure(completed):
+    stderr = getattr(completed, "stderr", b"")
+    if isinstance(stderr, str):
+        stderr = stderr.encode("utf-8", "replace")
+    if isinstance(completed, MigrationError):
+        message = str(completed)
+    else:
+        message = getattr(completed, "message", None)
+        if message is None:
+            message = stderr.decode("utf-8", "replace") if isinstance(stderr, (bytes, bytearray)) else str(completed)
+    transport_error = isinstance(completed, MigrationError)
+    return ((transport_error or getattr(completed, "returncode", None) == 255)
+            and TRANSIENT_SSH_RE.search(message) is not None)
+
+
 def build_ssh_argv(session, endpoint, command):
     """Build one SSH invocation; the password is only ever read from SSHPASS."""
     validate_ssh_host(endpoint.ssh_host, f"{endpoint.label} SSH host")
@@ -618,7 +655,7 @@ def build_ssh_argv(session, endpoint, command):
         "-o", f"UserKnownHostsFile={session.known_hosts}",
         "-o", "ControlMaster=auto",
         "-o", f"ControlPath={session.control_path}",
-        "-o", "ControlPersist=60",
+        "-o", "ControlPersist=600",
         "-o", "LogLevel=ERROR",
         "-o", "BatchMode=no" if session.use_password else "BatchMode=yes",
         "-p", str(endpoint.ssh_port),
