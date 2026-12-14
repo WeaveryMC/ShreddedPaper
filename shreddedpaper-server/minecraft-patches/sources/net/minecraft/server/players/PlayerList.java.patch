@@ -20,6 +20,29 @@
  import net.minecraft.world.level.Level;
  import net.minecraft.world.level.block.Blocks;
  import net.minecraft.world.level.block.state.BlockState;
+@@ -423,4 +_,5 @@
+     protected void save(final ServerPlayer player) {
++        if (io.multipaper.shreddedpaper.loom.LoomPlayerMigration.shouldSkipPlayerSave(player.getUUID())) return; // Loom - sealed source cannot overwrite migrated player state
+         if (!player.getBukkitEntity().isPersistent()) return; // CraftBukkit
+         player.lastSave = MinecraftServer.currentTick; // Paper - Incremental chunk and player saving
+         this.playerIo.save(player);
+@@ -441,7 +_,7 @@
+         ServerLevel level = player.level();
+         player.awardStat(Stats.LEAVE_GAME);
+         // CraftBukkit start - Quitting must be before we do final save of data, in case plugins need to modify it
+         // See SPIGOT-5799, SPIGOT-6145
+-        if (player.containerMenu != player.inventoryMenu) {
++        if (!io.multipaper.shreddedpaper.loom.LoomPlayerMigration.shouldSkipPlayerSave(player.getUUID()) && player.containerMenu != player.inventoryMenu) {
+             player.closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason.DISCONNECT); // Paper - Inventory close reason
+         }
+@@ -465,6 +_,6 @@
+         // Paper - Drop carried item when player has disconnected
+-        if (!player.containerMenu.getCarried().isEmpty()) {
++        if (!io.multipaper.shreddedpaper.loom.LoomPlayerMigration.shouldSkipPlayerSave(player.getUUID()) && !player.containerMenu.getCarried().isEmpty()) {
+             net.minecraft.world.item.ItemStack carried = player.containerMenu.getCarried();
+             player.containerMenu.setCarried(net.minecraft.world.item.ItemStack.EMPTY);
+             player.drop(carried, false, net.minecraft.util.Prediction.PREDICTED);
+         }
 @@ -494,7 +_,9 @@
          for (ThrownEnderpearl enderpearl : player.getEnderPearls()) {
              // Paper start - Allow using old ender pearl behavior
@@ -40,6 +63,11 @@
  
              if (otherPlayer.getBukkitEntity().canSee(player.getBukkitEntity())) {
                  otherPlayer.connection.send(packet);
+@@ -532,3 +_,4 @@
+         this.cserver.getScoreboardManager().removePlayer(player.getBukkitEntity());
+         // CraftBukkit end
++        io.multipaper.shreddedpaper.loom.LoomPlayerMigration.releaseSourcePlayer(player.getUUID()); // Loom - resume only after source membership is fully removed
+         return playerQuitEvent.quitMessage(); // Paper - Adventure
 @@ -598,12 +_,13 @@
      }
  

@@ -70,7 +70,7 @@ scripts/test-online-region-ticks.sh /path/to/shreddedpaper-paperclip.jar /path/t
 python3 -I scripts/test_real_player_gameplay.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
-脚本要求 Overworld 在 `Done (` 前完成准入，并在在线及正常停服后检查持久化的玩家 tick 统计、玩家 NBT 位置/物品栏和 Anvil 区块中的精确目标方块。审计只等待异步玩家文件落盘；缺少 Region 方块时不会通过重试掩盖 Moonrise 保存失败。玩家数据仍保存在各节点本地：本切片不迁移玩家数据，不把它纳入 Region checkpoint，也不提供跨 Region 一致性。
+脚本要求 Overworld 在 `Done (` 前完成准入，并在在线及正常停服后检查持久化的玩家 tick 统计、玩家 NBT 位置/物品栏和 Anvil 区块中的精确目标方块。审计只等待异步玩家文件落盘；缺少 Region 方块时不会通过重试掩盖 Moonrise 保存失败。除下述受限玩家会话交接外，玩家数据仍保存在各节点本地。Region checkpoint 仍不包含玩家，也不提供跨 Region 一致性。
 
 ## WorldStore 单区块日志试验
 
@@ -150,6 +150,22 @@ Issue #2 的继承 registry 初始化失败已在测试 bootstrap 边界修复�
 另一项单 JVM 跨界验收使用一名真实 TCP 玩家，从 `12926.5,101,12804.5` 移动到 `12930,101,12806`。观察插件报告 membership 从 `100,100` 到 `101,100`，`fromCount=0`、`toCount=1`，两个 Region 都是 `node-a` 的 epoch-1 LEADER。玩家 NBT Pos 属于 `101,100`，chunk `808,800` 的目标位置精确为金块，play_time 从在线 107 增长到正常停服后的 1470。主动断开后恰好一条 quit 记录匹配玩家 UUID 与目标 Region，并证明源、目标 Region 均无该玩家。没有位置纠正、反向或重复 membership、transfer、ownership 失败或其他禁止的 tick/存储状态。
 
 两项最终玩法验收在同一主机上顺序运行，未放宽正式租约或 RPC 截止时间。最终完整 Java 回归通过 **10,394 个服务端测试（22 个跳过），零失败、零错误**；Loom 聚焦套件通过 **102 项测试**。35 项验收工具回归通过，覆盖严格 quit 证据和 launcher 退出后的进程组清理。Loom 的 Go race 全套测试和 vet 通过，region-client 通过 23 项测试。该证据只覆盖受限的双玩家普通 tick/保存切片和同一 JVM 相邻跨界切片，不证明玩家迁移、已复制的共享 world-store、跨 Region 一致性、生产性能、公网能力或自动 failover。
+
+### 真实玩家 A→B 会话交接验证证据（2026-12-14）
+
+受限的 `loom.player-migration-enabled` 实验只交接玩家会话，不搬迁 Region。它要求同步玩家保存、仅授权操作者使用的回环命令、Overworld 源 Region `100,100`，以及已由 B 完整持有并正常 tick 3×3 足迹的目标 Region `104,100`。源重生点重置为 B 的默认出生点；载具和非空末影珍珠引用会被拒绝。该实验不提供生产认证、自动 failover、共享 world-store 或任意 Region 迁移。
+
+使用 Java 25 或更新版本在一次性世界运行验收：
+
+```bash
+python3 -I scripts/test_real_player_migration.py --vanilla-jar /path/to/mojang_26.3.jar /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
+```
+
+脚本启用 coordinator 的独立玩家会话存储和两个 sidecar 代理。一个真实客户端进程 `LoomMigrateA`（`333126e9-7d55-3df5-bdc9-317937ed5bb8`）先在 A 放置金块，在源冻结和 `SEALED` 期间保持连接，再以 TRANSFER intent 跟随原版 transfer 到 B。B 校验原始快照，映射世界 UUID 和目的地，恢复全部三个玩家文件并报告 `TARGET_READY`，随后准入已提交的会话。同一客户端进程在 B 放置第二个金块。没有转移任何 Region ownership。
+
+play_time 从 A 的 107 增长到 B 在线的 2397 和 B 停服后的 2765。B 的位置、金块物品栏、统计和精确第二个方块在在线及停服后审计中均通过，A 没有第二个方块。A 的 playerdata、stats、advancements 在迁移后与停服后逐字节一致。完整顺序为 `SEALED → TARGET_READY → COMMITTED → TRANSFER → ADMITTED`，只有一个 UUID，没有普通登录或客户端重启。全部一次性进程、世界和临时文件均已清理。
+
+验收使用 Loom `e25d9969101b5961c8163ad1b8c53ec0f24b1294`，paperclip SHA-256 为 `3bb5cd938ae4995fc1a6ac95b05a45d0d9bba33d9ead374a0d197c6b370233db`。完整 Loom 套件通过 **149 项测试，零失败、零错误、零跳过**。36 项既有 harness 回归和 67 项迁移反伪装/顺序回归通过。Loom 的 Go race、vet 和 31 项 Java bridge 测试通过。最终构建也通过普通双 JVM 玩法验收。该证据只覆盖同一主机、离线模式、双 JVM 玩家会话交接，不证明物理多机可用性、生产认证、无缝 HA 或共享世界。
 
 ### 启动恢复验证证据（2026-12-11）
 

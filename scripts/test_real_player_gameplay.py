@@ -136,13 +136,15 @@ def gradle_prefix():
         command = shlex.split(configured)
         if not command:
             raise RuntimeError("LOOM_GRADLE_CMD is empty")
-        return command
+        # Concurrent clients and audits must not race on the optional root-level
+        # problems-report.html. Compilation, tests, and exit codes are unaffected.
+        return [*command, "--no-problems-report"]
     wrapper = REPO_ROOT / "gradlew"
     if not wrapper.is_file():
         raise RuntimeError(f"the Gradle wrapper is missing: {wrapper}")
     if not os.access(wrapper, os.X_OK):
         raise RuntimeError(f"the Gradle wrapper is not executable: {wrapper}")
-    return [str(wrapper)]
+    return [str(wrapper), "--no-problems-report"]
 
 
 def maven_prefix():

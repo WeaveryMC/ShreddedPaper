@@ -37,6 +37,7 @@ import time
 import types
 import unittest
 import uuid as uuidlib
+from unittest import mock
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -342,6 +343,13 @@ class AwaitQuitRecordTest(unittest.TestCase):
             CROSSING.await_quit_record(
                 _FakeServer(self.log), PLAYER_UUID, 0, seconds=2)
         self.assertIn("quit record covers", str(caught.exception))
+
+
+class GradleCommandTest(unittest.TestCase):
+    def test_custom_gradle_command_disables_the_shared_html_report(self):
+        with mock.patch.dict(os.environ, {"LOOM_GRADLE_CMD": "gradle --no-daemon"}):
+            self.assertEqual(
+                GAMEPLAY.gradle_prefix(), ["gradle", "--no-daemon", "--no-problems-report"])
 
 
 def process_is_alive(pid):
