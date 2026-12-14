@@ -99,6 +99,18 @@ public final class LoomPlayerMigration {
         transition(playerId, State.COMMITTED, State.TRANSFER_SENT);
     }
 
+    /**
+     * Lets the source Region run disconnect cleanup after transfer was queued. The player remains
+     * sealed: gameplay packets and all three player saves stay blocked until the actual removal.
+     */
+    public static synchronized void resumeSourceTickForTransfer(UUID playerId) {
+        LocalTransfer current = TRANSFERS.get(playerId);
+        if (current == null || current.state() != State.TRANSFER_SENT) {
+            throw new IllegalStateException("source tick can resume only after transfer was sent: " + playerId);
+        }
+        QUIESCED_REGIONS.remove(current.sourceRegion(), playerId);
+    }
+
     static boolean isSealed(UUID playerId) {
         return hasState(playerId, State.SEALED);
     }

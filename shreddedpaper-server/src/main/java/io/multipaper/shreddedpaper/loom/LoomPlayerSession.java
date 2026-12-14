@@ -223,24 +223,15 @@ public final class LoomPlayerSession implements AutoCloseable {
             String committedRecord = "LOOM_PLAYER_MIGRATION_COMMITTED player=" + playerId
                     + " transferId=" + metadata.transferId() + " epoch=" + metadata.sessionEpoch();
             if (!LoomPlayerMigration.isTransferSent(playerId)) {
-                CompletableFuture<Void> sent = new CompletableFuture<>();
-                try {
-                    ShreddedPaper.ensureSync(player, () -> {
-                        try {
-                            if (requireOnline(server, playerId) != player) {
-                                throw new IllegalStateException("source player changed before transfer");
-                            }
-                            player.connection.send(new ClientboundTransferPacket(host, port));
-                            LoomPlayerMigration.markTransferSent(playerId);
-                            sent.complete(null);
-                        } catch (Throwable failure) {
-                            sent.completeExceptionally(failure);
-                        }
-                    });
-                } catch (Throwable failure) {
-                    sent.completeExceptionally(failure);
+                if (!player.connection.connection.isConnected()) {
+                    throw new IllegalStateException("source player disconnected before transfer");
                 }
-                sent.join();
+                // Connection.send is thread-safe. Scheduling this on the quiesced player scheduler
+                // would never run. Resume the Region only after queuing transfer so onDisconnect can
+                // remove the player; gameplay packets and player saves remain sealed until then.
+                player.connection.send(new ClientboundTransferPacket(host, port));
+                LoomPlayerMigration.markTransferSent(playerId);
+                LoomPlayerMigration.resumeSourceTickForTransfer(playerId);
             }
             return List.of(committedRecord, "LOOM_PLAYER_MIGRATION_TRANSFER_SENT player=" + playerId
                     + " transferId=" + metadata.transferId() + " host=" + host + " port=" + port);

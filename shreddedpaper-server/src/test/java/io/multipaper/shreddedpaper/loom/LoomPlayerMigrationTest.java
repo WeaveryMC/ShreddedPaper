@@ -82,6 +82,25 @@ class LoomPlayerMigrationTest {
         LoomPlayerMigration.quiesce(OTHER_PLAYER, REGION);
         assertTrue(LoomPlayerMigration.isPlayerQuiesced(OTHER_PLAYER));
     }
+
+    @Test
+    void transferResumesDisconnectSchedulingWithoutUnsealingThePlayer() {
+        LoomPlayerMigration.quiesce(PLAYER, REGION);
+        assertThrows(IllegalStateException.class, () -> LoomPlayerMigration.resumeSourceTickForTransfer(PLAYER));
+        LoomPlayerMigration.markSealed(PLAYER, "457ef83128fc4c9c8defa24b23324ad2");
+        LoomPlayerMigration.markTargetReady(PLAYER);
+        LoomPlayerMigration.markCommitted(PLAYER);
+        LoomPlayerMigration.markTransferSent(PLAYER);
+        LoomPlayerMigration.resumeSourceTickForTransfer(PLAYER);
+        assertFalse(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
+        assertTrue(LoomPlayerMigration.shouldSkipPlayerSave(PLAYER));
+        assertTrue(LoomPlayerMigration.shouldDropGameplayPacket(PLAYER,
+                new ServerboundMovePlayerPacket.PosRot(1.0, 2.0, 3.0, 0.0f, 0.0f, true, false)));
+        assertFalse(LoomPlayerMigration.shouldDropGameplayPacket(PLAYER, new ServerboundKeepAlivePacket(1L)));
+        assertEquals(REGION, LoomPlayerMigration.releaseSourcePlayer(PLAYER).orElseThrow());
+        assertFalse(LoomPlayerMigration.shouldSkipPlayerSave(PLAYER));
+    }
 }
 
 /** Keeps this focused suite discoverable by the repository's *TestSuite scan. */
