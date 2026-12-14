@@ -188,6 +188,19 @@ class RecoveryContractTest(unittest.TestCase):
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.parse_recovery_event(self.line(resumed="false"))
 
+    def test_recovery_rejects_other_valid_credentials(self):
+        cases = (
+            {"player": "0f8fad5b-d9cb-469f-a165-70867728950e"},
+            {"transferId": "fedcba9876543210fedcba9876543210"},
+            {"epoch": "3"},
+            {"checksum": "b" * 64},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.parse_recovery_event(self.line(**overrides),
+                                                self.expectation())
+
 
 class StaticSafetyContractTest(unittest.TestCase):
     def text(self):
@@ -232,6 +245,24 @@ class StaticSafetyContractTest(unittest.TestCase):
                 self.assertNotIn(secret, vps_argv)
                 self.assertNotIn(secret, node_argv)
 
+    def test_nodes_use_vps_proxy_command_with_separate_password_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = RUNNER.SshSession(root / "known", root / "cm", True, {
+                "vps": root / "vps-pass", "nodes": root / "node-pass"})
+            jump = RUNNER.SshHost(session, "vps", "vps.example", "root", 78)
+            session.vps = jump
+            node = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            argv = RUNNER.build_ssh_argv(session, node, "true")
+            self.assertEqual(argv[:3], ["sshpass", "-f", str(root / "node-pass")])
+            option = next(item for item in argv if item.startswith("ProxyCommand="))
+            self.assertIn(str(root / "vps-pass"), option)
+            self.assertIn("vps.example", option)
+            self.assertIn("-W %h:%p", option)
+            self.assertIn("-p 78", option)
+            self.assertNotIn("dummy-vps-secret", option)
+            self.assertNotIn("dummy-node-secret", option)
+
     def test_document_does_not_claim_nat_or_transparent_failover(self):
         documentation = RUNNER.__doc__.lower()
         self.assertIn("ssh", documentation)
@@ -273,8 +304,8 @@ class StaticSafetyContractTest(unittest.TestCase):
 
     def test_remote_process_groups_are_signalled_only_by_exact_pgid(self):
         text = self.text()
-        self.assertIn("kill -{signal_name} -{pgid}", text)
-        self.assertIn('kill -{signal_name} \\"$pid\\"', text)
+        self.assertIn("kill -{signal_name} -- -{pgid}", text)
+        self.assertNotIn("for pid in {exact}", text)
         self.assertIsNone(re.search(r"kill -(?:TERM|KILL) [0-9]", text))
         self.assertIn("pgid_probe_script", text)
         self.assertIn("group_pids_script", text)
@@ -333,6 +364,56 @@ class SshCommandTest(unittest.TestCase):
             RUNNER.authority_multiaddr("127.0.0.1", 5000, "12D3KooExamplePeerIdLongEnough")
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.validate_dns_name("single-label", "domain")
+
+
+class SshFailureTest(unittest.TestCase):
+    def host(self):
+        session = RUNNER.SshSession("/tmp/known_hosts", "/tmp/control", False)
+        return RUNNER.SshHost(session, "node-a", "node.example.test",
+                              "operator", 22)
+
+    def test_nonzero_remote_command_cannot_pass_with_fake_success_output(self):
+        completed = subprocess.CompletedProcess(
+            ["ssh"], 255, stdout=b"PASS SEALED TARGET_READY ADMITTED\n",
+            stderr=b"connection closed\n")
+        with mock.patch.object(RUNNER.subprocess, "run", return_value=completed) as run:
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "255"):
+                self.host().run("printf PASS", timeout=7)
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_midcommand_timeout_is_not_a_success(self):
+        failure = subprocess.TimeoutExpired(["ssh"], 9,
+                                            output=b"TARGET_READY\n")
+        with mock.patch.object(RUNNER.subprocess, "run", side_effect=failure):
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "timed out after 9s"):
+                self.host().run("printf TARGET_READY", timeout=9)
+
+    def test_remote_cleanup_requires_the_root_to_disappear(self):
+        host = self.host()
+        host.home = "/home/user"
+        host.root = MARKER
+        responses = iter((
+            RUNNER._Completed(0, b"", b""),
+            RUNNER._Completed(0, b"", b""),
+        ))
+        with mock.patch.object(host, "run", side_effect=lambda *args, **kwargs: next(responses)):
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "still exists"):
+                host.remove_one_time_root()
+        self.assertEqual(host.root, MARKER, "a failed cleanup must retain its diagnostic path")
+
+    def test_remote_cleanup_probe_error_is_not_proof_of_absence(self):
+        host = self.host()
+        host.home = "/home/user"
+        host.root = MARKER
+        responses = iter((
+            RUNNER._Completed(0, b"", b""),
+            RUNNER._Completed(255, b"", b"ssh failed"),
+        ))
+        with mock.patch.object(host, "run", side_effect=lambda *args, **kwargs: next(responses)):
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "255|probe|check|verify"):
+                host.remove_one_time_root()
+        self.assertEqual(host.root, MARKER)
 
 
 class ValidationTest(unittest.TestCase):
@@ -527,6 +608,19 @@ class TarSafetyTest(unittest.TestCase):
             with self.assertRaises(MIGRATION.MigrationError):
                 RUNNER.write_tar_stream(stage, io.BytesIO())
 
+    def test_extract_rejects_hardlinks_and_special_files(self):
+        for kind in (tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE):
+            with self.subTest(kind=kind):
+                member = tarfile.TarInfo("allowed.txt")
+                member.type = kind
+                member.linkname = "../../outside" if kind == tarfile.LNKTYPE else ""
+                with tempfile.TemporaryDirectory() as directory:
+                    with self.assertRaises(MIGRATION.MigrationError):
+                        RUNNER.extract_tar_bytes(
+                            tar_bytes([("allowed.txt", member)]),
+                            Path(directory) / "out", {"allowed.txt"})
+                    self.assertFalse((Path(directory) / "outside").exists())
+
 
 class FakePullHost:
     label = "fake-node"
@@ -656,7 +750,7 @@ class ProcessGroupTest(unittest.TestCase):
         self.assertTrue(host.terminated)
         self.assertFalse(host.killed)
         joined = "\n".join(host.scripts)
-        self.assertIn("kill -TERM -4321", joined)
+        self.assertIn("kill -TERM -- -4321", joined)
         self.assertNotIn("kill -TERM 4321", joined)
         self.assertNotIn("pkill", joined)
 
@@ -668,7 +762,7 @@ class ProcessGroupTest(unittest.TestCase):
         self.assertTrue(host.terminated)
         self.assertTrue(host.killed)
         joined = "\n".join(host.scripts)
-        self.assertIn("kill -KILL -4321", joined)
+        self.assertIn("kill -KILL -- -4321", joined)
 
     def test_pgid_one_is_never_signalled(self):
         host = FakePgidHost()
@@ -677,6 +771,15 @@ class ProcessGroupTest(unittest.TestCase):
         with self.assertRaises(MIGRATION.MigrationError):
             process.stop(grace=0.1)
         self.assertFalse(host.terminated)
+
+    def test_process_group_cleanup_is_idempotent(self):
+        host = FakePgidHost()
+        process = RUNNER.RemoteProcess(host, "server-a", 4321, "/run/pid",
+                                       FakeConsole())
+        process.stop(grace=0.1)
+        scripts = len(host.scripts)
+        process.stop(grace=0.1)
+        self.assertEqual(len(host.scripts), scripts)
 
 
 class FakeLogHost:
@@ -688,6 +791,9 @@ class FakeLogHost:
 
     def _run_bytes(self, script, timeout=None):
         self.calls.append(script)
+        size_check = re.search(r"if \[ \"\$size\" -lt (\d+) \]; then exit 4", script)
+        if size_check is not None and len(self.content) < int(size_check.group(1)):
+            return RUNNER._Completed(4, b"", b"")
         match = re.search(r"tail -c \+(\d+) ", script)
         start = int(match.group(1)) - 1
         return RUNNER._Completed(0, self.content[start:], b"")
@@ -704,6 +810,16 @@ class RemoteLogTest(unittest.TestCase):
             host.content = b"one\ntwo\npartial line\n"
             lines = list(log.lines(0.05, 0))
             self.assertEqual(lines, ["one\n", "two\n", "partial line\n"])
+
+    def test_remote_log_truncation_is_not_silently_accepted(self):
+        host = FakeLogHost(b"first generation\n")
+        with tempfile.TemporaryDirectory() as directory:
+            log = RUNNER.RemoteLog(host, "/run/log", None,
+                                   Path(directory) / "mirror.log", "log")
+            log.sync()
+            host.content = b"new\n"
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "truncated|reset|shrank"):
+                log.sync()
 
     def test_wait_remote_pgid_requires_pid_equals_pgid_equals_sid(self):
         host = FakePgidHost()
@@ -780,4 +896,3 @@ class ServerConfigurationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

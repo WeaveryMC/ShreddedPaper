@@ -372,6 +372,7 @@ class SshSession:
         self.control_path = str(control_path)
         self.use_password = bool(use_password)
         self.password_files = dict(password_files or {})
+        self.vps = None
 
 
 def create_ssh_session(root):
@@ -458,15 +459,20 @@ class SshHost:
         if not self.root:
             return
         validate_one_time_directory(self.home, self.root)
-        self.run(f"rm -rf {shlex.quote(self.root)}", timeout=SSH_COMMAND_TIMEOUT,
-                 check=False)
+        deleted = self.run(f"rm -rf {shlex.quote(self.root)}", timeout=SSH_COMMAND_TIMEOUT,
+                           check=False)
+        require(deleted.returncode == 0,
+                f"{self.label}: failed to remove one-time directory {self.root}: "
+                + GAMEPLAY.tail(deleted.stderr))
         status = self.run(f"test -e {shlex.quote(self.root)}", timeout=SSH_QUICK_TIMEOUT,
                           check=False)
         if status.returncode == 0:
-            print(f"warning: {self.label} one-time directory still exists: {self.root}",
-                  flush=True)
-        else:
-            print(f"{self.label}: removed one-time directory {self.root}", flush=True)
+            raise MigrationError(
+                f"{self.label}: one-time directory still exists after removal: {self.root}")
+        require(status.returncode == 1,
+                f"{self.label}: cannot verify one-time directory absence after removal: "
+                + f"status={status.returncode} root={self.root}")
+        print(f"{self.label}: removed one-time directory {self.root}", flush=True)
         self.root = ""
 
 
@@ -596,6 +602,27 @@ def build_ssh_argv(session, endpoint, command):
         f"{endpoint.ssh_user}@{endpoint.ssh_host}",
         command,
     ))
+    if session.vps is not None and endpoint is not session.vps:
+        jump = session.vps
+        require(jump is not None,
+                f"{endpoint.label}: VPS ProxyCommand endpoint is not configured")
+        if session.password_files:
+            authentication = ("sshpass", "-f", str(session.password_files["vps"]))
+        elif session.use_password:
+            authentication = ("sshpass", "-e")
+        else:
+            authentication = ()
+        proxy_command = shlex.join((
+            *authentication, "ssh",
+            "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"UserKnownHostsFile={session.known_hosts}",
+            "-o", "LogLevel=ERROR",
+            "-o", "BatchMode=no" if session.use_password else "BatchMode=yes",
+            "-W", "%h:%p", "-p", str(jump.ssh_port),
+            f"{jump.ssh_user}@{jump.ssh_host}"))
+        port_index = argv.index("-p")
+        argv[port_index:port_index] = ["-o", f"ProxyCommand={proxy_command}"]
     return argv
 
 
@@ -709,8 +736,12 @@ class RemoteLog:
 
     def sync(self):
         script = (f"if [ -f {shlex.quote(self.remote_path)} ]; then "
+                  f"size=$(wc -c < {shlex.quote(self.remote_path)}); "
+                  f"if [ \"$size\" -lt {self._size} ]; then exit 4; fi; "
                   f"tail -c +{self._size + 1} {shlex.quote(self.remote_path)}; fi\n")
         completed = self.host._run_bytes(script, SSH_COMMAND_TIMEOUT)
+        if completed.returncode == 4:
+            raise MigrationError(f"{self.name}: remote log was truncated: {self.remote_path}")
         if completed.returncode != 0:
             raise MigrationError(
                 f"{self.name}: cannot read remote log {self.remote_path}: "
@@ -901,15 +932,11 @@ def group_exists(host, pgid):
 
 
 def signal_remote_group(host, pgid, signal_name, label):
-    """Signal the exact PGID and every exact member PID discovered in /proc."""
+    """Signal only a currently marked exact PGID, never a recycled individual PID."""
     validate_port(pgid, "recorded remote PGID")
-    pids = remote_group_pids(host, pgid)
-    require(pids, f"{label}: process group {pgid} has no live member to signal")
-    exact = " ".join(str(pid) for pid in pids)
-    script = (
-        f"kill -{signal_name} -{pgid} 2>/dev/null || true\n"
-        f"for pid in {exact}; do kill -{signal_name} \"$pid\" 2>/dev/null || true; done\n")
-    host.run(script, timeout=SSH_QUICK_TIMEOUT, check=False)
+    require(remote_group_members(host, pgid, host.root),
+            f"{label}: process group {pgid} lost its run marker; refusing to signal")
+    host.run(f"kill -{signal_name} -- -{pgid}", timeout=SSH_QUICK_TIMEOUT, check=False)
 
 
 def wait_group_gone(host, pgid, timeout):
@@ -1234,6 +1261,7 @@ def run(args, root):
         raise MigrationError("SSHPASS is set but the sshpass executable is not installed")
     vps = SshHost(session, "vps", args.vps_ssh_host, args.vps_ssh_user,
                   args.vps_ssh_port)
+    session.vps = vps
     node_a = SshHost(session, "node-a", args.node_a_ssh_host, args.node_ssh_user,
                      args.node_ssh_port)
     node_b = SshHost(session, "node-b", args.node_b_ssh_host, args.node_ssh_user,
@@ -1452,10 +1480,7 @@ def _make_remote_directories(host, *names):
 
 
 def _cleanup_remote(host):
-    try:
-        host.remove_one_time_root()
-    except Exception as exception:
-        print(f"warning: {host.label} remote cleanup failed: {exception}", flush=True)
+    host.remove_one_time_root()
 
 
 def _handoff(args, root, stack, gradle, children, client, events, server_a,
@@ -1833,4 +1858,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
-
