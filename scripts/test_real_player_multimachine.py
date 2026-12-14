@@ -579,6 +579,11 @@ class SshHost:
             pgid = wait_remote_pgid(self, remote_pid, self.root, label)
         except BaseException as failure:
             try:
+                print(f"{self.label}: launch validation failed; remote log tail:\n"
+                      + GAMEPLAY.tail(console.text(), 80), flush=True)
+            except Exception as log_failure:
+                failure.add_note(f"cannot read launch log: {log_failure}")
+            try:
                 recorded = self.run(f"cat {shlex.quote(remote_pid)} 2>/dev/null || true",
                                     timeout=SSH_QUICK_TIMEOUT, check=False).stdout.strip()
                 if recorded.isdigit() and int(recorded) > 1:
