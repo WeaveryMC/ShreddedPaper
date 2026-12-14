@@ -570,6 +570,15 @@ class LaunchFailureTest(unittest.TestCase):
             self.assertEqual(process.remote_pid, "/run/pid")
 
 
+class LaunchFailureTest(unittest.TestCase):
+    def test_go_binaries_are_built_without_cgo_for_remote_hosts(self):
+        with mock.patch.object(RUNNER.REGION.subprocess, "run") as run:
+            RUNNER.REGION.build_binaries(Path("/tmp/loom"), Path("/tmp/bin"))
+        self.assertEqual(run.call_count, 3)
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["env"]["CGO_ENABLED"], "0")
+
+
 class TarSafetyTest(unittest.TestCase):
     def test_relative_path_gate(self):
         self.assertEqual(RUNNER.validate_relative_path("world/players/data/x.dat",

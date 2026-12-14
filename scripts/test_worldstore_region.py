@@ -276,7 +276,7 @@ def build_binaries(loom, root):
         path = root / name
         subprocess.run(
             [go, "-C", str(loom), "build", "-o", str(path), f"./cmd/{name}"],
-            check=True, timeout=180)
+            check=True, timeout=180, env=dict(os.environ, CGO_ENABLED="0"))
         binaries[name] = str(path)
     return binaries
 
