@@ -69,6 +69,10 @@ public class ShreddedPaperChunkTicker {
 
     private static boolean skipUnownedRegion(ServerLevel level, LevelChunkRegion region,
                                              io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom) {
+        if (io.multipaper.shreddedpaper.loom.LoomPlayerMigration.isRegionQuiesced(
+                WorldUtil.getWorldName(level), region.getRegionPos())) {
+            return true;
+        }
         if (loom == null || loom.owns(region.getRegionPos())) {
             return false;
         }
@@ -144,6 +148,10 @@ public class ShreddedPaperChunkTicker {
                                                final NaturalSpawner.SpawnState spawnState,
                                                final boolean isolateOwnershipFailure,
                                                final Runnable tickStarted, final Runnable tickCompleted) {
+        if (io.multipaper.shreddedpaper.loom.LoomPlayerMigration.isRegionQuiesced(
+                WorldUtil.getWorldName(level), region.getRegionPos())) {
+            return CompletableFuture.completedFuture(null);
+        }
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime loom = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
         final String worldName = WorldUtil.getWorldName(level);
         final CompletableFuture<Void> ready;

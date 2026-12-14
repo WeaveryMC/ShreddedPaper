@@ -18,12 +18,19 @@
  import org.jspecify.annotations.Nullable;
  import org.slf4j.Logger;
  
-@@ -19,6 +_,26 @@
+@@ -19,6 +_,33 @@
      }
  
      public static <T extends PacketListener> void ensureRunningOnSameThread(final Packet<T> packet, final T listener, final PacketProcessor packetProcessor) throws RunningOnDifferentThreadException {
 +        // ShreddedPaper start - run on player's thread
 +        if (listener instanceof ServerGamePacketListenerImpl gamePacketListener) {
++            if (io.multipaper.shreddedpaper.loom.LoomPlayerMigration.shouldDropGameplayPacket(
++                    gamePacketListener.player.getUUID(), packet)) {
++                if (!TickThread.isTickThreadFor(gamePacketListener.player)) {
++                    throw RunningOnDifferentThreadException.RUNNING_ON_DIFFERENT_THREAD;
++                }
++                return;
++            }
 +            if (TickThread.isTickThreadFor(gamePacketListener.player)) return;
 +            ShreddedPaper.runSync(gamePacketListener.player, () -> {
 +                if (listener.shouldHandleMessage(packet)) {

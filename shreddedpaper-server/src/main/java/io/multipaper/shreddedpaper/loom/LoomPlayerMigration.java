@@ -1,0 +1,125 @@
+package io.multipaper.shreddedpaper.loom;
+
+import io.multipaper.shreddedpaper.region.RegionPos;
+import mc.weavery.loom.region.RegionId;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
+import net.minecraft.network.protocol.common.ServerboundClientInformationPacket;
+import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
+import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
+
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/** JVM-local quiescence barrier used by the bounded player-session handoff. */
+public final class LoomPlayerMigration {
+    private static final Map<UUID, LocalTransfer> TRANSFERS = new ConcurrentHashMap<>();
+    private static final Map<RegionId, UUID> QUIESCED_REGIONS = new ConcurrentHashMap<>();
+
+    private LoomPlayerMigration() {
+    }
+
+    /** Freezes one player and its current Region without revoking that Region's ordinary lease. */
+    public static synchronized void quiesce(UUID playerId, RegionId sourceRegion) {
+        Objects.requireNonNull(playerId, "playerId");
+        Objects.requireNonNull(sourceRegion, "sourceRegion");
+        if (TRANSFERS.containsKey(playerId)) {
+            throw new IllegalStateException("player already has a migration barrier: " + playerId);
+        }
+        UUID occupant = QUIESCED_REGIONS.putIfAbsent(sourceRegion, playerId);
+        if (occupant != null) {
+            throw new IllegalStateException("Region already has a migration barrier for player " + occupant);
+        }
+        TRANSFERS.put(playerId, new LocalTransfer(playerId, sourceRegion, State.SEALING));
+    }
+
+    public static boolean isRegionQuiesced(String world, RegionPos center) {
+        Objects.requireNonNull(center, "center");
+        return QUIESCED_REGIONS.containsKey(new RegionId(world, center.x, center.z));
+    }
+
+    public static boolean isPlayerQuiesced(UUID playerId) {
+        return TRANSFERS.containsKey(playerId);
+    }
+
+    /** Keeps connection liveness packets flowing while rejecting gameplay mutations. */
+    public static boolean shouldDropGameplayPacket(UUID playerId, Packet<?> packet) {
+        Objects.requireNonNull(packet, "packet");
+        if (!isPlayerQuiesced(playerId)) {
+            return false;
+        }
+        return !(packet instanceof ServerboundKeepAlivePacket
+                || packet instanceof ServerboundPongPacket
+                || packet instanceof ServerboundCookieResponsePacket
+                || packet instanceof ServerboundClientInformationPacket
+                || packet instanceof ServerboundClientTickEndPacket
+                || packet instanceof ServerboundAcceptTeleportationPacket
+                || packet instanceof ServerboundPlayerLoadedPacket);
+    }
+
+    /** A pre-seal failure may still save normally; a sealed source must never write old state. */
+    public static boolean shouldSkipPlayerSave(UUID playerId) {
+        LocalTransfer transfer = TRANSFERS.get(playerId);
+        return transfer != null && transfer.state() != State.SEALING;
+    }
+
+    public static void markSealed(UUID playerId) {
+        transition(playerId, State.SEALING, State.SEALED);
+    }
+
+    public static void markTargetReady(UUID playerId) {
+        transition(playerId, State.SEALED, State.TARGET_READY);
+    }
+
+    public static void markCommitted(UUID playerId) {
+        transition(playerId, State.TARGET_READY, State.COMMITTED);
+    }
+
+    public static void markTransferSent(UUID playerId) {
+        transition(playerId, State.COMMITTED, State.TRANSFER_SENT);
+    }
+
+    private static synchronized void transition(UUID playerId, State expected, State next) {
+        LocalTransfer current = TRANSFERS.get(playerId);
+        if (current == null || current.state() != expected) {
+            throw new IllegalStateException("player migration transition " + expected + " -> " + next
+                    + " is not available for " + playerId);
+        }
+        TRANSFERS.put(playerId, current.withState(next));
+    }
+
+    /** Releases only the local barrier after the source player left, or after a pre-seal abort. */
+    public static synchronized Optional<RegionId> releaseSourcePlayer(UUID playerId) {
+        LocalTransfer removed = TRANSFERS.remove(playerId);
+        if (removed == null) {
+            return Optional.empty();
+        }
+        QUIESCED_REGIONS.remove(removed.sourceRegion(), playerId);
+        return Optional.of(removed.sourceRegion());
+    }
+
+    static void clearForTests() {
+        TRANSFERS.clear();
+        QUIESCED_REGIONS.clear();
+    }
+
+    private enum State {
+        SEALING,
+        SEALED,
+        TARGET_READY,
+        COMMITTED,
+        TRANSFER_SENT
+    }
+
+    private record LocalTransfer(UUID playerId, RegionId sourceRegion, State state) {
+        LocalTransfer withState(State next) {
+            return new LocalTransfer(this.playerId, this.sourceRegion, next);
+        }
+    }
+}

@@ -37,6 +37,8 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean checkpointProbeEnabled = false;
         @Comment("Two-JVM ordered checkpoint handoff experiment. Never enable on an existing world.")
         public boolean migrationProbeEnabled = false;
+        @Comment("Isolated real-player session handoff experiment. Requires synchronous player saves; never enable on a public server.")
+        public boolean playerMigrationEnabled = false;
         @Comment("Isolated single-chunk and full-Region WorldStore crash experiments. Never enable on an existing world.")
         public boolean worldStoreProbeEnabled = false;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
