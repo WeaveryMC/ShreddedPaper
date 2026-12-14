@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLAYER = "LoomMigrateA"
@@ -212,6 +213,24 @@ class StaticSafetyContractTest(unittest.TestCase):
                           r"easytier-cli"):
             with self.subTest(forbidden=forbidden):
                 self.assertIsNone(re.search(forbidden, text))
+
+    def test_split_credentials_use_role_files_with_no_secret_in_argv(self):
+        with tempfile.TemporaryDirectory(prefix="loom-split-ssh-test-") as directory:
+            root = Path(directory)
+            with mock.patch.dict(os.environ, {
+                    "VPS_SSHPASS": "dummy-vps-secret", "NODE_SSHPASS": "dummy-node-secret"}):
+                session = RUNNER.create_ssh_session(root)
+            self.assertEqual(session.password_files["vps"].stat().st_mode & 0o777, 0o600)
+            self.assertEqual(session.password_files["nodes"].stat().st_mode & 0o777, 0o600)
+            vps = RUNNER.SshHost(session, "vps", "vps.example", "root", 22)
+            node = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            vps_argv = RUNNER.build_ssh_argv(session, vps, "true")
+            node_argv = RUNNER.build_ssh_argv(session, node, "true")
+            self.assertEqual(vps_argv[:3], ["sshpass", "-f", str(session.password_files["vps"])])
+            self.assertEqual(node_argv[:3], ["sshpass", "-f", str(session.password_files["nodes"])])
+            for secret in ("dummy-vps-secret", "dummy-node-secret"):
+                self.assertNotIn(secret, vps_argv)
+                self.assertNotIn(secret, node_argv)
 
     def test_document_does_not_claim_nat_or_transparent_failover(self):
         documentation = RUNNER.__doc__.lower()

@@ -29,8 +29,10 @@ sent only to that recorded process group.  No name-based process matching is
 used.  Remote audit data is streamed back with tar and extracted through a
 strict allowlist (no absolute path, no "..", no links, bounded sizes) before
 the existing Gradle disk audit runs on the local copy.  An SSH password, when
-required, is read only from the SSHPASS environment variable: it is never
-written to this repository, passed on a command line, or printed.
+required, is read only from SSHPASS, or separately from VPS_SSHPASS and
+NODE_SSHPASS. Split credentials are written only to fresh 0600 files in the
+disposable local root and used through sshpass -f: secrets are never written
+to this repository, passed on a command line, or printed.
 
 The normal A -> B run requires SEALED -> TARGET_READY -> COMMITTED -> TRANSFER
 -> ADMITTED and is validated with the existing migration parser and timeline
@@ -365,10 +367,31 @@ def discover_port_script(start_port, attempts=200):
 class SshSession:
     """Local SSH settings shared by every remote host (password only via env)."""
 
-    def __init__(self, known_hosts, control_path, use_password):
+    def __init__(self, known_hosts, control_path, use_password, password_files=None):
         self.known_hosts = Path(known_hosts)
         self.control_path = str(control_path)
         self.use_password = bool(use_password)
+        self.password_files = dict(password_files or {})
+
+
+def create_ssh_session(root):
+    """Create per-role credentials without placing secrets in argv or the environment."""
+    vps_secret = os.environ.get("VPS_SSHPASS")
+    node_secret = os.environ.get("NODE_SSHPASS")
+    if vps_secret is not None or node_secret is not None:
+        require(vps_secret is not None and node_secret is not None,
+                "set both VPS_SSHPASS and NODE_SSHPASS, or use the legacy SSHPASS only")
+        files = {}
+        for role, secret in (("vps", vps_secret), ("nodes", node_secret)):
+            require(secret and "\n" not in secret and "\r" not in secret,
+                    f"{role} SSH password must be nonempty and single-line")
+            path = root / (role + "-sshpass")
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(secret + "\n")
+            files[role] = path
+        return SshSession(root / "known_hosts", root / "cm-%C", True, files)
+    return SshSession(root / "known_hosts", root / "cm-%C", bool(os.environ.get("SSHPASS")))
 
 
 class _Completed:
@@ -554,7 +577,10 @@ def build_ssh_argv(session, endpoint, command):
     require(isinstance(command, str) and "\x00" not in command,
             f"{endpoint.label}: SSH command must be a string")
     argv = []
-    if session.use_password:
+    if session.password_files:
+        role = "vps" if endpoint.label == "vps" else "nodes"
+        argv.extend(("sshpass", "-f", str(session.password_files[role])))
+    elif session.use_password:
         argv.extend(("sshpass", "-e"))
     argv.extend((
         "ssh",
@@ -1203,8 +1229,7 @@ def run(args, root):
     gradle = GAMEPLAY.gradle_prefix()
     print("Gradle command: " + " ".join(gradle), flush=True)
 
-    session = SshSession(root / "known_hosts", root / "cm-%C",
-                         bool(os.environ.get("SSHPASS")))
+    session = create_ssh_session(root)
     if session.use_password and shutil.which("sshpass") is None:
         raise MigrationError("SSHPASS is set but the sshpass executable is not installed")
     vps = SshHost(session, "vps", args.vps_ssh_host, args.vps_ssh_user,
