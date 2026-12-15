@@ -471,10 +471,15 @@ class SshHost:
                 completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, timeout=timeout)
             except subprocess.TimeoutExpired as exception:
-                first_line = script.splitlines()[0] if script.splitlines() else script
-                raise MigrationError(
-                    f"{self.label}: SSH command timed out after {timeout}s: "
-                    + first_line) from exception
+                if attempt == SSH_MAX_ATTEMPTS or timeout > SSH_QUICK_TIMEOUT:
+                    first_line = script.splitlines()[0] if script.splitlines() else script
+                    raise MigrationError(
+                        f"{self.label}: SSH command timed out after {timeout}s: "
+                        + first_line) from exception
+                print(f"{self.label}: SSH connection attempt timed out; retrying "
+                      f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
+                time.sleep(attempt)
+                continue
             if not is_transient_ssh_failure(completed) or attempt == SSH_MAX_ATTEMPTS:
                 return completed
             print(f"{self.label}: transient SSH transport failure; retrying "
@@ -683,6 +688,13 @@ def build_ssh_argv(session, endpoint, command):
         "ssh",
         "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
         "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "PasswordAuthentication=yes",
+        "-o", "PreferredAuthentications=password",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "IdentityAgent=none",
+        "-o", "IdentityFile=/dev/null",
+        "-o", "NumberOfPasswordPrompts=1",
         "-o", f"UserKnownHostsFile={session.known_hosts}",
         "-o", "ControlMaster=no",
         "-o", f"ControlPath={session.control_path}",
@@ -706,6 +718,13 @@ def build_ssh_argv(session, endpoint, command):
             *authentication, "ssh",
             "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
             "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "PubkeyAuthentication=no",
+            "-o", "PasswordAuthentication=yes",
+            "-o", "PreferredAuthentications=password",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityAgent=none",
+            "-o", "IdentityFile=/dev/null",
+            "-o", "NumberOfPasswordPrompts=1",
             "-o", f"UserKnownHostsFile={session.known_hosts}",
             "-o", "LogLevel=ERROR",
             "-o", "BatchMode=no" if session.use_password else "BatchMode=yes",

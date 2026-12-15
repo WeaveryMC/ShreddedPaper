@@ -662,6 +662,18 @@ class LaunchFailureTest(unittest.TestCase):
             MIGRATION.MigrationError("tar push failed with 255: Permission denied")))
 
 
+class LaunchFailureTest(unittest.TestCase):
+    def test_short_ssh_timeout_is_retried_with_a_bounded_attempt_count(self):
+        failures = [subprocess.TimeoutExpired("ssh", 60), subprocess.TimeoutExpired("ssh", 60)]
+        with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \
+                mock.patch.object(RUNNER.time, "sleep"):
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            result = host._run_bytes("true", timeout=60)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(run.call_count, 3)
+
+
 class TarSafetyTest(unittest.TestCase):
     def test_relative_path_gate(self):
         self.assertEqual(RUNNER.validate_relative_path("world/players/data/x.dat",
