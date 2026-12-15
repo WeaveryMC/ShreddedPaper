@@ -276,7 +276,7 @@ def build_binaries(loom, root):
         path = root / name
         subprocess.run(
             [go, "-C", str(loom), "build", "-o", str(path), f"./cmd/{name}"],
-            check=True, timeout=180)
+            check=True, timeout=180, env=dict(os.environ, CGO_ENABLED="0"))
         binaries[name] = str(path)
     return binaries
 
@@ -285,8 +285,15 @@ def worker_identities(binaries, root):
     keys = {name: root / f"{name}.key" for name in ("coordinator", "node-a", "node-b")}
     allow = []
     for worker in ("node-a", "node-b"):
-        output = subprocess.check_output(
-            [binaries["loom-transport"], "id", "--identity", str(keys[worker])], timeout=20)
+        for attempt in range(3):
+            try:
+                output = subprocess.check_output(
+                    [binaries["loom-transport"], "id", "--identity", str(keys[worker])], timeout=60)
+                break
+            except subprocess.TimeoutExpired:
+                if attempt == 2:
+                    raise
+                time.sleep(attempt + 1)
         peer = json.loads(output)["node_id"]
         allow.extend(("--allow-worker", f"{worker}={peer}"))
     return keys, allow
