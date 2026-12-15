@@ -1545,7 +1545,22 @@ def run(args, root):
             grpc_addresses[node] = parse_sidecar_startup(record, expected_peers[node])
             print(f"{host.label}: sidecar gRPC={grpc_addresses[node]}", flush=True)
 
-        for node, address in grpc_addresses.items():
+        preflight_targets = {}
+        hosts_by_node = {SOURCE_NODE: node_a, TARGET_NODE: node_b}
+        preflight_ports = GAMEPLAY.discover_free_tcp_ports(len(grpc_addresses))
+        for (node, address), local_port in zip(grpc_addresses.items(), preflight_ports):
+            host = hosts_by_node[node]
+            remote_port = int(address.rsplit(":", 1)[1])
+            forward = LocalForward(
+                f"preflight-forward-{node}",
+                build_forward_argv(session, vps, local_port, host.ssh_host, remote_port),
+                root / "logs" / f"preflight-forward-{node}.log")
+            forwards.append(forward)
+            stack.callback(forward.close)
+            wait_local_forward(local_port)
+            preflight_targets[node] = f"127.0.0.1:{local_port}"
+
+        for node, address in preflight_targets.items():
             command = GAMEPLAY.maven_prefix() + [
                 "-q", "-f", str(args.loom / "java" / "region-client" / "pom.xml"),
                 "test-compile", "exec:java",
