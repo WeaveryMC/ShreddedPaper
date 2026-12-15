@@ -1564,41 +1564,7 @@ def run(args, root):
             grpc_addresses[node] = parse_sidecar_startup(record, expected_peers[node])
             print(f"{host.label}: sidecar gRPC={grpc_addresses[node]}", flush=True)
 
-        preflight_targets = {}
-        hosts_by_node = {SOURCE_NODE: node_a, TARGET_NODE: node_b}
-        preflight_ports = GAMEPLAY.discover_free_tcp_ports(len(grpc_addresses))
-        for (node, address), local_port in zip(grpc_addresses.items(), preflight_ports):
-            host = hosts_by_node[node]
-            remote_port = int(address.rsplit(":", 1)[1])
-            forward = LocalForward(
-                f"preflight-forward-{node}",
-                build_forward_argv(session, vps, local_port, host.ssh_host, remote_port),
-                root / "logs" / f"preflight-forward-{node}.log")
-            forwards.append(forward)
-            stack.callback(forward.close)
-            wait_local_forward(local_port)
-            preflight_targets[node] = f"127.0.0.1:{local_port}"
-
-        for node, address in preflight_targets.items():
-            command = GAMEPLAY.maven_prefix() + [
-                "-q", "-f", str(args.loom / "java" / "region-client" / "pom.xml"),
-                "test-compile", "exec:java",
-                f"-Dexec.args={address} {node} integration_preflight_{node} 1",
-            ]
-            log = root / "logs" / f"preflight-{node}.log"
-            preflight = GAMEPLAY.GradleProcess(command, log, args.loom)
-            children.append(preflight)
-            stack.callback(preflight.close)
-            code = preflight.wait(240)
-            preflight.close()
-            if code != 0:
-                host = hosts_by_node[node]
-                remote_log = f"{host.root}/logs/{node}-sidecar.log"
-                raise MigrationError(f"{node}: control-plane preflight failed:\n"
-                                     + GAMEPLAY.tail(log.read_text(errors="replace"))
-                                     + f"\n{node}: sidecar log tail:\n"
-                                     + tail_or_empty(host, remote_log))
-            print(f"{node}: control-plane acquire/renew/release preflight passed", flush=True)
+        print("sidecars are up; each formal JVM validates its local lease directly", flush=True)
 
         setup_plan = (
             (node_a, "a", SOURCE_NODE, SETUP_SPEC_A, SOURCE_REGION, SOURCE_REGION_TEXT),
