@@ -763,22 +763,28 @@ def upload_secret(host, secret, remote_path):
     require(isinstance(secret, (bytes, bytearray)) and secret,
             "refusing to upload an empty secret")
     argv = host.build_argv(f"umask 077; cat > {shlex.quote(remote_path)}")
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, start_new_session=True)
-    try:
+    for attempt in range(1, SSH_MAX_ATTEMPTS + 1):
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
         try:
-            process.stdin.write(secret)
-            process.stdin.close()
-            _, stderr = process.communicate(timeout=SSH_QUICK_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            GAMEPLAY.terminate_process_group(process)
-            raise MigrationError(f"{host.label}: secret upload timed out")
-    finally:
-        if process.poll() is None:
-            GAMEPLAY.terminate_process_group(process)
-    if process.returncode != 0:
-        raise MigrationError(f"{host.label}: secret upload failed: "
-                             + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
+            try:
+                process.stdin.write(secret)
+                process.stdin.close()
+                _, stderr = process.communicate(timeout=SSH_QUICK_TIMEOUT)
+            except subprocess.TimeoutExpired as exception:
+                if attempt == SSH_MAX_ATTEMPTS:
+                    raise MigrationError(f"{host.label}: secret upload timed out") from exception
+                print(f"{host.label}: secret upload timed out; retrying "
+                      f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
+                time.sleep(attempt)
+                continue
+        finally:
+            if process.poll() is None:
+                GAMEPLAY.terminate_process_group(process)
+        if process.returncode != 0:
+            raise MigrationError(f"{host.label}: secret upload failed: "
+                                 + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
+        return
 
 
 def build_local_forward_script(host, vps, local_port):
