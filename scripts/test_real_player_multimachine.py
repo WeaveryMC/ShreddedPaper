@@ -174,6 +174,10 @@ class RecoveryExpectation:
         self.checksum = MIGRATION.require_checksum(checksum, "recovery expectation checksum")
 
 
+def parse_recovery_server_event(_side, line):
+    return parse_recovery_event(line)
+
+
 def parse_recovery_event(line, expectation=None):
     """Parse the reserved B-side recovery admission record.
 
@@ -1889,7 +1893,7 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
             f"ADMITTED epoch {admitted.fields['epoch']} != "
             f"{MIGRATION.EXPECTED_SESSION_EPOCH}")
     if recovery:
-        remote_event(server_b, "B", parse_recovery_event,
+        remote_event(server_b, "B", parse_recovery_server_event,
                      "recovery_admitted", GAMEPLAY.CLIENT_READY_TIMEOUT,
                      b_join_offset, events)
     remote_event(server_b, "B", MIGRATION.parse_player_event, "b_player_joined",

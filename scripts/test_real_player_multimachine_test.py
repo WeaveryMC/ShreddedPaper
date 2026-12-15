@@ -182,6 +182,13 @@ class RecoveryContractTest(unittest.TestCase):
                 with self.assertRaises(MIGRATION.MigrationError):
                     RUNNER.parse_recovery_event(line, self.expectation())
 
+    def test_recovery_server_parser_accepts_side_and_line(self):
+        line = ("LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED player=" + PLAYER_UUID
+                + " transferId=" + TRANSFER_ID + " epoch=2 checksum=" + "a" * 64
+                + " resumed=true")
+        self.assertEqual(RUNNER.parse_recovery_server_event("B", line).kind,
+                         "recovery_admitted")
+
     def test_recovery_without_expectation_validates_the_record_format(self):
         record = RUNNER.parse_recovery_event(self.line())
         self.assertEqual(record.fields["resumed"], "true")
