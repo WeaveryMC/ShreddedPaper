@@ -162,7 +162,7 @@ public final class LoomRealPlayerClient {
 
     private Session openSession(int id, SessionPlan plan, String host, int port, InetSocketAddress address,
                                 boolean transfer, Long deadline) throws Exception {
-        Session created = new Session(id, plan);
+        Session created = new Session(id, plan, host, port, address);
         long connectTimeout = deadline == null ? 20L : this.remainingSeconds(deadline, "transfer connection");
         created.connection = this.connect(address, connectTimeout);
         created.loginListener = this.proxy(ClientLoginPacketListener.class, ConnectionProtocol.LOGIN, created);
@@ -179,6 +179,9 @@ public final class LoomRealPlayerClient {
         if (transfer) {
             this.print("LOOM_REAL_PLAYER TRANSFER_CONNECT name=" + this.options.name() + " uuid=" + this.uuid
                     + " session=" + id + " host=" + host + " port=" + port + " intent=transfer");
+        } else if (id > 1) {
+            this.print("LOOM_REAL_PLAYER LOGIN_CONNECT name=" + this.options.name() + " uuid=" + this.uuid
+                    + " session=" + id + " host=" + host + " port=" + port + " intent=login");
         }
         return created;
     }
@@ -308,6 +311,11 @@ public final class LoomRealPlayerClient {
             this.throwIfFailed();
             Object event = this.events.poll(250L, TimeUnit.MILLISECONDS);
             if (event instanceof StdinRequest) {
+                String command = ((StdinRequest) event).line();
+                if (command.equals("reconnect")) {
+                    this.reconnectAfterRecovery();
+                    continue;
+                }
                 if (this.options.transfer().requireTransfer() && this.session.id == 1) {
                     throw new IOException("stdin disconnect requested before required transfer completed");
                 }
@@ -343,16 +351,54 @@ public final class LoomRealPlayerClient {
             previous.connection.disconnect(Component.literal("Loom real player following server transfer"));
         }
         TransferOptions transfer = this.options.transfer();
+        if (transfer.pauseBeforeTransfer()) {
+            this.print("LOOM_REAL_PLAYER TRANSFER_HOLD name=" + this.options.name() + " uuid=" + this.uuid
+                    + " session=" + previous.id + " host=" + request.host() + " port=" + request.port());
+            this.awaitTransferResume(deadline);
+        }
         SessionPlan plan = SessionPlan.afterTransfer(this.options, transfer);
-        Session transferred = this.openSession(2, plan, request.host(), request.port(), request.address(), true, deadline);
+        Session transferred = this.openSession(2, plan, request.host(), request.port(), request.address(),
+                !transfer.recoveryLogin(), deadline);
         this.performSession(transferred, deadline);
+    }
+
+    private void awaitTransferResume(long deadline) throws Exception {
+        while (System.nanoTime() < deadline) {
+            this.throwIfFailed();
+            Object event = this.events.poll(100L, TimeUnit.MILLISECONDS);
+            if (event instanceof StdinRequest request && request.line().equals("resume-transfer")) {
+                return;
+            }
+            if (event != null) {
+                throw new IOException("expected resume-transfer before recovery LOGIN, got " + event);
+            }
+        }
+        throw new IOException("timed out waiting for resume-transfer before recovery LOGIN");
+    }
+
+    private void reconnectAfterRecovery() throws Exception {
+        TransferOptions transfer = this.options.transfer();
+        Session previous = this.session;
+        if (!transfer.recoveryLogin() || previous.id != 2 || !previous.connection.isConnected()) {
+            throw new IOException("ordinary post-JoinComplete reconnect is only valid after recovery on session 2");
+        }
+        this.expectedTransferDisconnectSession = previous.id;
+        previous.connection.disconnect(Component.literal("Loom real player post-JoinComplete reconnect"));
+        SessionPlan plan = new SessionPlan(transfer.x(), transfer.y(), transfer.z(), previous.target, false);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONNECT_TIMEOUT_SECONDS);
+        Session reconnected = this.openSession(3, plan, previous.host, previous.port, previous.address, false, deadline);
+        this.performSession(reconnected, deadline);
     }
 
     private void startStdinReader() {
         Thread reader = new Thread(() -> {
             try {
-                String line = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
-                this.events.offer(new StdinRequest(line == null ? "" : line));
+                BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+                String line;
+                while (!this.disconnecting.get() && (line = bufferedReader.readLine()) != null) {
+                    this.events.offer(new StdinRequest(line));
+                }
+                this.events.offer(new StdinRequest(""));
             } catch (IOException exception) {
                 this.fail("failed reading stdin", exception);
                 this.events.offer(new StdinRequest(""));
@@ -778,7 +824,8 @@ public final class LoomRealPlayerClient {
             if (args.length < 9) {
                 throw new IllegalArgumentException("usage: host port name x y z placeX placeY placeZ"
                         + " [--place-after-transfer X Y Z] [--expect-transfer-pos X Y Z]"
-                        + " [--transfer-timeout SECONDS] [--require-transfer]");
+                        + " [--transfer-timeout SECONDS] [--require-transfer]"
+                        + " [--pause-before-transfer] [--recovery-login]");
             }
             String name = args[2];
             if (name.isEmpty() || name.length() > 16 || !name.chars().allMatch(c ->
@@ -810,6 +857,8 @@ public final class LoomRealPlayerClient {
             Integer placeZ = null;
             long timeoutSeconds = 90L;
             boolean requireTransfer = false;
+            boolean pauseBeforeTransfer = false;
+            boolean recoveryLogin = false;
             int index = 9;
             while (index < args.length) {
                 String option = args[index++];
@@ -837,6 +886,8 @@ public final class LoomRealPlayerClient {
                         timeoutSeconds = Long.parseLong(args[index++]);
                     }
                     case "--require-transfer" -> requireTransfer = true;
+                    case "--pause-before-transfer" -> pauseBeforeTransfer = true;
+                    case "--recovery-login" -> recoveryLogin = true;
                     default -> throw new IllegalArgumentException("unknown transfer option: " + option);
                 }
             }
@@ -846,12 +897,13 @@ public final class LoomRealPlayerClient {
                         + MAX_TRANSFER_TIMEOUT_SECONDS + " seconds");
             }
             return new TransferOptions(transferX, transferY, transferZ, placeX, placeY, placeZ,
-                    requireTransfer, timeoutSeconds);
+                    requireTransfer, timeoutSeconds, pauseBeforeTransfer, recoveryLogin);
         }
     }
 
     private record TransferOptions(double x, double y, double z, Integer placeX, Integer placeY, Integer placeZ,
-                                   boolean requireTransfer, long timeoutSeconds) {
+                                   boolean requireTransfer, long timeoutSeconds, boolean pauseBeforeTransfer,
+                                   boolean recoveryLogin) {
         boolean placeAfterTransfer() {
             return this.placeX != null;
         }
@@ -881,6 +933,9 @@ public final class LoomRealPlayerClient {
         private final int id;
         private final SessionPlan plan;
         private final BlockPos target;
+        private final String host;
+        private final int port;
+        private final InetSocketAddress address;
         private final CountDownLatch playLogin = new CountDownLatch(1);
         private final CountDownLatch initialTeleport = new CountDownLatch(1);
         private final CountDownLatch placed = new CountDownLatch(1);
@@ -895,10 +950,13 @@ public final class LoomRealPlayerClient {
         private ClientConfigurationPacketListener configurationListener;
         private ClientGamePacketListener gameListener;
 
-        private Session(int id, SessionPlan plan) {
+        private Session(int id, SessionPlan plan, String host, int port, InetSocketAddress address) {
             this.id = id;
             this.plan = plan;
             this.target = plan.target();
+            this.host = host;
+            this.port = port;
+            this.address = address;
         }
     }
 }
