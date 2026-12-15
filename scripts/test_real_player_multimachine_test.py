@@ -378,6 +378,11 @@ class SshCommandTest(unittest.TestCase):
             self.assertIn("vps.example", script)
             self.assertNotIn("exec setsid ssh", script)
             self.assertIn("forward.ssh_config", script)
+            self.assertIn("PubkeyAuthentication=no", script)
+            self.assertIn("NumberOfPasswordPrompts=1", script)
+            self.assertNotIn("SSH_ASKPASS_REQUIRE", script)
+            self.assertNotIn("#!/bin/sh\\ncat", script)
+            self.assertIn("StrictHostKeyChecking=accept-new", script)
             self.assertNotIn("dummy-vps-secret", script)
             self.assertNotIn("dummy-node-secret", script)
 

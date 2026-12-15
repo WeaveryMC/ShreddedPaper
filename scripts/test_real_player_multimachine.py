@@ -767,8 +767,8 @@ def build_local_forward_script(host, vps, local_port):
     inner = (
         f"echo $$ > {shlex.quote(host.root + '/logs/control-forward.pid')}\n"
         "export SSH_ASKPASS=" + shlex.quote(askpass) + "\n"
-        "export SSH_ASKPASS_REQUIRE=force DISPLAY=none\n"
-        "exec ssh -F " + shlex.quote(host.root + '/forward.ssh_config') + " -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
+        "export DISPLAY=none\n"
+        "exec ssh -F " + shlex.quote(host.root + '/forward.ssh_config') + " -N -o StrictHostKeyChecking=accept-new -o LogLevel=VERBOSE -o PubkeyAuthentication=no -o PasswordAuthentication=yes -o PreferredAuthentications=password -o IdentitiesOnly=yes -o IdentityAgent=none -o IdentityFile=/dev/null -o NumberOfPasswordPrompts=1 -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
         "-o ServerAliveCountMax=3 "
         f"-L 127.0.0.1:{local_port}:127.0.0.1:{local_port} "
         f"-p {vps.ssh_port} {vps.ssh_user}@{vps.ssh_host} "
@@ -780,7 +780,9 @@ def prepare_local_forward(host, session, local_port, vps):
     secret = (session.password_files["vps"].read_bytes()
               if "vps" in session.password_files else os.environ["SSHPASS"].encode())
     upload_secret(host, secret, f"{host.root}/vps-sshpass")
-    script = f"printf '%s\n' '#!/bin/sh\ncat {host.root}/vps-sshpass' > {host.root}/vps-askpass && chmod 700 {host.root}/vps-askpass"
+    script = (f"printf '%s\n' '#!/bin/sh' > {host.root}/vps-askpass && "
+              f"printf '%s\n' 'cat {host.root}/vps-sshpass' >> {host.root}/vps-askpass && "
+              f"chmod 700 {host.root}/vps-askpass")
     host.run(script, timeout=SSH_QUICK_TIMEOUT)
     host.run(f": > {host.root}/forward.ssh_config", timeout=SSH_QUICK_TIMEOUT)
     return build_local_forward_script(host, vps, local_port)
