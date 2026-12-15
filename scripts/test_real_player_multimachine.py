@@ -596,6 +596,7 @@ class SshHost:
         quoted = " ".join(shlex.quote(name) for name in names)
         script = (f"cd {shlex.quote(remote_directory)}\n"
                   f"for p in {quoted}; do [ -f \"$p\" ] && printf '%s\\n' \"$p\"; done\n")
+        script += "exit 0\n"
         output = self.text(script, timeout=SSH_QUICK_TIMEOUT)
         found = [line.strip() for line in output.splitlines() if line.strip()]
         for name in found:
@@ -609,6 +610,7 @@ class SshHost:
                   "for p in world/dimensions/minecraft/overworld/region world/region; do\n"
                   "  [ -d \"$p\" ] && printf '%s\\n' \"$p\"\n"
                   "done\n")
+        script += "exit 0\n"
         output = self.text(script, timeout=SSH_QUICK_TIMEOUT)
         found = [line.strip() for line in output.splitlines() if line.strip()]
         allowed = ("world/region", "world/dimensions/minecraft/overworld/region")

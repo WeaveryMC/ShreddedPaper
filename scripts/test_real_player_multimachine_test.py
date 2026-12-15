@@ -826,6 +826,10 @@ class AuditBundleTest(unittest.TestCase):
                 RUNNER.pull_audit_bundle(host, "/run/server", PLAYER_UUID,
                                          (2, 1), Path(directory) / "bundle")
 
+    def test_remote_directory_probes_tolerate_absent_candidates(self):
+        source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
+        self.assertGreaterEqual(source.count("script += \"exit 0\\n\""), 2)
+
     def test_region_file_names_use_chunk_coordinates(self):
         self.assertEqual(RUNNER.region_file_for((832, 800)), "r.26.25.mca")
         self.assertEqual(RUNNER.region_file_for((800, 800)), "r.25.25.mca")
