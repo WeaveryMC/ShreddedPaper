@@ -40,10 +40,14 @@ to this repository, passed on a command line, or printed.
 
 The normal A -> B run requires SEALED -> TARGET_READY -> COMMITTED -> TRANSFER
 -> ADMITTED and is validated with the existing migration parser and timeline
-validator.  The recovery branch is reserved in the same state machine: the
-B-side LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED record is parsed strictly by
-``parse_recovery_event`` and is deliberately never produced by this runner, so
-only a real transfer can satisfy the normal timeline.  Every wait is bounded;
+validator.  Normal recovery is reserved in the same state machine: the B-side
+LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED record is parsed strictly by
+``parse_recovery_event`` and is never produced by the normal run.  The opt-in
+--fault-after-transfer-sent mode instead stops only the B JVM after the durable
+TRANSFER_SENT barrier, restarts it with a new log/pid/FIFO, repeats the exact
+same prepare-target, and requires ordinary LOGIN recovery plus a later ordinary
+reconnect without a second recovery record.  This is target-JVM recovery, not
+host failover, shared world storage, NAT traversal, or automatic HA.  Every wait is bounded;
 failure prints bounded diagnostics and then removes the disposable remote
 directories.
 
@@ -122,6 +126,8 @@ SETUP_SPEC_A = MIGRATION.SETUP_SPEC_A
 SETUP_SPEC_B = MIGRATION.SETUP_SPEC_B
 TRANSFER_REQUEST_TOKEN = MIGRATION.TRANSFER_REQUEST_TOKEN
 TRANSFER_CONNECT_TOKEN = MIGRATION.TRANSFER_CONNECT_TOKEN
+TRANSFER_HOLD_TOKEN = MIGRATION.TRANSFER_HOLD_TOKEN
+LOGIN_CONNECT_TOKEN = MIGRATION.LOGIN_CONNECT_TOKEN
 RECONNECTED_TOKEN = MIGRATION.RECONNECTED_TOKEN
 TRANSFERRED_READY_TOKEN = MIGRATION.TRANSFERRED_READY_TOKEN
 TRANSFERRED_PLACED_TOKEN = MIGRATION.TRANSFERRED_PLACED_TOKEN
@@ -1152,6 +1158,22 @@ def stop_remote_process(process, grace=GROUP_STOP_GRACE):
     process.console.sync()
 
 
+def crash_remote_process(process):
+    """Crash only the verified target JVM group; never touch its sidecar."""
+    require(not process.stopped, f"{process.label}: process is already stopped")
+    host = process.host
+    verify_remote_group(host, process.pgid, process.remote_pid, host.root, process.label)
+    require(group_exists(host, process.pgid), f"{process.label}: process group is not running")
+    signal_remote_group(host, process.pgid, "KILL", process.label)
+    require(wait_group_gone(host, process.pgid, GROUP_STOP_GRACE),
+            f"{process.label}: crashed process group {process.pgid} did not disappear")
+    try:
+        process.console.sync()
+    finally:
+        process.stopped = True
+    print(f"{host.label}: crashed {process.label} PGID={process.pgid} with SIGKILL", flush=True)
+
+
 def wait_remote_pid_gone(host, remote_pid, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1674,7 +1696,33 @@ def run(args, root):
         print(f"client traffic: A=127.0.0.1:{local_a} B=127.0.0.1:{local_b} "
               "(via the VPS SSH forwards; not NAT)", flush=True)
 
-        client = GAMEPLAY.ClientProcess(MIGRATION.client_command(gradle, local_a),
+        def restart_target():
+            server = node_b.launch_process(
+                "server-b-recovery",
+                server_script(args.node_java, f"{node_b.root}/paperclip.jar",
+                              f"{node_b.root}/server", f"{node_b.root}/proc",
+                              "server-b-recovery", heap=args.heap),
+                f"{node_b.root}/proc/server-b-recovery.log",
+                f"{node_b.root}/proc/server-b-recovery.pid",
+                f"{node_b.root}/proc/server-b-recovery.fifo",
+                root / "logs" / "server-b-recovery.log")
+            register_process(server)
+            try:
+                epochs["b"] = GAMEPLAY.await_gameplay_startup(
+                    server, TARGET_REGION, TARGET_NODE)
+            except BaseException as failure:
+                try:
+                    print(f"server-b-recovery: startup failed; log tail:\n"
+                          + GAMEPLAY.tail(server.console.text(), 160), flush=True)
+                except Exception as log_failure:
+                    failure.add_note(f"cannot read recovery startup log: {log_failure}")
+                raise
+            wait_local_forward(local_b)
+            print(f"target JVM restarted after TRANSFER_SENT; epoch={epochs['b']}", flush=True)
+            return server
+
+        client = GAMEPLAY.ClientProcess(MIGRATION.client_command(gradle, local_a,
+                                                                  recovery=args.fault_after_transfer_sent),
                                         GAMEPLAY.REPO_ROOT,
                                         root / "logs" / "client.log", PLAYER_NAME)
         clients.append(client)
@@ -1684,7 +1732,8 @@ def run(args, root):
             summary = _handoff(args, root, stack, gradle, children, client, events,
                                servers["a"], servers["b"], node_a, node_b,
                                local_a, local_b, ports, epochs, control_port,
-                               authority, coordinator)
+                               authority, coordinator,
+                               restart_target=restart_target if args.fault_after_transfer_sent else None)
         except BaseException:
             _print_diagnostics(hosts, remote_processes, children, clients, forwards)
             raise
@@ -1708,7 +1757,7 @@ def _cleanup_remote(host):
 
 def _handoff(args, root, stack, gradle, children, client, events, server_a,
              server_b, node_a, node_b, local_a, local_b, ports, epochs, control_port,
-             authority, coordinator):
+             authority, coordinator, restart_target=None):
     workspace = root / "remote-audit"
     server_a_directory = f"{node_a.root}/server"
     server_b_directory = f"{node_b.root}/server"
@@ -1794,10 +1843,39 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
             f"TRANSFER_SENT destination port {transfer_sent.fields['port']} != {local_b}")
     client.assert_alive("the commit/transfer boundary")
 
+    recovery = args.fault_after_transfer_sent
+    recovery_parser = MIGRATION.parse_recovery_client_event if recovery else None
+    previous_server_b_log = server_b.log if recovery else None
     MIGRATION.wait_client_event(client, TRANSFER_REQUEST_TOKEN, "transfer_request",
-                                GAMEPLAY.CLIENT_READY_TIMEOUT, events)
-    MIGRATION.wait_client_event(client, TRANSFER_CONNECT_TOKEN, "transfer_connect",
-                                GAMEPLAY.CLIENT_READY_TIMEOUT, events)
+                                GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+    if recovery:
+        MIGRATION.wait_client_event(client, TRANSFER_HOLD_TOKEN, "transfer_hold",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+        client.assert_alive("the target crash barrier")
+        for token in (TRANSFER_CONNECT_TOKEN, LOGIN_CONNECT_TOKEN,
+                      RECONNECTED_TOKEN, TRANSFERRED_READY_TOKEN):
+            client.assert_no_token(token, "the target crash barrier")
+        old_b_text = server_b.log.read_text(errors="replace")
+        require(MIGRATION.ADMITTED_TOKEN not in old_b_text
+                and RECOVERY_ADMITTED_TOKEN not in old_b_text,
+                "B admitted a player before the injected crash")
+        remote_event(server_a, "A", MIGRATION.parse_server_event,
+                     "migration_source_released", GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT,
+                     a_release_offset, events)
+        remote_event(server_a, "A", MIGRATION.parse_player_event, "a_player_left",
+                     GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, a_release_offset, events)
+        crash_remote_process(server_b)
+        require(restart_target is not None, "fault mode requires a B restart callback")
+        server_b = restart_target()
+        b_join_offset = 0
+        remote_command_and_wait(server_b, "B", prepare, "migration_target_ready",
+                                GAMEPLAY.SERVER_READY_TIMEOUT, events)
+        client.send_line("resume-transfer")
+        MIGRATION.wait_client_event(client, LOGIN_CONNECT_TOKEN, "login_connect",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+    else:
+        MIGRATION.wait_client_event(client, TRANSFER_CONNECT_TOKEN, "transfer_connect",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events)
     admitted = remote_event(server_b, "B", MIGRATION.parse_server_event,
                             "migration_admitted", GAMEPLAY.CLIENT_READY_TIMEOUT,
                             b_join_offset, events)
@@ -1805,27 +1883,33 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
             == MIGRATION.EXPECTED_SESSION_EPOCH,
             f"ADMITTED epoch {admitted.fields['epoch']} != "
             f"{MIGRATION.EXPECTED_SESSION_EPOCH}")
+    if recovery:
+        remote_event(server_b, "B", MIGRATION.parse_recovery_event,
+                     "recovery_admitted", GAMEPLAY.CLIENT_READY_TIMEOUT,
+                     b_join_offset, events)
     remote_event(server_b, "B", MIGRATION.parse_player_event, "b_player_joined",
                  GAMEPLAY.CLIENT_READY_TIMEOUT, b_join_offset, events)
     MIGRATION.wait_client_event(client, RECONNECTED_TOKEN, "client_reconnected",
-                                GAMEPLAY.CLIENT_READY_TIMEOUT, events)
+                                GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
     transferred_ready = MIGRATION.wait_client_event(
         client, TRANSFERRED_READY_TOKEN, "transferred_ready",
-        GAMEPLAY.CLIENT_READY_TIMEOUT, events)
+        GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
     for axis, expected in zip(("x", "y", "z"), TARGET_SPAWN):
         MIGRATION.require_close(
             MIGRATION.require_float(transferred_ready.fields[axis],
                                     "TRANSFERRED_READY " + axis),
             float(expected), "TRANSFERRED_READY " + axis)
-    remote_event(server_a, "A", MIGRATION.parse_server_event,
-                 "migration_source_released", GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT,
-                 a_release_offset, events)
-    remote_event(server_a, "A", MIGRATION.parse_player_event, "a_player_left",
-                 GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, a_release_offset, events)
+    if not recovery:
+        remote_event(server_a, "A", MIGRATION.parse_server_event,
+                     "migration_source_released", GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT,
+                     a_release_offset, events)
+        remote_event(server_a, "A", MIGRATION.parse_player_event, "a_player_left",
+                     GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, a_release_offset, events)
     MIGRATION.wait_client_event(client, TRANSFERRED_PLACED_TOKEN, "transferred_placed",
-                                GAMEPLAY.CLIENT_PLACED_TIMEOUT, events)
-    print("player transferred with TRANSFER intent and placed the second gold block "
-          "on B", flush=True)
+                                GAMEPLAY.CLIENT_PLACED_TIMEOUT, events, parser=recovery_parser)
+    print(("player recovered with ordinary LOGIN after B JVM crash and placed "
+           if recovery else "player transferred with TRANSFER intent and placed ")
+          + "the second gold block on B", flush=True)
 
     save_b = GAMEPLAY.ordinary_save(server_b)
     bundle_b_online = pull_audit_bundle(
@@ -1846,14 +1930,31 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         "source second-block audit", children, stack)
     print("source has no post-migration block; only B wrote it", flush=True)
 
+    if recovery:
+        client.send_line("reconnect")
+        MIGRATION.wait_client_event(client, LOGIN_CONNECT_TOKEN, "login_connect",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+        MIGRATION.wait_client_event(client, RECONNECTED_TOKEN, "client_reconnected",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+        post_recovery_ready = MIGRATION.wait_client_event(
+            client, TRANSFERRED_READY_TOKEN, "transferred_ready",
+            GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+        for axis, expected in zip(("x", "y", "z"), TARGET_SPAWN):
+            MIGRATION.require_close(
+                MIGRATION.require_float(post_recovery_ready.fields[axis],
+                                        "post-JoinComplete TRANSFERRED_READY " + axis),
+                float(expected), "post-JoinComplete TRANSFERRED_READY " + axis)
+        print("post-JoinComplete ordinary reconnect completed on B", flush=True)
+
     b_left_offset = remote_offset(server_b)
     client.send_line("disconnect")
     disconnected = MIGRATION.wait_client_event(
         client, CLIENT_DISCONNECTED_TOKEN, "client_disconnected",
-        GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, events)
+        GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, events, parser=recovery_parser)
+    expected_disconnect_session = 3 if recovery else 2
     require(MIGRATION.require_int(disconnected.fields.get("session", "1"),
-                                  "DISCONNECTED session") == 2,
-            "the final client disconnect is not from session 2")
+                                  "DISCONNECTED session") == expected_disconnect_session,
+            f"the final client disconnect is not from session {expected_disconnect_session}")
     exit_code = client.wait_exit(120)
     if exit_code != 0:
         raise MigrationError(
@@ -1897,10 +1998,40 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         server.sync()
     a_events = MIGRATION.collect_server_log_events(server_a.log, "A")
     b_events = MIGRATION.collect_server_log_events(server_b.log, "B")
-    c_events = MIGRATION.collect_client_log_events(client.log)
-    MIGRATION.validate_log_record_counts(a_events, b_events, c_events)
-    MIGRATION.validate_log_record_order(a_events, b_events, c_events)
-    summary = MIGRATION.validate_migration_events(events, expect)
+    c_events = (MIGRATION.collect_recovery_client_log_events(client.log) if recovery
+                else MIGRATION.collect_client_log_events(client.log))
+    if recovery:
+        summary = MIGRATION.validate_recovery_events(events, expect)
+        admitted_records = [record for record in [*a_events, *b_events]
+                            if record.kind == "migration_admitted"]
+        require(len(admitted_records) == 2,
+                f"recovery and post-JoinComplete admissions must total 2, got {len(admitted_records)}")
+        b_text = server_b.log.read_text(errors="replace")
+        require(b_text.count(RECOVERY_ADMITTED_TOKEN) == 1,
+                "ordinary post-JoinComplete reconnect replayed the recovery snapshot")
+        require(b_text.find(RECOVERY_ADMITTED_TOKEN) < b_text.rfind(MIGRATION.ADMITTED_TOKEN),
+                "the second ordinary admission was not after the recovery barrier")
+        old_b_text = previous_server_b_log.read_text(errors="replace")
+        require(RECOVERY_ADMITTED_TOKEN not in old_b_text,
+                "the pre-crash B log contains a recovery record")
+        require("LOOM_PLAYER_MIGRATION_ADMIT_FAILED" not in b_text
+                and "LOOM_PLAYER_MIGRATION_ADMIT_FAILED" not in old_b_text,
+                "recovery or ordinary admission failed")
+        expected_client_counts = {
+            "client_ready": 1, "client_placed": 1, "transfer_request": 1,
+            "transfer_hold": 1, "login_connect": 2, "client_reconnected": 2,
+            "transferred_ready": 2, "transferred_placed": 1, "client_disconnected": 1,
+        }
+        for kind, count in expected_client_counts.items():
+            actual = sum(record.kind == kind for record in c_events)
+            require(actual == count, f"recovery client log has {actual} {kind}, expected {count}")
+        require(not any(record.kind in ("transfer_connect", "client_error", "migration_failed")
+                        for record in c_events),
+                "recovery client used TRANSFER intent or emitted an error")
+    else:
+        MIGRATION.validate_log_record_counts(a_events, b_events, c_events)
+        MIGRATION.validate_log_record_order(a_events, b_events, c_events)
+        summary = MIGRATION.validate_migration_events(events, expect)
     summary.update({
         "play_time": stats,
         "source_snapshot": source_snapshot,
@@ -1917,10 +2048,12 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         "server_directory_b": server_b_directory,
         "save_a": save_a,
         "save_b": save_b,
-        "audit_mode": "real-player multi-machine player-only handoff",
+        "audit_mode": ("real-player multi-machine target-JVM crash recovery"
+                       if recovery else "real-player multi-machine player-only handoff"),
     })
     forbidden_paths = (
-        server_a.log, server_b.log, client.log,
+        server_a.log, server_b.log,
+        *((previous_server_b_log,) if recovery else ()), client.log,
         root / "logs" / "setup-a.log", root / "logs" / "setup-b.log",
         root / "logs" / "audit-a-online.log", root / "logs" / "audit-b-online.log",
         root / "logs" / "audit-a-second-block.log",
@@ -1950,7 +2083,8 @@ def _print_diagnostics(hosts, remote_processes, children, clients, forwards):
                       f"{host.root}/logs/{SOURCE_NODE}-sidecar.log",
                       f"{host.root}/logs/{TARGET_NODE}-sidecar.log",
                       f"{host.root}/proc/setup-a.log", f"{host.root}/proc/setup-b.log",
-                      f"{host.root}/proc/server-a.log", f"{host.root}/proc/server-b.log"]
+                      f"{host.root}/proc/server-a.log", f"{host.root}/proc/server-b.log",
+                      f"{host.root}/proc/server-b-recovery.log"]
         for path in candidates:
             try:
                 print(f"--- {host.label}:{path} (tail 200) ---", flush=True)
@@ -1969,7 +2103,9 @@ def _print_diagnostics(hosts, remote_processes, children, clients, forwards):
 
 def print_summary(summary):
     stats = summary["play_time"]
-    print("PASS: real multi-machine player-only A->B migration acceptance", flush=True)
+    print("PASS: real multi-machine target-JVM crash recovery acceptance"
+          if summary.get("recovery") else
+          "PASS: real multi-machine player-only A->B migration acceptance", flush=True)
     print(f"  player: {summary['player']} transferId={summary['transfer_id']} "
           f"epoch={summary['epoch']}", flush=True)
     print(f"  checksum: {summary['checksum']}", flush=True)
@@ -1988,11 +2124,17 @@ def print_summary(summary):
     print("  audits: source online + source after-stop (first block), target online "
           "+ target after-stop (second block, inventory, play_time); the source audit "
           "for the second block must fail", flush=True)
-    print("  anti-fake: one client process, one UUID, TRANSFER intent, "
-          "sealed->target-ready->committed->transfer ordering, no ordinary LOGIN, "
-          "no client restart", flush=True)
-    print("  recovery: reserved B-side recovery token parsed strictly; never accepted "
-          "by the normal run", flush=True)
+    if summary.get("recovery"):
+        print("  anti-fake: one client process, one UUID, ordinary LOGIN recovery, "
+              "zero TRANSFER_CONNECT, no client restart", flush=True)
+        print("  recovery: two identical TARGET_READY records, one RECOVERY_ADMITTED, "
+              "post-JoinComplete session 3 with no snapshot replay", flush=True)
+    else:
+        print("  anti-fake: one client process, one UUID, TRANSFER intent, "
+              "sealed->target-ready->committed->transfer ordering, no ordinary LOGIN, "
+              "no client restart", flush=True)
+        print("  recovery: reserved B-side recovery token parsed strictly; never accepted "
+              "by the normal run", flush=True)
     print("  remote cleanup: one-time mktemp directories under $HOME removed after "
           "verified TERM/KILL of the recorded process groups", flush=True)
 
@@ -2033,6 +2175,8 @@ def build_parser():
     parser.add_argument("--port-base", type=int, default=30000)
     parser.add_argument("--control-port", type=int, default=0)
     parser.add_argument("--control-mode", choices=("quic-v1", "tcp", "ssh"), default="quic-v1")
+    parser.add_argument("--fault-after-transfer-sent", action="store_true",
+                        help="crash and restart only the B JVM after durable TRANSFER_SENT")
     parser.add_argument("--heap", default="2g")
     return parser
 

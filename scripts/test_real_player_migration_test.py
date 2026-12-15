@@ -448,6 +448,69 @@ class TimelineValidationTest(unittest.TestCase):
                           b_events, c_events)
 
 
+def recovery_events():
+    normal = happy_events()
+    return [
+        *normal[:7],
+        event("transfer_hold", "C", name=PLAYER, uuid=PLAYER_UUID, session="1",
+              host="127.0.0.1", port=str(TARGET_PORT)),
+        normal[12], normal[13],
+        event("migration_target_ready", "B", player=PLAYER_UUID, transferId=TRANSFER_ID,
+              epoch="2", checksum=CHECKSUM),
+        event("login_connect", "C", name=PLAYER, uuid=PLAYER_UUID, session="2",
+              host="127.0.0.1", port=str(TARGET_PORT), intent="login"),
+        normal[8],
+        event("recovery_admitted", "B", player=PLAYER_UUID, transferId=TRANSFER_ID,
+              epoch="2", checksum=CHECKSUM, resumed="true"),
+        normal[9], normal[10], normal[11], normal[14],
+        event("login_connect", "C", name=PLAYER, uuid=PLAYER_UUID, session="3",
+              host="127.0.0.1", port=str(TARGET_PORT), intent="login"),
+        event("client_reconnected", "C", name=PLAYER, uuid=PLAYER_UUID, session="3"),
+        event("transferred_ready", "C", name=PLAYER, uuid=PLAYER_UUID, session="3",
+              x="13318.5", y="101.0", z="12804.5"),
+        event("client_disconnected", "C", name=PLAYER, uuid=PLAYER_UUID, session="3"),
+        normal[16],
+    ]
+
+
+class RecoveryTimelineTest(unittest.TestCase):
+    def test_explicit_recovery_timeline_passes(self):
+        summary = RUNNER.validate_recovery_events(recovery_events(), expectation())
+        self.assertTrue(summary["recovery"])
+        self.assertEqual(len(summary["timeline"]), 23)
+        self.assertEqual(summary["transfer_id"], TRANSFER_ID)
+
+    def test_recovery_rejects_transfer_intent_and_wrong_final_session(self):
+        wrong_intent = copy_events(recovery_events())
+        wrong_intent[11].fields["intent"] = "transfer"
+        with self.assertRaises(RUNNER.MigrationError):
+            RUNNER.validate_recovery_events(wrong_intent, expectation())
+        wrong_session = copy_events(recovery_events())
+        wrong_session[-2].fields["session"] = "2"
+        with self.assertRaises(RUNNER.MigrationError):
+            RUNNER.validate_recovery_events(wrong_session, expectation())
+
+    def test_recovery_parser_is_separate_from_normal_session_rules(self):
+        line = (f"LOOM_REAL_PLAYER TRANSFERRED_READY name={PLAYER} uuid={PLAYER_UUID} "
+                "session=3 x=13318.5 y=101.0 z=12804.5")
+        with self.assertRaises(RUNNER.MigrationError):
+            RUNNER.parse_client_event("C", line)
+        self.assertEqual(RUNNER.parse_recovery_client_event("C", line).kind,
+                         "transferred_ready")
+        login = (f"LOOM_REAL_PLAYER LOGIN_CONNECT name={PLAYER} uuid={PLAYER_UUID} "
+                 f"session=2 host=127.0.0.1 port={TARGET_PORT} intent=login")
+        self.assertEqual(RUNNER.parse_recovery_client_event("C", login).kind, "login_connect")
+        with self.assertRaises(RUNNER.MigrationError):
+            RUNNER.parse_recovery_client_event("C", login.replace("intent=login", "intent=transfer"))
+
+    def test_recovery_client_options_are_opt_in(self):
+        normal = RUNNER.client_command(["gradle"], TARGET_PORT)
+        self.assertNotIn("--recovery-login", normal[-1])
+        recovery = RUNNER.client_command(["gradle"], TARGET_PORT, recovery=True)
+        self.assertIn("--pause-before-transfer", recovery[-1])
+        self.assertIn("--recovery-login", recovery[-1])
+
+
 class LogFileOrderTest(unittest.TestCase):
     def split_logs(self, events):
         return ([item for item in events if item.side == "A"],
