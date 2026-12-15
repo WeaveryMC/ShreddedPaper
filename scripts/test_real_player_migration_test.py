@@ -467,7 +467,7 @@ def recovery_events():
               host="127.0.0.1", port=str(TARGET_PORT), intent="login"),
         event("client_reconnected", "C", name=PLAYER, uuid=PLAYER_UUID, session="3"),
         event("transferred_ready", "C", name=PLAYER, uuid=PLAYER_UUID, session="3",
-              x="13318.5", y="101.0", z="12804.5"),
+              x="13319.5", y="101.0", z="12803.5"),
         event("client_disconnected", "C", name=PLAYER, uuid=PLAYER_UUID, session="3"),
         normal[16],
     ]

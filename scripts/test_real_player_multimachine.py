@@ -1956,7 +1956,7 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         post_recovery_ready = MIGRATION.wait_client_event(
             client, session_three_ready, "transferred_ready",
             GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
-        for axis, expected in zip(("x", "y", "z"), TARGET_SPAWN):
+        for axis, expected in zip(("x", "y", "z"), MIGRATION.RECOVERY_RECONNECT_POS):
             MIGRATION.require_close(
                 MIGRATION.require_float(post_recovery_ready.fields[axis],
                                         "post-JoinComplete TRANSFERRED_READY " + axis),

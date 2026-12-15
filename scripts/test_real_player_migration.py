@@ -110,6 +110,7 @@ TRANSFER_YAW = 90.0
 TRANSFER_PITCH = 0.0
 FIRST_TARGET = (12808, 101, 12804)
 SECOND_TARGET = (13320, 101, 12804)
+RECOVERY_RECONNECT_POS = (SECOND_TARGET[0] - 0.5, TARGET_SPAWN[1], SECOND_TARGET[2] - 0.5)
 FIRST_CHUNK = (800, 800)
 SECOND_CHUNK = (832, 800)
 EXPECTED_SESSION_EPOCH = 2
@@ -884,7 +885,8 @@ def validate_recovery_events(events, expectation):
     for record, session in zip(by_kind["transferred_ready"], (2, 3)):
         require(require_int(record.fields["session"], "TRANSFERRED_READY session") == session,
                 f"TRANSFERRED_READY session must be {session}")
-        for axis, expected_value in zip(("x", "y", "z"), expectation.target_pos):
+        expected_position = expectation.target_pos if session == 2 else RECOVERY_RECONNECT_POS
+        for axis, expected_value in zip(("x", "y", "z"), expected_position):
             require_close(require_float(record.fields[axis], "TRANSFERRED_READY " + axis),
                           float(expected_value), "TRANSFERRED_READY " + axis)
 
