@@ -1306,6 +1306,8 @@ def render_remote_formal_server(directory, node, port, sidecar_address, owned_re
     configuration.write_text(configuration.read_text()
                              .replace("acquisition-timeout-millis: 10000",
                                       "acquisition-timeout-millis: 60000")
+                             .replace("renewal-interval-millis: 15000",
+                                      "renewal-interval-millis: 15000\n  renewal-margin-millis: 60000")
                              .replace("rpc-timeout-millis: 5000",
                                       "rpc-timeout-millis: 30000"))
     rewrite_bind_address(directory / "server.properties")
