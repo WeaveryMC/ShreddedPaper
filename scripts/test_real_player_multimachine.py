@@ -175,6 +175,8 @@ class RecoveryExpectation:
 
 
 def parse_recovery_server_event(_side, line):
+    if RECOVERY_ADMITTED_TOKEN not in line:
+        return None
     return parse_recovery_event(line)
 
 

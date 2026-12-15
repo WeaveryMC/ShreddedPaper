@@ -188,6 +188,7 @@ class RecoveryContractTest(unittest.TestCase):
                 + " resumed=true")
         self.assertEqual(RUNNER.parse_recovery_server_event("B", line).kind,
                          "recovery_admitted")
+        self.assertIsNone(RUNNER.parse_recovery_server_event("B", "Starting org.bukkit.craftbukkit.Main"))
 
     def test_recovery_without_expectation_validates_the_record_format(self):
         record = RUNNER.parse_recovery_event(self.line())
