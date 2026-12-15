@@ -1158,7 +1158,7 @@ def wait_client_event(client, needle, expected_kind, seconds, events, parser=Non
     except RuntimeError as exception:
         raise MigrationError(
             f"{client.name}: failed while waiting for {needle}: {exception}") from exception
-    record = parse_client_event("C", line)
+    record = parser("C", line)
     if record is None or record.kind != expected_kind:
         raise MigrationError(
             f"{client.name}: {needle!r} produced unexpected record "
@@ -1205,7 +1205,7 @@ def collect_client_log_events(path):
     events = []
     text = Path(path).read_text(errors="replace")
     for line in text.splitlines():
-        record = parser("C", line)
+        record = parse_client_event("C", line)
         if record is not None:
             events.append(record)
     return events

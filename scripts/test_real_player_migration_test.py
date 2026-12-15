@@ -503,6 +503,26 @@ class RecoveryTimelineTest(unittest.TestCase):
         with self.assertRaises(RUNNER.MigrationError):
             RUNNER.parse_recovery_client_event("C", login.replace("intent=login", "intent=transfer"))
 
+    def test_wait_client_event_uses_the_selected_parser(self):
+        class StubClient:
+            name = "stub"
+            def wait_for_text(self, needle, seconds):
+                return (f"LOOM_REAL_PLAYER TRANSFER_HOLD name={PLAYER} uuid={PLAYER_UUID} "
+                        f"session=1 host=127.0.0.1 port={TARGET_PORT}")
+        events = []
+        record = RUNNER.wait_client_event(StubClient(), RUNNER.TRANSFER_HOLD_TOKEN,
+                                          "transfer_hold", 1, events,
+                                          parser=RUNNER.parse_recovery_client_event)
+        self.assertEqual(record.kind, "transfer_hold")
+        self.assertEqual(len(events), 1)
+
+    def test_normal_log_collector_remains_on_normal_parser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "client.log"
+            path.write_text(f"LOOM_REAL_PLAYER READY name={PLAYER} uuid={PLAYER_UUID}\n")
+            records = RUNNER.collect_client_log_events(path)
+        self.assertEqual([record.kind for record in records], ["client_ready"])
+
     def test_recovery_client_options_are_opt_in(self):
         normal = RUNNER.client_command(["gradle"], TARGET_PORT)
         self.assertNotIn("--recovery-login", normal[-1])
