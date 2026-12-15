@@ -18,6 +18,10 @@ destination and the B admission therefore stay on loopback exactly like the
 single-host harness.  This SSH forward is not NAT: it is a fixed
 operator-provided transport path, not an automatic failover or HA layer.  The
 client never restarts and a plain LOGIN is never accepted as a migration.
+With --control-mode ssh, the coordinator binds VPS loopback and VPS-initiated
+reverse SSH tunnels expose it to each sidecar's loopback. That relay is also
+not direct EasyTier connectivity or NAT traversal, and provides no
+high-availability guarantee.
 
 Deployment and cleanup: every remote host gets exactly one new mktemp
 directory under its $HOME (never a fixed environment path).  Artifacts are
@@ -318,22 +322,29 @@ def validate_peer_id(value, label):
     return value
 
 
-def authority_multiaddr(domain, port, peer_id):
-    """Build the dns4 authority multiaddr the remote sidecars dial."""
+def authority_multiaddr(domain, port, peer_id, transport="quic-v1"):
+    """Build the authority multiaddr for direct or explicitly relayed transport."""
     validate_dns_name(domain, "control-plane domain")
     validate_port(port, "control-plane port")
     validate_peer_id(peer_id, "coordinator peer id")
-    return f"/dns4/{domain}/udp/{port}/quic-v1/p2p/{peer_id}"
+    if transport == "quic-v1":
+        return f"/dns4/{domain}/udp/{port}/quic-v1/p2p/{peer_id}"
+    if transport == "tcp":
+        return f"/dns4/{domain}/tcp/{port}/p2p/{peer_id}"
+    if transport == "ssh":
+        return f"/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}"
+    raise MigrationError(f"unsupported control transport: {transport}")
 
 
-def parse_control_plane_port(startup):
-    """Read the real UDP port from the coordinator listen addresses."""
+def parse_control_plane_port(startup, transport="quic-v1"):
+    """Read the real control-plane port from coordinator listen addresses."""
     require(isinstance(startup, dict), "coordinator startup record is not an object")
     addresses = startup.get("listen_addresses")
     require(isinstance(addresses, list) and addresses,
             "coordinator startup record has no listen addresses")
     for address in addresses:
-        match = re.search(r"/udp/([0-9]{1,5})/quic-v1", str(address))
+        pattern = r"/udp/([0-9]{1,5})/quic-v1" if transport == "quic-v1" else r"/tcp/([0-9]{1,5})"
+        match = re.search(pattern, str(address))
         if match is not None:
             return validate_port(int(match.group(1)), "coordinator UDP port")
     raise MigrationError(f"no QUIC listen address in coordinator startup: {addresses}")
@@ -703,6 +714,61 @@ def build_forward_argv(session, vps, local_port, target_domain, target_port):
         destination,
     ))
     return argv
+
+
+def upload_secret(host, secret, remote_path):
+    """Copy a secret only over stdin into one validated 0600 remote file."""
+    validate_remote_child(host.root, remote_path)
+    require(isinstance(secret, (bytes, bytearray)) and secret,
+            "refusing to upload an empty secret")
+    argv = host.build_argv(f"umask 077; cat > {shlex.quote(remote_path)}")
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        try:
+            process.stdin.write(secret)
+            process.stdin.close()
+            _, stderr = process.communicate(timeout=SSH_QUICK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            GAMEPLAY.terminate_process_group(process)
+            raise MigrationError(f"{host.label}: secret upload timed out")
+    finally:
+        if process.poll() is None:
+            GAMEPLAY.terminate_process_group(process)
+    if process.returncode != 0:
+        raise MigrationError(f"{host.label}: secret upload failed: "
+                             + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
+
+
+def build_reverse_forward_argv(session, vps, local_port, node):
+    """Build VPS -> node reverse forwarding without putting secrets in argv."""
+    validate_port(local_port, "reverse forward port")
+    validate_ssh_host(node.ssh_host, f"{node.label} reverse SSH host")
+    validate_ssh_user(node.ssh_user, f"{node.label} reverse SSH user")
+    validate_port(node.ssh_port, f"{node.label} reverse SSH port")
+    secret_path = f"{vps.root}/node-sshpass"
+    validate_remote_child(vps.root, secret_path)
+    inner = (
+        f"sshpass -f {shlex.quote(secret_path)} ssh -N "
+        "-o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "
+        f"-R 127.0.0.1:{local_port}:127.0.0.1:{local_port} "
+        f"-p {node.ssh_port} {node.ssh_user}@{node.ssh_host}")
+    return build_ssh_argv(session, vps, inner)
+
+
+def wait_remote_tcp(host, port, timeout=FORWARD_READY_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    last = "no attempt"
+    code = ("import socket; s=socket.socket(); s.settimeout(2); "
+            f"s.connect(('127.0.0.1', {port})); s.close()")
+    while time.monotonic() < deadline:
+        result = host.run(f"python3 -c {shlex.quote(code)}",
+                          timeout=SSH_QUICK_TIMEOUT, check=False)
+        if result.returncode == 0:
+            return True
+        last = result.stderr
+        time.sleep(0.3)
+    raise MigrationError(f"{host.label}: reverse forward never became reachable: {last}")
 
 
 # ---------------------------------------------------------------- local tar
@@ -1154,6 +1220,12 @@ def render_remote_setup_server(directory, node, sidecar_address, owned_region):
 def render_remote_formal_server(directory, node, port, sidecar_address, owned_region):
     MIGRATION.render_migration_server_files(directory, node, port, sidecar_address,
                                             owned_region, None)
+    configuration = directory / "shreddedpaper.yml"
+    configuration.write_text(configuration.read_text()
+                             .replace("acquisition-timeout-millis: 10000",
+                                      "acquisition-timeout-millis: 60000")
+                             .replace("rpc-timeout-millis: 5000",
+                                      "rpc-timeout-millis: 30000"))
     rewrite_bind_address(directory / "server.properties")
     MIGRATION.assert_migration_configuration(directory, node, owned_region[0])
 
@@ -1382,13 +1454,21 @@ def run(args, root):
                      timeout=SSH_QUICK_TIMEOUT)
             host.run("test -r /proc/self/stat", timeout=SSH_QUICK_TIMEOUT)
 
+        control_mode = args.control_mode
+        control_port = 11011 if control_mode == "ssh" and args.control_port == 0 else args.control_port
+        if control_mode == "quic-v1":
+            listen = f"/ip4/0.0.0.0/udp/{control_port}/quic-v1"
+        elif control_mode == "tcp":
+            listen = f"/ip4/0.0.0.0/tcp/{control_port}"
+        else:
+            listen = f"/ip4/127.0.0.1/tcp/{control_port}"
         coordinator = vps.launch_process(
             "coordinator",
             coordinator_script(
                 f"{vps.root}/bin/loom-coordinator", f"{vps.root}/keys/coordinator.key",
                 f"{vps.root}/leases", f"{vps.root}/worldstore",
                 f"{vps.root}/player-sessions",
-                f"/ip4/0.0.0.0/udp/{args.control_port}/quic-v1", worker_pairs,
+                listen, worker_pairs,
                 f"{vps.root}/logs/coordinator.log", f"{vps.root}/logs/coordinator.pid"),
             f"{vps.root}/logs/coordinator.log", f"{vps.root}/logs/coordinator.pid", None,
             root / "logs" / "coordinator.log")
@@ -1396,11 +1476,26 @@ def run(args, root):
         coordinator_record = read_remote_startup(coordinator.console, SSH_COMMAND_TIMEOUT)
         require(coordinator_record.get("node_id") == coordinator_peer,
                 "coordinator startup peer does not match the local identity")
-        control_port = parse_control_plane_port(coordinator_record)
+        control_port = parse_control_plane_port(coordinator_record, control_mode)
         require(args.control_port == 0 or args.control_port == control_port,
-                f"coordinator started on UDP port {control_port}, expected {args.control_port}")
-        authority = authority_multiaddr(args.vps_domain, control_port, coordinator_peer)
+                f"coordinator started on port {control_port}, expected {args.control_port}")
+        authority = authority_multiaddr(args.vps_domain, control_port, coordinator_peer, control_mode)
         print(f"authority multiaddr: {authority}", flush=True)
+
+        if control_mode == "ssh":
+            secret = (session.password_files["nodes"].read_bytes()
+                      if "nodes" in session.password_files else os.environ["SSHPASS"].encode())
+            upload_secret(vps, secret, f"{vps.root}/node-sshpass")
+            for host in (node_a, node_b):
+                forward = LocalForward(
+                    f"control-forward-{host.label}",
+                    build_reverse_forward_argv(session, vps, control_port, host),
+                    root / "logs" / f"control-forward-{host.label}.log")
+                forwards.append(forward)
+                stack.callback(forward.close)
+            for host in (node_a, node_b):
+                wait_remote_tcp(host, control_port)
+            print("control transport: VPS reverse SSH forwards; not direct EasyTier/NAT", flush=True)
 
         grpc_addresses = {}
         for host, node in ((node_a, SOURCE_NODE), (node_b, TARGET_NODE)):
@@ -1419,6 +1514,23 @@ def run(args, root):
             record = read_remote_startup(sidecar.console, SSH_COMMAND_TIMEOUT)
             grpc_addresses[node] = parse_sidecar_startup(record, expected_peers[node])
             print(f"{host.label}: sidecar gRPC={grpc_addresses[node]}", flush=True)
+
+        for node, address in grpc_addresses.items():
+            command = GAMEPLAY.maven_prefix() + [
+                "-q", "-f", str(args.loom / "java" / "region-client" / "pom.xml"),
+                "test-compile", "exec:java",
+                f"-Dexec.args={address} {node} integration_preflight_{node} 1",
+            ]
+            log = root / "logs" / f"preflight-{node}.log"
+            preflight = GAMEPLAY.GradleProcess(command, log, args.loom)
+            children.append(preflight)
+            stack.callback(preflight.close)
+            code = preflight.wait(240)
+            preflight.close()
+            if code != 0:
+                raise MigrationError(f"{node}: control-plane preflight failed:\n"
+                                     + GAMEPLAY.tail(log.read_text(errors="replace")))
+            print(f"{node}: control-plane acquire/renew/release preflight passed", flush=True)
 
         setup_plan = (
             (node_a, "a", SOURCE_NODE, SETUP_SPEC_A, SOURCE_REGION, SOURCE_REGION_TEXT),
@@ -1877,6 +1989,7 @@ def build_parser():
     parser.add_argument("--b-port", type=int, default=0)
     parser.add_argument("--port-base", type=int, default=30000)
     parser.add_argument("--control-port", type=int, default=0)
+    parser.add_argument("--control-mode", choices=("quic-v1", "tcp", "ssh"), default="quic-v1")
     parser.add_argument("--heap", default="2g")
     return parser
 

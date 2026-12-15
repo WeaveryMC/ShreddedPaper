@@ -359,6 +359,23 @@ class SshCommandTest(unittest.TestCase):
                          "127.0.0.1:41000:node-a.example.test:30000")
         self.assertEqual(argv[-1], "operator@node.example.test")
 
+    def test_reverse_forward_uses_only_loopback_and_secret_file_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = RUNNER.SshSession(root / "known", root / "cm", True, {
+                "vps": root / "vps-pass", "nodes": root / "node-pass"})
+            vps = RUNNER.SshHost(session, "vps", "vps.example", "root", 78)
+            vps.root = "/root/loom-multimachine.AbC123"
+            session.vps = vps
+            node = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            argv = RUNNER.build_reverse_forward_argv(session, vps, 11011, node)
+            inner = argv[-1]
+            self.assertIn("-R 127.0.0.1:11011:127.0.0.1:11011", inner)
+            self.assertIn("node-sshpass", inner)
+            self.assertIn("node.example", inner)
+            self.assertNotIn("dummy-vps-secret", argv)
+            self.assertNotIn("dummy-node-secret", argv)
+
     def test_forward_and_authority_reject_ip_literals(self):
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.authority_multiaddr("127.0.0.1", 5000, "12D3KooExamplePeerIdLongEnough")
@@ -462,6 +479,14 @@ class ValidationTest(unittest.TestCase):
                          "127.0.0.1:5000")
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.parse_sidecar_startup(record, "12D3KooOther")
+
+    def test_control_plane_port_and_authority_multiaddr(self):
+        self.assertEqual(RUNNER.authority_multiaddr("vps.example", 11011, PEER_ID),
+                         "/dns4/vps.example/tcp/11011/p2p/" + PEER_ID)
+        self.assertEqual(RUNNER.authority_multiaddr("vps.example", 11011, PEER_ID, "ssh"),
+                         "/ip4/127.0.0.1/tcp/11011/p2p/" + PEER_ID)
+        self.assertEqual(RUNNER.parse_control_plane_port(
+            {"listen_addresses": ["/ip4/127.0.0.1/tcp/11011"]}, "ssh"), 11011)
 
     def test_control_plane_port_and_authority_multiaddr(self):
         startup = {"node_id": "12D3KooPeer",
