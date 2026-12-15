@@ -768,7 +768,7 @@ def build_local_forward_script(host, vps, local_port):
         f"echo $$ > {shlex.quote(host.root + '/logs/control-forward.pid')}\n"
         "export SSH_ASKPASS=" + shlex.quote(askpass) + "\n"
         "export SSH_ASKPASS_REQUIRE=force DISPLAY=none\n"
-        "exec ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
+        "exec ssh -F " + shlex.quote(host.root + '/forward.ssh_config') + " -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
         "-o ServerAliveCountMax=3 "
         f"-L 127.0.0.1:{local_port}:127.0.0.1:{local_port} "
         f"-p {vps.ssh_port} {vps.ssh_user}@{vps.ssh_host} "
@@ -782,6 +782,7 @@ def prepare_local_forward(host, session, local_port, vps):
     upload_secret(host, secret, f"{host.root}/vps-sshpass")
     script = f"printf '%s\n' '#!/bin/sh\ncat {host.root}/vps-sshpass' > {host.root}/vps-askpass && chmod 700 {host.root}/vps-askpass"
     host.run(script, timeout=SSH_QUICK_TIMEOUT)
+    host.run(f": > {host.root}/forward.ssh_config", timeout=SSH_QUICK_TIMEOUT)
     return build_local_forward_script(host, vps, local_port)
 
 

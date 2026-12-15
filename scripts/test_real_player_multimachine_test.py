@@ -377,6 +377,7 @@ class SshCommandTest(unittest.TestCase):
             self.assertIn("vps-askpass", script)
             self.assertIn("vps.example", script)
             self.assertNotIn("exec setsid ssh", script)
+            self.assertIn("forward.ssh_config", script)
             self.assertNotIn("dummy-vps-secret", script)
             self.assertNotIn("dummy-node-secret", script)
 
