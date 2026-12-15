@@ -379,6 +379,10 @@ class SshCommandTest(unittest.TestCase):
             self.assertNotIn("dummy-vps-secret", script)
             self.assertNotIn("dummy-node-secret", script)
 
+    def test_remote_extraction_changes_to_the_requested_directory(self):
+        source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
+        self.assertIn("cd {shlex.quote(remote_directory)} && tar -xf", source)
+
     def test_scp_upload_uses_complete_archive_and_no_stdin_tar(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "artifact.tar"
