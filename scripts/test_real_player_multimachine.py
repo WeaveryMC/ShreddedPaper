@@ -464,14 +464,14 @@ class SshHost:
     def text(self, script, timeout=SSH_COMMAND_TIMEOUT):
         return self.run(script, timeout=timeout).stdout
 
-    def _run_bytes(self, script, timeout):
+    def _run_bytes(self, script, timeout, retry_on_timeout=False):
         argv = self.build_argv(script)
         for attempt in range(1, SSH_MAX_ATTEMPTS + 1):
             try:
                 completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, timeout=timeout)
             except subprocess.TimeoutExpired as exception:
-                if attempt == SSH_MAX_ATTEMPTS or timeout > SSH_QUICK_TIMEOUT:
+                if attempt == SSH_MAX_ATTEMPTS or (timeout > SSH_QUICK_TIMEOUT and not retry_on_timeout):
                     first_line = script.splitlines()[0] if script.splitlines() else script
                     raise MigrationError(
                         f"{self.label}: SSH command timed out after {timeout}s: "
@@ -916,7 +916,7 @@ class RemoteLog:
                   f"size=$(wc -c < {shlex.quote(self.remote_path)}); "
                   f"if [ \"$size\" -lt {self._size} ]; then exit 4; fi; "
                   f"tail -c +{self._size + 1} {shlex.quote(self.remote_path)}; fi\n")
-        completed = self.host._run_bytes(script, SSH_COMMAND_TIMEOUT)
+        completed = self.host._run_bytes(script, SSH_COMMAND_TIMEOUT, retry_on_timeout=True)
         if completed.returncode == 4:
             raise MigrationError(f"{self.name}: remote log was truncated: {self.remote_path}")
         if completed.returncode != 0:

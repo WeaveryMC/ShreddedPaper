@@ -655,6 +655,16 @@ class LaunchFailureTest(unittest.TestCase):
 
 
 class LaunchFailureTest(unittest.TestCase):
+    def test_long_read_only_timeout_can_be_retried_explicitly(self):
+        with mock.patch.object(RUNNER.subprocess, "run", side_effect=[
+                subprocess.TimeoutExpired("ssh", 180),
+                RUNNER._Completed(0, b"log", b"")]) as run, mock.patch.object(RUNNER.time, "sleep"):
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            result = host._run_bytes("tail log", timeout=180, retry_on_timeout=True)
+        self.assertEqual(result.stdout, b"log")
+        self.assertEqual(run.call_count, 2)
+
     def test_tar_transport_error_is_transient_but_other_errors_are_not(self):
         self.assertTrue(RUNNER.is_transient_ssh_failure(
             MIGRATION.MigrationError("tar push failed with 255: Connection timed out during banner exchange")))
@@ -856,7 +866,7 @@ class FakePgidHost:
             return "" if self.terminated else "4321\n"
         return ""
 
-    def _run_bytes(self, script, timeout=None):
+    def _run_bytes(self, script, timeout=None, retry_on_timeout=False):
         self.scripts.append(script)
         if script.startswith("kill -0 -4321"):
             if self.killed:
@@ -925,7 +935,7 @@ class FakeLogHost:
         self.content = content
         self.calls = []
 
-    def _run_bytes(self, script, timeout=None):
+    def _run_bytes(self, script, timeout=None, retry_on_timeout=False):
         self.calls.append(script)
         size_check = re.search(r"if \[ \"\$size\" -lt (\d+) \]; then exit 4", script)
         if size_check is not None and len(self.content) < int(size_check.group(1)):
