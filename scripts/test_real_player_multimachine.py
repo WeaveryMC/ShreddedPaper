@@ -566,8 +566,7 @@ def build_scp_argv(endpoint, local_archive, remote_archive):
     argv = build_ssh_argv(session, endpoint, "true")
     argv[argv.index("ssh")] = "scp"
     argv[argv.index("-p")] = "-P"
-    argv[-1] = f"{endpoint.ssh_user}@{endpoint.ssh_host}:{remote_archive}"
-    argv.insert(len(argv) - 1, str(local_archive))
+    argv[-2:] = [str(local_archive), f"{endpoint.ssh_user}@{endpoint.ssh_host}:{remote_archive}"]
     return argv
 
     def pull_files(self, remote_directory, relative_paths):
