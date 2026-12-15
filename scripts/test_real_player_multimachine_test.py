@@ -922,6 +922,17 @@ class ProcessGroupTest(unittest.TestCase):
             process.stop(grace=0.1)
         self.assertFalse(host.terminated)
 
+    def test_disappeared_process_group_is_not_signalled_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            host.root = directory
+            with mock.patch.object(RUNNER, "remote_group_members", return_value=[]), \
+                    mock.patch.object(RUNNER, "group_exists", return_value=False), \
+                    mock.patch.object(host, "run") as run:
+                self.assertFalse(RUNNER.signal_remote_group(host, 4321, "KILL", "server-a"))
+            run.assert_not_called()
+
     def test_process_group_cleanup_is_idempotent(self):
         host = FakePgidHost()
         process = RUNNER.RemoteProcess(host, "server-a", 4321, "/run/pid",

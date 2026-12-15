@@ -1126,8 +1126,11 @@ def group_exists(host, pgid):
 def signal_remote_group(host, pgid, signal_name, label):
     """Signal only a currently marked exact PGID, never a recycled individual PID."""
     validate_process_id(pgid, "recorded remote PGID")
-    require(remote_group_members(host, pgid, host.root),
-            f"{label}: process group {pgid} lost its run marker; refusing to signal")
+    members = remote_group_members(host, pgid, host.root)
+    if not members:
+        if not group_exists(host, pgid):
+            return False
+        raise MigrationError(f"{label}: process group {pgid} lost its run marker; refusing to signal")
     host.run(f"kill -{signal_name} -- -{pgid}", timeout=SSH_QUICK_TIMEOUT, check=False)
 
 
@@ -1886,7 +1889,7 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
             f"ADMITTED epoch {admitted.fields['epoch']} != "
             f"{MIGRATION.EXPECTED_SESSION_EPOCH}")
     if recovery:
-        remote_event(server_b, "B", MIGRATION.parse_recovery_event,
+        remote_event(server_b, "B", parse_recovery_event,
                      "recovery_admitted", GAMEPLAY.CLIENT_READY_TIMEOUT,
                      b_join_offset, events)
     remote_event(server_b, "B", MIGRATION.parse_player_event, "b_player_joined",
