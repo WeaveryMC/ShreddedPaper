@@ -768,7 +768,7 @@ def build_local_forward_script(host, vps, local_port):
         f"echo $$ > {shlex.quote(host.root + '/logs/control-forward.pid')}\n"
         "export SSH_ASKPASS=" + shlex.quote(askpass) + "\n"
         "export SSH_ASKPASS_REQUIRE=force DISPLAY=none\n"
-        "exec setsid ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
+        "exec ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
         "-o ServerAliveCountMax=3 "
         f"-L 127.0.0.1:{local_port}:127.0.0.1:{local_port} "
         f"-p {vps.ssh_port} {vps.ssh_user}@{vps.ssh_host} "
