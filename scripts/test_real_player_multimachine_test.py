@@ -335,7 +335,7 @@ class SshCommandTest(unittest.TestCase):
         self.assertEqual(argv[-1], "printf ok")
         self.assertEqual(argv[-2], "operator@node.example.test")
         self.assertIn("2222", argv)
-        self.assertIn("ControlMaster=auto", argv)
+        self.assertIn("ControlMaster=no", argv)
         self.assertIn("BatchMode=yes", argv)
         self.assertNotIn("sshpass", argv)
 
