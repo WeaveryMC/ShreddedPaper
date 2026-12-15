@@ -375,6 +375,20 @@ class SshCommandTest(unittest.TestCase):
             self.assertNotIn("dummy-vps-secret", script)
             self.assertNotIn("dummy-node-secret", script)
 
+    def test_scp_upload_uses_complete_archive_and_no_stdin_tar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "artifact.tar"
+            archive.write_bytes(b"tar")
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            host.root = "/run/loom-root"
+            argv = RUNNER.build_scp_argv(host, archive, host.root + "/artifact.tar")
+            self.assertIn("scp", argv)
+            self.assertIn("-P", argv)
+            self.assertIn(str(archive), argv)
+            self.assertIn("jimo@node.example:/run/loom-root/artifact.tar", argv)
+            self.assertNotIn("tar -xf -", argv)
+
     def test_forward_and_authority_reject_ip_literals(self):
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.authority_multiaddr("127.0.0.1", 5000, "12D3KooExamplePeerIdLongEnough")

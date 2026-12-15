@@ -528,38 +528,47 @@ class SshHost:
 
     def _push_tree_once(self, local_directory, remote_directory):
         validate_remote_child(self.root, remote_directory)
-        script = (
-            "set -e\n"
-            f"mkdir -p {shlex.quote(remote_directory)}\n"
-            f"cd {shlex.quote(remote_directory)}\n"
-            "tar -xf -\n")
-        argv = self.build_argv(script)
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True)
+        remote_archive = f"{self.root}/artifact.tar"
+        validate_remote_child(self.root, remote_archive)
+        with tempfile.NamedTemporaryFile(prefix="loom-archive-", suffix=".tar") as stream:
+            archive = Path(stream.name)
         try:
+            with archive.open("wb") as output:
+                write_tar_stream(local_directory, output)
+            argv = build_scp_argv(self, archive, remote_archive)
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, start_new_session=True)
             try:
-                write_tar_stream(local_directory, process.stdin)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
                 try:
-                    process.stdin.close()
-                except OSError:
-                    pass
-            try:
-                _, stderr = process.communicate(timeout=DEPLOY_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                GAMEPLAY.terminate_process_group(process)
+                    _, stderr = process.communicate(timeout=DEPLOY_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    GAMEPLAY.terminate_process_group(process)
+                    raise MigrationError(f"{self.label}: archive upload timed out")
+            finally:
+                if process.poll() is None:
+                    GAMEPLAY.terminate_process_group(process)
+            if process.returncode != 0:
                 raise MigrationError(
-                    f"{self.label}: tar push to {remote_directory} timed out")
+                    f"{self.label}: archive upload failed with {process.returncode}:\n"
+                    + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
+            self.run(f"tar -xf {shlex.quote(remote_archive)} && rm -f {shlex.quote(remote_archive)}",
+                     timeout=SSH_COMMAND_TIMEOUT)
         finally:
-            if process.poll() is None:
-                GAMEPLAY.terminate_process_group(process)
-        if process.returncode != 0:
-            raise MigrationError(
-                f"{self.label}: tar push to {remote_directory} failed with {process.returncode}:\n"
-                + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
+            archive.unlink(missing_ok=True)
         print(f"{self.label}: deployed {local_directory} -> {remote_directory}", flush=True)
+
+
+def build_scp_argv(endpoint, local_archive, remote_archive):
+    """Build a complete archive upload without a long-lived remote tar stdin."""
+    session = endpoint.session
+    require(Path(local_archive).is_file(), f"local archive is missing: {local_archive}")
+    validate_remote_child(endpoint.root, remote_archive)
+    argv = build_ssh_argv(session, endpoint, "true")
+    argv[argv.index("ssh")] = "scp"
+    argv[argv.index("-p")] = "-P"
+    argv[-1] = f"{endpoint.ssh_user}@{endpoint.ssh_host}:{remote_archive}"
+    argv.insert(len(argv) - 1, str(local_archive))
+    return argv
 
     def pull_files(self, remote_directory, relative_paths):
         validate_remote_child(self.root, remote_directory)
@@ -1468,7 +1477,7 @@ def run(args, root):
             _make_remote_directories(host, "logs", "proc")
             host.run(f"test -x {shlex.quote(args.node_java)}",
                      timeout=SSH_QUICK_TIMEOUT)
-            host.run("for c in tar setsid mktemp kill awk sleep sed tr tail; do "
+            host.run("for c in tar setsid mktemp kill awk sleep sed tr tail scp; do "
                      "command -v \"$c\" >/dev/null || { echo missing:$c; exit 9; }; done",
                      timeout=SSH_QUICK_TIMEOUT)
             host.run("test -r /proc/self/stat", timeout=SSH_QUICK_TIMEOUT)
