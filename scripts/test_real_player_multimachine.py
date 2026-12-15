@@ -1592,8 +1592,12 @@ def run(args, root):
             code = preflight.wait(240)
             preflight.close()
             if code != 0:
+                host = hosts_by_node[node]
+                remote_log = f"{host.root}/logs/{node}-sidecar.log"
                 raise MigrationError(f"{node}: control-plane preflight failed:\n"
-                                     + GAMEPLAY.tail(log.read_text(errors="replace")))
+                                     + GAMEPLAY.tail(log.read_text(errors="replace"))
+                                     + f"\n{node}: sidecar log tail:\n"
+                                     + tail_or_empty(host, remote_log))
             print(f"{node}: control-plane acquire/renew/release preflight passed", flush=True)
 
         setup_plan = (
