@@ -326,7 +326,7 @@ def choose_control_port(hosts, requested, transport):
     if requested != 0 or transport != "ssh":
         return requested
     for candidate in range(20_000, 20_200):
-        if all(host.text(discover_port_script(candidate)).strip() == str(candidate)
+        if all(host.text(discover_port_script(candidate), retry_on_timeout=True).strip() == str(candidate)
                for host in hosts):
             return candidate
     raise MigrationError("no common free TCP port for the SSH control relay")
@@ -450,8 +450,8 @@ class SshHost:
     def build_argv(self, command):
         return build_ssh_argv(self.session, self, command)
 
-    def run(self, script, timeout=SSH_COMMAND_TIMEOUT, check=True):
-        completed = self._run_bytes(script, timeout)
+    def run(self, script, timeout=SSH_COMMAND_TIMEOUT, check=True, retry_on_timeout=False):
+        completed = self._run_bytes(script, timeout, retry_on_timeout=retry_on_timeout)
         stdout = completed.stdout.decode("utf-8", "replace")
         stderr = completed.stderr.decode("utf-8", "replace")
         if check and completed.returncode != 0:
@@ -461,8 +461,8 @@ class SshHost:
                 + first_line + "\nstderr tail:\n" + GAMEPLAY.tail(stderr))
         return _Completed(completed.returncode, stdout, stderr)
 
-    def text(self, script, timeout=SSH_COMMAND_TIMEOUT):
-        return self.run(script, timeout=timeout).stdout
+    def text(self, script, timeout=SSH_COMMAND_TIMEOUT, retry_on_timeout=False):
+        return self.run(script, timeout=timeout, retry_on_timeout=retry_on_timeout).stdout
 
     def _run_bytes(self, script, timeout, retry_on_timeout=False):
         argv = self.build_argv(script)
