@@ -384,7 +384,7 @@ public final class LoomRealPlayerClient {
         }
         this.expectedTransferDisconnectSession = previous.id;
         previous.connection.disconnect(Component.literal("Loom real player post-JoinComplete reconnect"));
-        SessionPlan plan = new SessionPlan(transfer.x(), transfer.y(), transfer.z(), previous.target, false);
+        SessionPlan plan = SessionPlan.afterRecoveryReconnect(transfer, previous.target);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONNECT_TIMEOUT_SECONDS);
         Session reconnected = this.openSession(3, plan, previous.host, previous.port, previous.address, false, deadline);
         this.performSession(reconnected, deadline);
@@ -920,6 +920,12 @@ public final class LoomRealPlayerClient {
                     ? new BlockPos(transfer.placeX(), transfer.placeY(), transfer.placeZ())
                     : new BlockPos(options.placeX(), options.placeY(), options.placeZ());
             return new SessionPlan(transfer.x(), transfer.y(), transfer.z(), target, transfer.placeAfterTransfer());
+        }
+
+        static SessionPlan afterRecoveryReconnect(TransferOptions transfer, BlockPos target) {
+            double x = transfer.placeAfterTransfer() ? transfer.placeX() - 0.5D : transfer.x();
+            double z = transfer.placeAfterTransfer() ? transfer.placeZ() - 0.5D : transfer.z();
+            return new SessionPlan(x, transfer.y(), z, target, false);
         }
     }
 
