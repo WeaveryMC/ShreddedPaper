@@ -368,13 +368,12 @@ class SshCommandTest(unittest.TestCase):
             vps.root = "/root/loom-multimachine.AbC123"
             session.vps = vps
             node = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
-            argv = RUNNER.build_reverse_forward_argv(session, vps, 11011, node)
-            inner = argv[-1]
-            self.assertIn("-R 127.0.0.1:11011:127.0.0.1:11011", inner)
-            self.assertIn("node-sshpass", inner)
-            self.assertIn("node.example", inner)
-            self.assertNotIn("dummy-vps-secret", argv)
-            self.assertNotIn("dummy-node-secret", argv)
+            script = RUNNER.build_local_forward_script(node, vps, 11011)
+            self.assertIn("-L 127.0.0.1:11011:127.0.0.1:11011", script)
+            self.assertIn("vps-askpass", script)
+            self.assertIn("vps.example", script)
+            self.assertNotIn("dummy-vps-secret", script)
+            self.assertNotIn("dummy-node-secret", script)
 
     def test_forward_and_authority_reject_ip_literals(self):
         with self.assertRaises(MIGRATION.MigrationError):

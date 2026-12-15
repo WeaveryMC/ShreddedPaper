@@ -19,9 +19,9 @@ single-host harness.  This SSH forward is not NAT: it is a fixed
 operator-provided transport path, not an automatic failover or HA layer.  The
 client never restarts and a plain LOGIN is never accepted as a migration.
 With --control-mode ssh, the coordinator binds VPS loopback and VPS-initiated
-reverse SSH tunnels expose it to each sidecar's loopback. That relay is also
-not direct EasyTier connectivity or NAT traversal, and provides no
-high-availability guarantee.
+outbound local SSH tunnels from each sidecar to the VPS expose the coordinator
+on each sidecar's loopback. That relay is not direct EasyTier connectivity or
+NAT traversal, and provides no high-availability guarantee.
 
 Deployment and cleanup: every remote host gets exactly one new mktemp
 directory under its $HOME (never a fixed environment path).  Artifacts are
@@ -320,6 +320,16 @@ def validate_peer_id(value, label):
     require(isinstance(value, str) and PEER_ID_RE.fullmatch(value) is not None,
             f"{label} is not a libp2p peer id: {value!r}")
     return value
+
+
+def choose_control_port(hosts, requested, transport):
+    if requested != 0 or transport != "ssh":
+        return requested
+    for candidate in range(20_000, 20_200):
+        if all(host.text(discover_port_script(candidate)).strip() == str(candidate)
+               for host in hosts):
+            return candidate
+    raise MigrationError("no common free TCP port for the SSH control relay")
 
 
 def authority_multiaddr(domain, port, peer_id, transport="quic-v1"):
@@ -740,20 +750,30 @@ def upload_secret(host, secret, remote_path):
                              + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
 
 
-def build_reverse_forward_argv(session, vps, local_port, node):
-    """Build VPS -> node reverse forwarding without putting secrets in argv."""
-    validate_port(local_port, "reverse forward port")
-    validate_ssh_host(node.ssh_host, f"{node.label} reverse SSH host")
-    validate_ssh_user(node.ssh_user, f"{node.label} reverse SSH user")
-    validate_port(node.ssh_port, f"{node.label} reverse SSH port")
-    secret_path = f"{vps.root}/node-sshpass"
-    validate_remote_child(vps.root, secret_path)
+def build_local_forward_script(host, vps, local_port):
+    """Build an outbound node -> VPS local forward with ASKPASS, never argv secrets."""
+    validate_port(local_port, "local forward port")
+    askpass = f"{host.root}/vps-askpass"
+    validate_remote_child(host.root, askpass)
     inner = (
-        f"sshpass -f {shlex.quote(secret_path)} ssh -N "
-        "-o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "
-        f"-R 127.0.0.1:{local_port}:127.0.0.1:{local_port} "
-        f"-p {node.ssh_port} {node.ssh_user}@{node.ssh_host}")
-    return build_ssh_argv(session, vps, inner)
+        f"echo $$ > {shlex.quote(host.root + '/logs/control-forward.pid')}\n"
+        "export SSH_ASKPASS=" + shlex.quote(askpass) + "\n"
+        "export SSH_ASKPASS_REQUIRE=force DISPLAY=none\n"
+        "exec setsid ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 "
+        "-o ServerAliveCountMax=3 "
+        f"-L 127.0.0.1:{local_port}:127.0.0.1:{local_port} "
+        f"-p {vps.ssh_port} {vps.ssh_user}@{vps.ssh_host} "
+        f"> {shlex.quote(host.root + '/logs/control-forward.log')} 2>&1")
+    return _setsid_wrapper(inner)
+
+
+def prepare_local_forward(host, session, local_port, vps):
+    secret = (session.password_files["vps"].read_bytes()
+              if "vps" in session.password_files else os.environ["SSHPASS"].encode())
+    upload_secret(host, secret, f"{host.root}/vps-sshpass")
+    script = f"printf '%s\n' '#!/bin/sh\ncat {host.root}/vps-sshpass' > {host.root}/vps-askpass && chmod 700 {host.root}/vps-askpass"
+    host.run(script, timeout=SSH_QUICK_TIMEOUT)
+    return build_local_forward_script(host, vps, local_port)
 
 
 def wait_remote_tcp(host, port, timeout=FORWARD_READY_TIMEOUT):
@@ -1455,7 +1475,7 @@ def run(args, root):
             host.run("test -r /proc/self/stat", timeout=SSH_QUICK_TIMEOUT)
 
         control_mode = args.control_mode
-        control_port = 11011 if control_mode == "ssh" and args.control_port == 0 else args.control_port
+        control_port = choose_control_port(hosts, args.control_port, control_mode)
         if control_mode == "quic-v1":
             listen = f"/ip4/0.0.0.0/udp/{control_port}/quic-v1"
         elif control_mode == "tcp":
@@ -1483,19 +1503,17 @@ def run(args, root):
         print(f"authority multiaddr: {authority}", flush=True)
 
         if control_mode == "ssh":
-            secret = (session.password_files["nodes"].read_bytes()
-                      if "nodes" in session.password_files else os.environ["SSHPASS"].encode())
-            upload_secret(vps, secret, f"{vps.root}/node-sshpass")
             for host in (node_a, node_b):
-                forward = LocalForward(
+                forward = host.launch_process(
                     f"control-forward-{host.label}",
-                    build_reverse_forward_argv(session, vps, control_port, host),
+                    prepare_local_forward(host, session, control_port, vps),
+                    f"{host.root}/logs/control-forward.log",
+                    f"{host.root}/logs/control-forward.pid", None,
                     root / "logs" / f"control-forward-{host.label}.log")
-                forwards.append(forward)
-                stack.callback(forward.close)
+                register_process(forward)
             for host in (node_a, node_b):
                 wait_remote_tcp(host, control_port)
-            print("control transport: VPS reverse SSH forwards; not direct EasyTier/NAT", flush=True)
+            print("control transport: outbound SSH local forwards to the VPS; not reverse EasyTier/NAT", flush=True)
 
         grpc_addresses = {}
         for host, node in ((node_a, SOURCE_NODE), (node_b, TARGET_NODE)):
