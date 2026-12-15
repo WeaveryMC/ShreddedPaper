@@ -384,6 +384,7 @@ class SshCommandTest(unittest.TestCase):
             host.root = "/run/loom-root"
             argv = RUNNER.build_scp_argv(host, archive, host.root + "/artifact.tar")
             self.assertIn("scp", argv)
+            self.assertIn("-O", argv)
             self.assertIn("-P", argv)
             self.assertIn(str(archive), argv)
             self.assertIn("jimo@node.example:/run/loom-root/artifact.tar", argv)

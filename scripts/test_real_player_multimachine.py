@@ -565,6 +565,7 @@ def build_scp_argv(endpoint, local_archive, remote_archive):
     validate_remote_child(endpoint.root, remote_archive)
     argv = build_ssh_argv(session, endpoint, "true")
     argv[argv.index("ssh")] = "scp"
+    argv.insert(argv.index("scp") + 1, "-O")
     argv[argv.index("-p")] = "-P"
     argv[-2:] = [str(local_archive), f"{endpoint.ssh_user}@{endpoint.ssh_host}:{remote_archive}"]
     return argv
