@@ -558,18 +558,6 @@ class SshHost:
         print(f"{self.label}: deployed {local_directory} -> {remote_directory}", flush=True)
 
 
-def build_scp_argv(endpoint, local_archive, remote_archive):
-    """Build a complete archive upload without a long-lived remote tar stdin."""
-    session = endpoint.session
-    require(Path(local_archive).is_file(), f"local archive is missing: {local_archive}")
-    validate_remote_child(endpoint.root, remote_archive)
-    argv = build_ssh_argv(session, endpoint, "true")
-    argv[argv.index("ssh")] = "scp"
-    argv.insert(argv.index("scp") + 1, "-O")
-    argv[argv.index("-p")] = "-P"
-    argv[-2:] = [str(local_archive), f"{endpoint.ssh_user}@{endpoint.ssh_host}:{remote_archive}"]
-    return argv
-
     def pull_files(self, remote_directory, relative_paths):
         validate_remote_child(self.root, remote_directory)
         names = [validate_relative_path(name, "pulled file") for name in relative_paths]
@@ -648,6 +636,19 @@ def build_scp_argv(endpoint, local_archive, remote_archive):
         console.sync()
         print(f"{self.label}: started {label} PGID={pgid}", flush=True)
         return process
+
+
+def build_scp_argv(endpoint, local_archive, remote_archive):
+    """Build a complete archive upload without a long-lived remote tar stdin."""
+    session = endpoint.session
+    require(Path(local_archive).is_file(), f"local archive is missing: {local_archive}")
+    validate_remote_child(endpoint.root, remote_archive)
+    argv = build_ssh_argv(session, endpoint, "true")
+    argv[argv.index("ssh")] = "scp"
+    argv.insert(argv.index("scp") + 1, "-O")
+    argv[argv.index("-p")] = "-P"
+    argv[-2:] = [str(local_archive), f"{endpoint.ssh_user}@{endpoint.ssh_host}:{remote_archive}"]
+    return argv
 
 
 def is_transient_ssh_failure(completed):

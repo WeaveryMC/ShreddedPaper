@@ -203,6 +203,10 @@ class RecoveryContractTest(unittest.TestCase):
 
 
 class StaticSafetyContractTest(unittest.TestCase):
+    def test_ssh_host_keeps_process_and_file_methods(self):
+        for method in ("launch_process", "pull_files", "existing_files", "region_directory"):
+            self.assertTrue(callable(getattr(RUNNER.SshHost, method)), method)
+
     def text(self):
         return (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
 
