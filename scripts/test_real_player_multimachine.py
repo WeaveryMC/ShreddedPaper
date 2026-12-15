@@ -1943,12 +1943,18 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
 
     if recovery:
         client.send_line("reconnect")
-        MIGRATION.wait_client_event(client, LOGIN_CONNECT_TOKEN, "login_connect",
+        session_three_login = (f"{LOGIN_CONNECT_TOKEN} name={PLAYER_NAME} "
+                               f"uuid={player_uuid} session=3")
+        MIGRATION.wait_client_event(client, session_three_login, "login_connect",
                                     GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
-        MIGRATION.wait_client_event(client, RECONNECTED_TOKEN, "client_reconnected",
+        session_three_reconnected = (f"{RECONNECTED_TOKEN} name={PLAYER_NAME} "
+                                     f"uuid={player_uuid} session=3")
+        MIGRATION.wait_client_event(client, session_three_reconnected, "client_reconnected",
                                     GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+        session_three_ready = (f"{TRANSFERRED_READY_TOKEN} name={PLAYER_NAME} "
+                               f"uuid={player_uuid} session=3")
         post_recovery_ready = MIGRATION.wait_client_event(
-            client, TRANSFERRED_READY_TOKEN, "transferred_ready",
+            client, session_three_ready, "transferred_ready",
             GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
         for axis, expected in zip(("x", "y", "z"), TARGET_SPAWN):
             MIGRATION.require_close(

@@ -182,6 +182,13 @@ class RecoveryContractTest(unittest.TestCase):
                 with self.assertRaises(MIGRATION.MigrationError):
                     RUNNER.parse_recovery_event(line, self.expectation())
 
+    def test_post_join_waits_require_session_three(self):
+        source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
+        self.assertIn("uuid={player_uuid} session=3", source)
+        self.assertIn("session_three_login", source)
+        self.assertIn("session_three_reconnected", source)
+        self.assertIn("session_three_ready", source)
+
     def test_recovery_server_parser_accepts_side_and_line(self):
         line = ("LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED player=" + PLAYER_UUID
                 + " transferId=" + TRANSFER_ID + " epoch=2 checksum=" + "a" * 64
