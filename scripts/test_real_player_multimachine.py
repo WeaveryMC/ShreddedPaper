@@ -556,8 +556,9 @@ class SshHost:
                 raise MigrationError(
                     f"{self.label}: archive upload failed with {process.returncode}:\n"
                     + GAMEPLAY.tail(stderr.decode("utf-8", "replace")))
+            print(f"{self.label}: extracting archive in {remote_directory}", flush=True)
             self.run(f"mkdir -p {shlex.quote(remote_directory)} && cd {shlex.quote(remote_directory)} && tar -xf {shlex.quote(remote_archive)} && rm -f {shlex.quote(remote_archive)}",
-                     timeout=SSH_COMMAND_TIMEOUT)
+                     timeout=DEPLOY_TIMEOUT)
         finally:
             archive.unlink(missing_ok=True)
         print(f"{self.label}: deployed {local_directory} -> {remote_directory}", flush=True)
