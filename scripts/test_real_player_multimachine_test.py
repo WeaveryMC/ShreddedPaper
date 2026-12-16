@@ -6,23 +6,28 @@ remote host.  Only the standard library, fake host objects, temporary files,
 and in-memory tar streams are used.
 """
 import importlib.util
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from unittest import mock
+from types import SimpleNamespace
+from contextlib import redirect_stdout
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLAYER = "LoomMigrateA"
 PLAYER_UUID = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 TRANSFER_ID = "0123456789abcdef0123456789abcdef"
 CHECKSUM = "a" * 64
+PEER_ID = "12D3KooWABCDEFGHJKLMNPQRSTUVWXYZ"
 TARGET_PORT = 25566
 MARKER = "/home/user/loom-multimachine.AbC123"
 
@@ -524,8 +529,8 @@ class ValidationTest(unittest.TestCase):
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.parse_sidecar_startup(record, "12D3KooOther")
 
-    def test_control_plane_port_and_authority_multiaddr(self):
-        self.assertEqual(RUNNER.authority_multiaddr("vps.example", 11011, PEER_ID),
+    def test_ssh_control_plane_port_and_loopback_authority(self):
+        self.assertEqual(RUNNER.authority_multiaddr("vps.example", 11011, PEER_ID, "tcp"),
                          "/dns4/vps.example/tcp/11011/p2p/" + PEER_ID)
         self.assertEqual(RUNNER.authority_multiaddr("vps.example", 11011, PEER_ID, "ssh"),
                          "/ip4/127.0.0.1/tcp/11011/p2p/" + PEER_ID)
@@ -614,7 +619,7 @@ class LaunchScriptTest(unittest.TestCase):
         self.assertIn("mkdir -p /run/server /run/proc", script)
 
 
-class LaunchFailureTest(unittest.TestCase):
+class ProcessLaunchValidationTest(unittest.TestCase):
     def test_large_linux_pid_is_not_mistaken_for_a_port(self):
         self.assertEqual(RUNNER.validate_process_id(3727707, "large PID"), 3727707)
         self.assertIn("pid=3727707", RUNNER.pgid_probe_script(3727707, MARKER))
@@ -639,7 +644,7 @@ class LaunchFailureTest(unittest.TestCase):
             self.assertEqual(process.remote_pid, "/run/pid")
 
 
-class LaunchFailureTest(unittest.TestCase):
+class BinaryBuildContractTest(unittest.TestCase):
     def test_go_binaries_are_built_without_cgo_for_remote_hosts(self):
         with mock.patch.object(RUNNER.REGION.subprocess, "run") as run:
             RUNNER.REGION.build_binaries(Path("/tmp/loom"), Path("/tmp/bin"))
@@ -648,7 +653,7 @@ class LaunchFailureTest(unittest.TestCase):
             self.assertEqual(call.kwargs["env"]["CGO_ENABLED"], "0")
 
 
-class LaunchFailureTest(unittest.TestCase):
+class SshTransportRetryTest(unittest.TestCase):
     def test_transient_ssh_failure_is_retried_with_a_bounded_attempt_count(self):
         failures = [RUNNER._Completed(255, b"", b"Connection timed out during banner exchange")]
         with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \
@@ -669,7 +674,7 @@ class LaunchFailureTest(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
 
 
-class LaunchFailureTest(unittest.TestCase):
+class SshLongTimeoutRetryTest(unittest.TestCase):
     def test_long_read_only_timeout_can_be_retried_explicitly(self):
         with mock.patch.object(RUNNER.subprocess, "run", side_effect=[
                 subprocess.TimeoutExpired("ssh", 180),
@@ -687,7 +692,7 @@ class LaunchFailureTest(unittest.TestCase):
             MIGRATION.MigrationError("tar push failed with 255: Permission denied")))
 
 
-class LaunchFailureTest(unittest.TestCase):
+class SshShortTimeoutRetryTest(unittest.TestCase):
     def test_short_ssh_timeout_is_retried_with_a_bounded_attempt_count(self):
         failures = [subprocess.TimeoutExpired("ssh", 60), subprocess.TimeoutExpired("ssh", 60)]
         with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \
@@ -1068,6 +1073,332 @@ class ServerConfigurationTest(unittest.TestCase):
             changed["player_data"] = "b" * 64
             with self.assertRaises(MIGRATION.MigrationError):
                 MIGRATION.validate_source_unchanged(snapshot, changed)
+
+
+class ArtifactReuseTest(unittest.TestCase):
+    payloads = {
+        "loom-coordinator": b"coordinator\x00\xff",
+        "loom-sidecar": b"sidecar\x00\xfe\x01",
+        "loom-transport": b"transport\x00\xfd\x02",
+    }
+
+    def make_artifacts(self, directory):
+        directory.mkdir()
+        for name, payload in self.payloads.items():
+            path = directory / name
+            path.write_bytes(payload)
+            path.chmod(0o755)
+        return directory
+
+    def arguments(self, directory, hashes=None):
+        return SimpleNamespace(binary_dir=directory, binary_hash=hashes or [],
+                               loom=Path("/unused-loom-source"))
+
+    def test_reuses_exact_three_files_and_records_staged_hashes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts = self.make_artifacts(root / "artifacts")
+            with mock.patch.object(RUNNER.REGION, "build_binaries") as build:
+                binaries, source, evidence = RUNNER.prepare_binaries(
+                    self.arguments(artifacts), root / "run")
+            build.assert_not_called()
+            self.assertEqual(source, "explicit-directory")
+            self.assertEqual(set(binaries), set(self.payloads))
+            for name, payload in self.payloads.items():
+                self.assertEqual(evidence[name], {
+                    "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)})
+                self.assertEqual(Path(binaries[name]).read_bytes(), payload)
+                self.assertTrue(Path(binaries[name]).stat().st_mode & 0o111)
+
+    def test_missing_nonfile_and_nonexecutable_artifacts_never_fall_back_to_build(self):
+        for failure in ("missing", "directory", "nonexecutable"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                artifacts = self.make_artifacts(root / "artifacts")
+                target = artifacts / "loom-transport"
+                if failure == "missing":
+                    target.unlink()
+                elif failure == "directory":
+                    target.unlink()
+                    target.mkdir()
+                else:
+                    target.chmod(0o644)
+                with mock.patch.object(RUNNER.REGION, "build_binaries") as build:
+                    with self.assertRaises(MIGRATION.MigrationError):
+                        RUNNER.prepare_binaries(self.arguments(artifacts), root / "run")
+                build.assert_not_called()
+
+    def test_hash_pin_mismatch_is_fatal_and_partial_pins_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts = self.make_artifacts(root / "artifacts")
+            pins = {name: hashlib.sha256(payload).hexdigest()
+                    for name, payload in self.payloads.items()}
+            pins["loom-sidecar"] = "0" * 64
+            values = [name + "=" + digest for name, digest in pins.items()]
+            with mock.patch.object(RUNNER.REGION, "build_binaries") as build:
+                with self.assertRaisesRegex(MIGRATION.MigrationError, "does not match"):
+                    RUNNER.prepare_binaries(self.arguments(artifacts, values), root / "run")
+            build.assert_not_called()
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "cover every"):
+                RUNNER.parse_binary_hashes(values[:1])
+
+    def test_default_still_builds_and_hashes_all_binaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            def build(_loom, destination):
+                destination.mkdir(parents=True, exist_ok=True)
+                for name, payload in self.payloads.items():
+                    path = destination / name
+                    path.write_bytes(payload)
+                    path.chmod(0o755)
+                return {name: str(destination / name) for name in self.payloads}
+            with mock.patch.object(RUNNER.REGION, "build_binaries", side_effect=build) as built:
+                binaries, source, evidence = RUNNER.prepare_binaries(
+                    self.arguments(None), root / "run")
+            built.assert_called_once()
+            self.assertEqual(source, "local-build")
+            self.assertEqual(set(evidence), set(self.payloads))
+            self.assertEqual(set(binaries), set(self.payloads))
+
+
+class ControlStageTest(unittest.TestCase):
+    peers = {
+        "coordinator": PEER_ID,
+        "node-a": PEER_ID + "A",
+        "node-b": PEER_ID + "B",
+    }
+
+    def execute(self, temporary, control=True, mode="quic-v1", fault=False):
+        root = Path(temporary)
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        for name in RUNNER.BINARY_NAMES:
+            path = artifacts / name
+            path.write_bytes((name + "-payload").encode())
+            path.chmod(0o755)
+        paperclip = root / "paperclip.jar"
+        paperclip.write_bytes(b"paperclip")
+        run_root = root / "run"
+        run_root.mkdir()
+        args = SimpleNamespace(
+            stop_after_control_sidecars=control, fault_after_transfer_sent=fault,
+            binary_dir=artifacts, binary_hash=[], loom=root / "unused",
+            vps_ssh_host="vps.example.test", vps_ssh_user="root", vps_ssh_port=22,
+            node_a_ssh_host="a.example.test", node_b_ssh_host="b.example.test",
+            node_ssh_user="operator", node_ssh_port=22,
+            vps_domain="vps.overlay.test", node_a_domain="a.overlay.test",
+            node_b_domain="b.overlay.test", node_java="/opt/jdk/bin/java",
+            paperclip=paperclip, vanilla_jar=None, control_mode=mode,
+            control_port=0, a_port=0, b_port=0, port_base=30000, heap="2g")
+        if control:
+            args.node_java = None
+            args.paperclip = None
+        events = []
+        hosts = []
+        commands = []
+
+        class Process:
+            def __init__(self, host, label):
+                self.host = host
+                self.label = label
+                self.console = SimpleNamespace(name=label)
+
+            def stop(self):
+                events.append(("stop", self.host.label + ":" + self.label))
+
+        class Host:
+            def __init__(self, _session, label, *_args):
+                self.label = label
+                self.home = "/home/user"
+                self.root = ""
+
+            def create_one_time_root(self):
+                self.root = MARKER
+                events.append(("create", self.label))
+
+            def remove_one_time_root(self):
+                events.append(("remove", self.label))
+                self.root = ""
+
+            def push_tree(self, _local, _remote):
+                pass
+
+            def run(self, script, **_kwargs):
+                commands.append((self.label, script))
+                return RUNNER._Completed(0, b"", b"")
+
+            def launch_process(self, label, _script, *_args):
+                events.append(("launch", self.label + ":" + label))
+                return Process(self, label)
+
+        def make_host(*host_args):
+            host = Host(*host_args)
+            hosts.append(host)
+            return host
+
+        def identities(_binaries, key_root):
+            keys = {}
+            for name in self.peers:
+                path = key_root / (name + ".key")
+                path.write_text(name)
+                keys[name] = path
+            return keys, []
+
+        listen = ("/ip4/127.0.0.1/tcp/41001" if mode == "ssh"
+                  else "/ip4/0.0.0.0/udp/41001/quic-v1")
+        startup = [
+            {"node_id": self.peers["coordinator"], "listen_addresses": [listen]},
+            {"node_id": self.peers["node-a"], "grpc_address": "127.0.0.1:42001"},
+            {"node_id": self.peers["node-b"], "grpc_address": "127.0.0.1:42002"},
+        ]
+        session = SimpleNamespace(use_password=False)
+        with mock.patch.object(RUNNER, "create_ssh_session", return_value=session), \
+                mock.patch.object(RUNNER, "SshHost", side_effect=make_host), \
+                mock.patch.object(RUNNER.REGION, "worker_identities", side_effect=identities), \
+                mock.patch.object(RUNNER, "peer_id_of",
+                                  side_effect=lambda _binary, key: self.peers[Path(key).stem]), \
+                mock.patch.object(RUNNER, "choose_control_port", return_value=41001), \
+                mock.patch.object(RUNNER, "read_remote_startup", side_effect=startup), \
+                mock.patch.object(RUNNER, "prepare_local_forward", return_value="true"), \
+                mock.patch.object(RUNNER, "wait_remote_tcp"), \
+                mock.patch.object(RUNNER.MIGRATION, "validate_fixture") as fixture, \
+                mock.patch.object(RUNNER.GAMEPLAY, "gradle_prefix",
+                                  return_value=["gradle"]) as gradle, \
+                mock.patch.object(RUNNER, "_run_gameplay",
+                                  return_value={"full_marker": True}) as gameplay:
+            summary = RUNNER.run(args, run_root)
+        return SimpleNamespace(summary=summary, events=events, hosts=hosts,
+                               commands=commands, gameplay=gameplay, fixture=fixture,
+                               gradle=gradle, run_root=run_root)
+
+    def test_control_stops_after_valid_sidecars_and_cleans_before_summary(self):
+        for mode in ("quic-v1", "ssh"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                result = self.execute(temporary, mode=mode)
+                summary = result.summary
+                self.assertEqual(summary["stage"], "control-sidecars")
+                self.assertEqual(summary["scope"], "control-preflight")
+                self.assertEqual(summary["lease_probe"], {"status": "not_run"})
+                self.assertEqual(summary["sidecar_grpc"], {
+                    "node-a": "127.0.0.1:42001", "node-b": "127.0.0.1:42002"})
+                self.assertFalse(summary["minecraft_started"])
+                self.assertFalse(summary["world_setup_performed"])
+                self.assertFalse(summary["real_client_started"])
+                self.assertNotIn("status", summary)
+                self.assertNotIn("cleanup", summary)
+                result.gameplay.assert_not_called()
+                result.fixture.assert_not_called()
+                result.gradle.assert_not_called()
+                stop_positions = [index for index, item in enumerate(result.events)
+                                  if item[0] == "stop"]
+                remove_positions = [index for index, item in enumerate(result.events)
+                                    if item[0] == "remove"]
+                self.assertEqual(len(remove_positions), 3)
+                self.assertGreater(len(stop_positions), 0)
+                self.assertLess(max(stop_positions), min(remove_positions))
+                self.assertFalse(any("test -x" in command
+                                     for _label, command in result.commands))
+                self.assertFalse((result.run_root / "staging" / "deploy-node-a" /
+                                  "paperclip.jar").exists())
+                launched = [item[1] for item in result.events if item[0] == "launch"]
+                self.assertFalse(any("server-" in label or "setup-" in label
+                                     for label in launched))
+                if mode == "ssh":
+                    self.assertEqual(sum("control-forward" in label for label in launched), 2)
+
+    def test_default_and_fault_continue_through_unchanged_gameplay_boundary(self):
+        for fault, stage, scope in (
+                (False, "migration_acceptance", "real-player-multimachine-migration"),
+                (True, "target_jvm_recovery",
+                 "real-player-multimachine-target-jvm-recovery")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                result = self.execute(temporary, control=False, fault=fault)
+                result.gameplay.assert_called_once()
+                result.fixture.assert_called_once()
+                result.gradle.assert_called_once()
+                self.assertEqual(result.summary["stage"], stage)
+                self.assertEqual(result.summary["scope"], scope)
+                self.assertTrue(result.summary["minecraft_started"])
+                self.assertTrue(result.summary["world_setup_performed"])
+                self.assertTrue(result.summary["real_client_started"])
+        source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
+        self.assertIn("recovery=args.fault_after_transfer_sent", source)
+        self.assertIn("restart_target=restart_target if args.fault_after_transfer_sent else None",
+                      source)
+
+
+class RunnerCliAndEvidenceTest(unittest.TestCase):
+    def cli(self, artifacts, *extra):
+        argv = [
+            "--vps-ssh-host", "vps.example.test", "--vps-domain", "vps.overlay.test",
+            "--node-a-ssh-host", "a.example.test", "--node-b-ssh-host", "b.example.test",
+            "--node-a-domain", "a.overlay.test", "--node-b-domain", "b.overlay.test",
+            "--node-ssh-user", "operator", *extra,
+        ]
+        if artifacts is not None:
+            argv.extend(("--binary-dir", str(artifacts)))
+        return RUNNER.build_parser().parse_args(argv)
+
+    def test_control_cli_needs_no_game_artifacts_go_or_loom_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary) / "artifacts"
+            artifacts.mkdir()
+            args = self.cli(artifacts, "--stop-after-control-sidecars")
+            args.loom = Path(temporary) / "missing-source"
+            calls = []
+            def which(tool):
+                calls.append(tool)
+                return "/usr/bin/ssh" if tool == "ssh" else None
+            with mock.patch.object(RUNNER.shutil, "which", side_effect=which):
+                RUNNER.validate_args(args, RUNNER.build_parser())
+            self.assertEqual(calls, ["ssh"])
+            self.assertIsNone(args.node_java)
+            self.assertIsNone(args.paperclip)
+
+    def test_full_cli_still_requires_game_artifacts_and_control_rejects_fault(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    RUNNER.validate_args(self.cli(None), RUNNER.build_parser())
+            args = self.cli(None, "--stop-after-control-sidecars",
+                            "--fault-after-transfer-sent")
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "cannot be combined"):
+                RUNNER.validate_args(args, RUNNER.build_parser())
+
+    def test_final_json_is_written_after_cleanup_and_matches_stdout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            summary = {
+                "schema_version": 1, "stage": "control-sidecars",
+                "scope": "control-preflight", "control_mode": "quic-v1",
+                "control_port": 41001,
+                "authority": "/dns4/vps.overlay.test/udp/41001/quic-v1/p2p/" + PEER_ID,
+                "coordinator_peer": PEER_ID,
+                "sidecar_grpc": {"node-a": "127.0.0.1:42001",
+                                 "node-b": "127.0.0.1:42002"},
+                "lease_probe": {"status": "not_run"},
+                "artifact_source": "explicit-directory",
+                "artifacts": {name: {"sha256": hashlib.sha256(name.encode()).hexdigest(),
+                                     "size": len(name)} for name in RUNNER.BINARY_NAMES},
+                "minecraft_started": False, "world_setup_performed": False,
+                "real_client_started": False,
+            }
+            RUNNER.finalize_summary(summary, root / "already-removed")
+            self.assertEqual(summary["status"], "PASS")
+            self.assertEqual(summary["cleanup"], {
+                "remote_roots_removed": True, "process_groups_stopped": True})
+            destination = root / "summary.json"
+            RUNNER.write_summary_json(summary, destination)
+            self.assertEqual(json.loads(destination.read_text()), summary)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                RUNNER.print_summary(summary)
+            lines = output.getvalue().splitlines()
+            self.assertTrue(lines[0].startswith("PASS: real multi-machine control-sidecar"))
+            self.assertNotIn("migration acceptance", lines[0])
+            self.assertTrue(lines[-1].startswith("LOOM_EVIDENCE_JSON: "))
+            self.assertEqual(json.loads(lines[-1].split(": ", 1)[1]), summary)
 
 
 if __name__ == "__main__":

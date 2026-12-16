@@ -64,6 +64,7 @@ Usage (all values are deployment parameters, shown as placeholders):
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 import importlib.util
 import io
 import json
@@ -155,6 +156,9 @@ FORWARD_READY_TIMEOUT = 180
 PLAYER_FILE_WAIT_TIMEOUT = 120
 ONE_TIME_PREFIX = "loom-multimachine"
 REMOTE_LOOPBACK = "127.0.0.1"
+CONTROL_SIDECARS_STAGE = "control-sidecars"
+BINARY_NAMES = ("loom-coordinator", "loom-sidecar", "loom-transport")
+CONTROL_ONLY_SCOPE = "control-preflight"
 
 
 def require(condition, message):
@@ -1476,10 +1480,83 @@ def remote_offset(server):
     return server.log.stat().st_size
 
 
+def parse_binary_hashes(values):
+    """Parse optional NAME=SHA256 pins for an explicitly reused artifact set."""
+    hashes = {}
+    for value in values:
+        name, separator, digest = value.partition("=")
+        require(separator and name in BINARY_NAMES,
+                f"binary hash must name one of {', '.join(BINARY_NAMES)}: {value!r}")
+        require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+                f"binary hash for {name} must be 64 lowercase hexadecimal characters")
+        require(name not in hashes, f"duplicate binary hash for {name}")
+        hashes[name] = digest
+    require(not hashes or set(hashes) == set(BINARY_NAMES),
+            "binary hash pinning must cover every required binary")
+    return hashes
+
+
+def hash_binary(path):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        while True:
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+            size += len(block)
+    return {"sha256": digest.hexdigest(), "size": size}
+
+
+def prepare_binaries(args, root):
+    """Build as before, or copy a complete explicitly supplied artifact set.
+
+    Reused inputs are hashed before and after copying into the disposable run.
+    A missing file or pinned-hash mismatch is fatal and never triggers a build.
+    """
+    expected = parse_binary_hashes(args.binary_hash)
+    destination_root = root / "bin"
+    destination_root.mkdir(parents=True, exist_ok=True)
+    if args.binary_dir is None:
+        print("building disposable Loom coordinator, sidecars, and transport", flush=True)
+        built = REGION.build_binaries(args.loom, destination_root)
+        source = "local-build"
+    else:
+        print(f"reusing Loom artifacts from {args.binary_dir}; Go build skipped", flush=True)
+        built = {name: args.binary_dir / name for name in BINARY_NAMES}
+        source = "explicit-directory"
+    binaries = {}
+    evidence = {}
+    for name in BINARY_NAMES:
+        origin = Path(built[name])
+        require(origin.is_file(), f"required Loom binary is not a file: {origin}")
+        require(origin.stat().st_mode & 0o111, f"required Loom binary is not executable: {origin}")
+        origin_evidence = hash_binary(origin)
+        require(origin_evidence["size"] > 0, f"required Loom binary is empty: {origin}")
+        if expected:
+            require(origin_evidence["sha256"] == expected[name],
+                    f"{name} SHA-256 does not match the explicit pin; refusing to rebuild")
+        destination = destination_root / name
+        if origin.resolve() != destination.resolve():
+            shutil.copyfile(origin, destination)
+        os.chmod(destination, 0o755)
+        copied_evidence = hash_binary(destination)
+        require(copied_evidence == origin_evidence,
+                f"{name} changed while preparing the disposable artifact set")
+        binaries[name] = str(destination)
+        evidence[name] = copied_evidence
+    return binaries, source, evidence
+
+
 def run(args, root):
-    MIGRATION.validate_fixture()
-    gradle = GAMEPLAY.gradle_prefix()
-    print("Gradle command: " + " ".join(gradle), flush=True)
+    control_only = args.stop_after_control_sidecars
+    if not control_only:
+        MIGRATION.validate_fixture()
+        gradle = GAMEPLAY.gradle_prefix()
+        print("Gradle command: " + " ".join(gradle), flush=True)
+    else:
+        gradle = None
 
     session = create_ssh_session(root)
     if session.use_password and shutil.which("sshpass") is None:
@@ -1498,10 +1575,8 @@ def run(args, root):
     remote_processes = []
     events = []
 
-    print("building disposable Loom coordinator, sidecars, and transport", flush=True)
-    (root / "bin").mkdir(parents=True, exist_ok=True)
     (root / "keys").mkdir(parents=True, exist_ok=True)
-    binaries = REGION.build_binaries(args.loom, root / "bin")
+    binaries, artifact_source, artifacts = prepare_binaries(args, root)
     keys = REGION.worker_identities(binaries, root / "keys")[0]
     coordinator_peer = peer_id_of(binaries["loom-transport"], keys["coordinator"])
     expected_peers = {
@@ -1537,11 +1612,13 @@ def run(args, root):
             shutil.copyfile(binaries["loom-sidecar"], deploy / "bin" / "loom-sidecar")
             shutil.copyfile(keys[node], deploy / "keys" / f"{node}.key")
             os.chmod(deploy / "bin" / "loom-sidecar", 0o755)
-            shutil.copyfile(args.paperclip, deploy / "paperclip.jar")
+            if not control_only:
+                shutil.copyfile(args.paperclip, deploy / "paperclip.jar")
             host.push_tree(deploy, host.root)
             _make_remote_directories(host, "logs", "proc")
-            host.run(f"test -x {shlex.quote(args.node_java)}",
-                     timeout=SSH_QUICK_TIMEOUT)
+            if not control_only:
+                host.run(f"test -x {shlex.quote(args.node_java)}",
+                         timeout=SSH_QUICK_TIMEOUT)
             host.run("for c in tar setsid mktemp kill awk sleep sed tr tail scp; do "
                      "command -v \"$c\" >/dev/null || { echo missing:$c; exit 9; }; done",
                      timeout=SSH_QUICK_TIMEOUT)
@@ -1606,7 +1683,62 @@ def run(args, root):
             grpc_addresses[node] = parse_sidecar_startup(record, expected_peers[node])
             print(f"{host.label}: sidecar gRPC={grpc_addresses[node]}", flush=True)
 
-        print("sidecars are up; each formal JVM validates its local lease directly", flush=True)
+        if control_only:
+            print("sidecars are up; stopping before world setup and Minecraft as requested",
+                  flush=True)
+            summary = {
+                "scope": CONTROL_ONLY_SCOPE,
+                "control_mode": control_mode,
+                "control_port": control_port,
+                "authority": authority,
+                "coordinator_peer": coordinator_peer,
+                "sidecar_grpc": dict(grpc_addresses),
+                "lease_probe": {"status": "not_run"},
+            }
+        else:
+            print("sidecars are up; each formal JVM validates its local lease directly", flush=True)
+
+        if not control_only:
+            summary = _run_gameplay(
+                args, root, stack, gradle, children, clients, forwards,
+                remote_processes, events, hosts, vps, node_a, node_b,
+                staging, session, grpc_addresses, control_port, authority,
+                coordinator)
+
+    for item in [*children, *clients]:
+        process = getattr(item, "process", None)
+        if process is not None and process.poll() is None:
+            raise MigrationError("a disposable process was not reaped")
+    summary.update({
+        "schema_version": 1,
+        "control_mode": control_mode,
+        "coordinator_peer": coordinator_peer,
+        "sidecar_grpc": dict(grpc_addresses),
+        "stage": (CONTROL_SIDECARS_STAGE if control_only else
+                  "target_jvm_recovery" if args.fault_after_transfer_sent
+                  else "migration_acceptance"),
+        **({} if control_only else {
+            "scope": ("real-player-multimachine-target-jvm-recovery"
+                      if args.fault_after_transfer_sent
+                      else "real-player-multimachine-migration"),
+        }),
+        "artifact_source": artifact_source,
+        "artifacts": artifacts,
+        "minecraft_started": not control_only,
+        "world_setup_performed": not control_only,
+        "real_client_started": not control_only,
+    })
+    return summary
+
+
+def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
+                  remote_processes, events, hosts, vps, node_a, node_b,
+                  staging, session, grpc_addresses, control_port, authority,
+                  coordinator):
+        """Run the unchanged world/JVM/client path after control-plane startup."""
+        def register_process(process):
+            remote_processes.append(process)
+            stack.callback(process.stop)
 
         setup_plan = (
             (node_a, "a", SOURCE_NODE, SETUP_SPEC_A, SOURCE_REGION, SOURCE_REGION_TEXT),
@@ -1748,12 +1880,7 @@ def run(args, root):
         except BaseException:
             _print_diagnostics(hosts, remote_processes, children, clients, forwards)
             raise
-
-    for item in [*children, *clients]:
-        process = getattr(item, "process", None)
-        if process is not None and process.poll() is None:
-            raise MigrationError("a disposable process was not reaped")
-    return summary
+        return summary
 
 
 def _make_remote_directories(host, *names):
@@ -2119,6 +2246,22 @@ def _print_diagnostics(hosts, remote_processes, children, clients, forwards):
 
 
 def print_summary(summary):
+    if summary["stage"] == CONTROL_SIDECARS_STAGE:
+        print("PASS: real multi-machine control-sidecar preflight only", flush=True)
+        print(f"  scope: {summary['scope']}; lease probe was not run", flush=True)
+        print(f"  control plane: {summary['authority']} mode={summary['control_mode']} "
+              f"port={summary['control_port']}", flush=True)
+        for node, address in summary["sidecar_grpc"].items():
+            print(f"  sidecar: {node} gRPC={address}", flush=True)
+        print("  anti-fake: no world setup, Minecraft JVM, real client, lease probe, "
+              "or player migration was performed", flush=True)
+        for name, evidence in summary["artifacts"].items():
+            print(f"  artifact: {name} sha256={evidence['sha256']} "
+                  f"size={evidence['size']}", flush=True)
+        print("  remote cleanup: one-time directories removed and their absence verified; "
+              "recorded process groups stopped", flush=True)
+        print_evidence_json(summary)
+        return
     stats = summary["play_time"]
     print("PASS: real multi-machine target-JVM crash recovery acceptance"
           if summary.get("recovery") else
@@ -2154,6 +2297,43 @@ def print_summary(summary):
               "by the normal run", flush=True)
     print("  remote cleanup: one-time mktemp directories under $HOME removed after "
           "verified TERM/KILL of the recorded process groups", flush=True)
+    for name, evidence in summary["artifacts"].items():
+        print(f"  artifact: {name} sha256={evidence['sha256']} size={evidence['size']}",
+              flush=True)
+    print_evidence_json(summary)
+
+
+def print_evidence_json(summary):
+    encoded = json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    print("LOOM_EVIDENCE_JSON: " + encoded, flush=True)
+
+
+def finalize_summary(summary, root):
+    """Record success only after remote cleanup and local temporary removal."""
+    require(not root.exists(), f"temporary test files were not removed: {root}")
+    summary["status"] = "PASS"
+    summary["cleanup"] = {
+        "remote_roots_removed": True,
+        "process_groups_stopped": True,
+    }
+    return summary
+
+
+def write_summary_json(summary, path):
+    require(path.parent.is_dir(), f"summary JSON parent is not a directory: {path.parent}")
+    require(not path.is_dir(), f"summary JSON path is a directory: {path}")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix="." + path.name + ".", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(summary, stream, sort_keys=True, indent=2, allow_nan=False)
+            stream.write("\n")
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def build_parser():
@@ -2174,9 +2354,9 @@ def build_parser():
                         help="dns4 magic name of node B")
     parser.add_argument("--node-ssh-user", required=True)
     parser.add_argument("--node-ssh-port", type=int, default=22)
-    parser.add_argument("--node-java", required=True,
+    parser.add_argument("--node-java", default=None,
                         help="absolute JDK 25 java path on A and B")
-    parser.add_argument("--paperclip", required=True,
+    parser.add_argument("--paperclip",
                         type=lambda value: Path(value).resolve(strict=True),
                         help="locally built disposable Paperclip jar")
     parser.add_argument("--vanilla-jar",
@@ -2187,6 +2367,12 @@ def build_parser():
                         type=lambda value: Path(value).resolve(strict=True),
                         default=SCRIPT_DIR.parent / "loom-control-protocol",
                         help="Loom control-plane repository with the Go commands")
+    parser.add_argument("--binary-dir",
+                        type=lambda value: Path(value).resolve(strict=True),
+                        default=None,
+                        help="reuse a directory containing all three Loom binaries; skip Go build")
+    parser.add_argument("--binary-hash", action="append", default=[], metavar="NAME=SHA256",
+                        help="pin every reused binary hash; repeat once for each required binary")
     parser.add_argument("--a-port", type=int, default=0)
     parser.add_argument("--b-port", type=int, default=0)
     parser.add_argument("--port-base", type=int, default=30000)
@@ -2194,6 +2380,12 @@ def build_parser():
     parser.add_argument("--control-mode", choices=("quic-v1", "tcp", "ssh"), default="quic-v1")
     parser.add_argument("--fault-after-transfer-sent", action="store_true",
                         help="crash and restart only the B JVM after durable TRANSFER_SENT")
+    parser.add_argument("--stop-after-control-sidecars", action="store_true",
+                        help="stop after coordinator/relay/sidecar startup; never set up a world "
+                             "or start Minecraft or the real client")
+    parser.add_argument("--summary-json",
+                        type=lambda value: Path(value).resolve(), default=None,
+                        help="write the final machine-readable evidence summary to this path")
     parser.add_argument("--heap", default="2g")
     return parser
 
@@ -2209,13 +2401,30 @@ def validate_args(args, parser):
     validate_dns_name(args.node_b_domain, "node B dns4 domain")
     validate_ssh_user(args.node_ssh_user, "node SSH user")
     validate_port(args.node_ssh_port, "node SSH port")
-    validate_absolute_remote_path(args.node_java, "remote node java")
-    require(args.paperclip.is_file(), f"paperclip jar is not a file: {args.paperclip}")
+    control_only = args.stop_after_control_sidecars
+    require(not (control_only and args.fault_after_transfer_sent),
+            "--stop-after-control-sidecars cannot be combined with --fault-after-transfer-sent")
+    if args.node_java is not None:
+        validate_absolute_remote_path(args.node_java, "remote node java")
+    elif not control_only:
+        parser.error("--node-java is required unless --stop-after-control-sidecars is used")
+    if args.paperclip is not None:
+        require(args.paperclip.is_file(), f"paperclip jar is not a file: {args.paperclip}")
+    elif not control_only:
+        parser.error("--paperclip is required unless --stop-after-control-sidecars is used")
     if args.vanilla_jar is not None:
+        require(not control_only,
+                "--vanilla-jar is unused with --stop-after-control-sidecars")
         require(args.vanilla_jar.is_file(),
                 f"vanilla jar is not a file: {args.vanilla_jar}")
-    require((args.loom / "cmd" / "loom-coordinator").is_dir(),
-            f"Loom control-plane repository is missing: {args.loom}")
+    parse_binary_hashes(args.binary_hash)
+    require(not args.binary_hash or args.binary_dir is not None,
+            "--binary-hash requires --binary-dir")
+    if args.binary_dir is not None:
+        require(args.binary_dir.is_dir(), f"binary directory is missing: {args.binary_dir}")
+    else:
+        require((args.loom / "cmd" / "loom-coordinator").is_dir(),
+                f"Loom control-plane repository is missing: {args.loom}")
     validate_port(args.a_port, "node A Minecraft port", allow_zero=True)
     validate_port(args.b_port, "node B Minecraft port", allow_zero=True)
     validate_port(args.port_base, "port discovery base")
@@ -2224,7 +2433,8 @@ def validate_args(args, parser):
             f"invalid heap value: {args.heap!r}")
     require(len({args.vps_ssh_host, args.node_a_ssh_host, args.node_b_ssh_host}) == 3,
             "the VPS, node A, and node B SSH hosts must be distinct")
-    for tool in ("ssh", "go"):
+    required_tools = ("ssh",) if args.binary_dir is not None else ("ssh", "go")
+    for tool in required_tools:
         if shutil.which(tool) is None:
             parser.error(f"{tool} is required on this host")
 
@@ -2236,8 +2446,10 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="loom-multimachine-") as directory:
         root = Path(directory)
         summary = run(args, root)
-    if root.exists():
-        raise MigrationError("temporary test files were not removed")
+    finalize_summary(summary, root)
+    if args.summary_json is not None:
+        write_summary_json(summary, args.summary_json)
+        print(f"summary JSON: {args.summary_json}", flush=True)
     print_summary(summary)
 
 
