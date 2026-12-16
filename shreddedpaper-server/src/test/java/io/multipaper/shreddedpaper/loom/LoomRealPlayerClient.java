@@ -204,6 +204,7 @@ public final class LoomRealPlayerClient {
         if (current.id == 1) {
             this.print("LOOM_REAL_PLAYER READY name=" + this.options.name() + " uuid=" + this.uuid);
         } else {
+            this.throwIfJoinFailed(current);
             this.print("LOOM_REAL_PLAYER TRANSFERRED_READY name=" + this.options.name() + " uuid=" + this.uuid
                     + " session=" + current.id + " x=" + spawn.position().x + " y=" + spawn.position().y
                     + " z=" + spawn.position().z);
@@ -220,6 +221,7 @@ public final class LoomRealPlayerClient {
                 Direction.UP, below, false);
         current.connection.send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, 0));
         this.await(current, current.placed, null, ACTION_TIMEOUT_SECONDS, "gold_block server block update");
+        this.throwIfJoinFailed(current);
         if (current.id == 1) {
             this.print("LOOM_REAL_PLAYER PLACED name=" + this.options.name() + " x=" + current.target.getX()
                     + " y=" + current.target.getY() + " z=" + current.target.getZ());
@@ -288,6 +290,7 @@ public final class LoomRealPlayerClient {
 
     private void moveNearTarget(Session current) throws Exception {
         this.throwIfFailed();
+        this.throwIfJoinFailed(current);
         double destinationX = current.target.getX() - 0.5D;
         double destinationY = current.plan.y();
         double destinationZ = current.target.getZ() - 0.5D;
@@ -309,6 +312,11 @@ public final class LoomRealPlayerClient {
         long requiredDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(this.options.transfer().timeoutSeconds());
         while (true) {
             this.throwIfFailed();
+            Session current = this.session;
+            if (current.joinFailed) {
+                this.awaitJoinRetry(current, requiredDeadline);
+                continue;
+            }
             Object event = this.events.poll(250L, TimeUnit.MILLISECONDS);
             if (event instanceof StdinRequest) {
                 String command = ((StdinRequest) event).line();
@@ -331,8 +339,8 @@ public final class LoomRealPlayerClient {
             if (event != null) {
                 throw new IOException("unexpected client event " + event);
             }
-            Session current = this.session;
-            if (!current.connection.isConnected() && current.id != this.expectedTransferDisconnectSession) {
+            if (!current.joinFailed && !current.connection.isConnected()
+                    && current.id != this.expectedTransferDisconnectSession) {
                 throw new IOException("connection closed before stdin disconnect request");
             }
             if (this.options.transfer().requireTransfer() && current.id == 1 && System.nanoTime() >= requiredDeadline) {
@@ -359,7 +367,58 @@ public final class LoomRealPlayerClient {
         SessionPlan plan = SessionPlan.afterTransfer(this.options, transfer);
         Session transferred = this.openSession(2, plan, request.host(), request.port(), request.address(),
                 !transfer.recoveryLogin(), deadline);
-        this.performSession(transferred, deadline);
+        try {
+            this.performSession(transferred, deadline);
+        } catch (JoinFailureException ignored) {
+            this.awaitJoinRetry(transferred, deadline);
+        }
+    }
+
+    private void awaitJoinRetry(Session previous, long deadline) throws Exception {
+        JoinFailureRecovery recovery = this.joinFailureRecovery(previous);
+        while (!previous.joinDisconnected.await(100L, TimeUnit.MILLISECONDS)) {
+            this.throwIfFailed();
+            if (System.nanoTime() >= deadline) {
+                throw new IOException("timed out waiting for failed target connection to close");
+            }
+        }
+        this.print("LOOM_REAL_PLAYER JOIN_RETRY_WAIT name=" + this.options.name() + " uuid=" + this.uuid
+                + " session=" + previous.id + " retry=" + recovery.retry + " restore=" + recovery.restore
+                + " replay=none");
+        while (System.nanoTime() < deadline) {
+            this.throwIfFailed();
+            Object event = this.events.poll(100L, TimeUnit.MILLISECONDS);
+            if (event instanceof StdinRequest request && request.line().equals("retry-join")) {
+                this.retryJoin(previous, recovery, deadline);
+                return;
+            }
+            if (event != null) {
+                throw new IOException("expected retry-join after target disconnect, got " + event);
+            }
+        }
+        throw new IOException("timed out waiting for retry-join after target disconnect");
+    }
+
+    private JoinFailureRecovery joinFailureRecovery(Session previous) throws IOException {
+        TransferOptions transfer = this.options.transfer();
+        if (previous != this.session || previous.id != 2 || !previous.joinFailed || transfer == null
+                || transfer.joinFailureRecovery() == null) {
+            throw new IOException("join retry requires a failed first target session and explicit recovery mode");
+        }
+        return transfer.joinFailureRecovery();
+    }
+
+    private void retryJoin(Session previous, JoinFailureRecovery recovery, long deadline) throws Exception {
+        if (this.joinFailureRecovery(previous) != recovery) {
+            throw new IOException("join retry session changed while waiting for retry-join");
+        }
+        SessionPlan plan = recovery.plan(previous);
+        Session retried = this.openSession(3, plan, previous.host, previous.port, previous.address,
+                recovery.transferIntent(), deadline);
+        this.print("LOOM_REAL_PLAYER JOIN_RETRY_CONNECT name=" + this.options.name() + " uuid=" + this.uuid
+                + " session=" + retried.id + " host=" + retried.host + " port=" + retried.port
+                + " retry=" + recovery.retry + " restore=" + recovery.restore + " replay=none");
+        this.performSession(retried, deadline);
     }
 
     private void awaitTransferResume(long deadline) throws Exception {
@@ -622,7 +681,7 @@ public final class LoomRealPlayerClient {
             }
             case "handleTransfer" -> this.requestTransfer(current, (ClientboundTransferPacket) args[0]);
             case "handleDisconnect" -> {
-                if (!this.isExpectedTransferDisconnect(current)) {
+                if (!this.isExpectedTransferDisconnect(current) && !this.markJoinFailure(current)) {
                     this.fail("server disconnected during PLAY: "
                             + ((ClientboundDisconnectPacket) args[0]).reason().getString(), null);
                 }
@@ -665,6 +724,16 @@ public final class LoomRealPlayerClient {
         return current.id == this.expectedTransferDisconnectSession;
     }
 
+    private boolean markJoinFailure(Session current) {
+        TransferOptions transfer = this.options.transfer();
+        if (this.session != current || current.id != 2 || current.playLogin.getCount() != 0L
+                || transfer == null || transfer.joinFailureRecovery() == null) {
+            return false;
+        }
+        current.joinFailed = true;
+        return true;
+    }
+
     private void checkBlockUpdate(Session current, ClientboundBlockUpdatePacket packet) {
         if (packet.getPos().equals(current.target)) {
             this.checkTargetState(current, packet.getBlockState().toString(), packet.getBlockState().is(Blocks.GOLD_BLOCK));
@@ -696,7 +765,11 @@ public final class LoomRealPlayerClient {
                 case "onDisconnect" -> {
                     DisconnectionDetails details = (DisconnectionDetails) args[0];
                     if (!this.disconnecting.get() && !this.isExpectedTransferDisconnect(current)) {
-                        this.fail("connection closed during " + protocol + ": " + details.reason().getString(), null);
+                        if (this.markJoinFailure(current)) {
+                            current.joinDisconnected.countDown();
+                        } else {
+                            this.fail("connection closed during " + protocol + ": " + details.reason().getString(), null);
+                        }
                     }
                     yield null;
                 }
@@ -747,8 +820,10 @@ public final class LoomRealPlayerClient {
         long effectiveDeadline = deadline == null ? System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds) : deadline;
         while (System.nanoTime() < effectiveDeadline) {
             this.throwIfFailed();
+            this.throwIfJoinFailed(current);
             if (latch.await(100L, TimeUnit.MILLISECONDS)) {
                 this.throwIfFailed();
+                this.throwIfJoinFailed(current);
                 return;
             }
         }
@@ -782,6 +857,12 @@ public final class LoomRealPlayerClient {
         Session current = this.session;
         if (this.failure.compareAndSet(null, error) && current != null && current.connection != null && !this.disconnecting.get()) {
             current.connection.disconnect(Component.literal("Loom real player protocol failure"));
+        }
+    }
+
+    private void throwIfJoinFailed(Session current) throws JoinFailureException {
+        if (current.joinFailed) {
+            throw new JoinFailureException();
         }
     }
 
@@ -825,7 +906,8 @@ public final class LoomRealPlayerClient {
                 throw new IllegalArgumentException("usage: host port name x y z placeX placeY placeZ"
                         + " [--place-after-transfer X Y Z] [--expect-transfer-pos X Y Z]"
                         + " [--transfer-timeout SECONDS] [--require-transfer]"
-                        + " [--pause-before-transfer] [--recovery-login]");
+                        + " [--pause-before-transfer] [--recovery-login]"
+                        + " [--join-failure-recovery transfer|login]");
             }
             String name = args[2];
             if (name.isEmpty() || name.length() > 16 || !name.chars().allMatch(c ->
@@ -859,6 +941,7 @@ public final class LoomRealPlayerClient {
             boolean requireTransfer = false;
             boolean pauseBeforeTransfer = false;
             boolean recoveryLogin = false;
+            JoinFailureRecovery joinFailureRecovery = null;
             int index = 9;
             while (index < args.length) {
                 String option = args[index++];
@@ -888,8 +971,17 @@ public final class LoomRealPlayerClient {
                     case "--require-transfer" -> requireTransfer = true;
                     case "--pause-before-transfer" -> pauseBeforeTransfer = true;
                     case "--recovery-login" -> recoveryLogin = true;
+                    case "--join-failure-recovery" -> {
+                        if (index >= args.length) {
+                            throw new IllegalArgumentException("--join-failure-recovery requires transfer or login");
+                        }
+                        joinFailureRecovery = JoinFailureRecovery.parse(args[index++]);
+                    }
                     default -> throw new IllegalArgumentException("unknown transfer option: " + option);
                 }
+            }
+            if (recoveryLogin && joinFailureRecovery != null) {
+                throw new IllegalArgumentException("--recovery-login and --join-failure-recovery are mutually exclusive");
             }
             if (!Double.isFinite(transferX) || !Double.isFinite(transferY) || !Double.isFinite(transferZ)
                     || timeoutSeconds <= 0L || timeoutSeconds > MAX_TRANSFER_TIMEOUT_SECONDS) {
@@ -897,15 +989,45 @@ public final class LoomRealPlayerClient {
                         + MAX_TRANSFER_TIMEOUT_SECONDS + " seconds");
             }
             return new TransferOptions(transferX, transferY, transferZ, placeX, placeY, placeZ,
-                    requireTransfer, timeoutSeconds, pauseBeforeTransfer, recoveryLogin);
+                    requireTransfer, timeoutSeconds, pauseBeforeTransfer, recoveryLogin, joinFailureRecovery);
         }
     }
 
     private record TransferOptions(double x, double y, double z, Integer placeX, Integer placeY, Integer placeZ,
                                    boolean requireTransfer, long timeoutSeconds, boolean pauseBeforeTransfer,
-                                   boolean recoveryLogin) {
+                                   boolean recoveryLogin, JoinFailureRecovery joinFailureRecovery) {
         boolean placeAfterTransfer() {
             return this.placeX != null;
+        }
+    }
+
+    private enum JoinFailureRecovery {
+        TRANSFER("transfer", "retained"),
+        LOGIN("login", "none");
+
+        private final String retry;
+        private final String restore;
+
+        JoinFailureRecovery(String retry, String restore) {
+            this.retry = retry;
+            this.restore = restore;
+        }
+
+        private boolean transferIntent() {
+            return this == TRANSFER;
+        }
+
+        private SessionPlan plan(Session previous) {
+            return this.transferIntent() ? previous.plan : SessionPlan.afterJoinFailureLogin(previous);
+        }
+
+        private static JoinFailureRecovery parse(String value) {
+            return switch (value) {
+                case "transfer" -> TRANSFER;
+                case "login" -> LOGIN;
+                default -> throw new IllegalArgumentException(
+                        "--join-failure-recovery requires transfer or login, got " + value);
+            };
         }
     }
 
@@ -927,12 +1049,20 @@ public final class LoomRealPlayerClient {
             double z = transfer.placeAfterTransfer() ? transfer.placeZ() - 0.5D : transfer.z();
             return new SessionPlan(x, transfer.y(), z, target, false);
         }
+
+        static SessionPlan afterJoinFailureLogin(Session previous) {
+            Vec3 position = previous.position.position();
+            return new SessionPlan(position.x, position.y, position.z, previous.target, false);
+        }
     }
 
     private record TransferRequest(String host, int port, InetSocketAddress address) {
     }
 
     private record StdinRequest(String line) {
+    }
+
+    private static final class JoinFailureException extends Exception {
     }
 
     private static final class Session {
@@ -945,12 +1075,14 @@ public final class LoomRealPlayerClient {
         private final CountDownLatch playLogin = new CountDownLatch(1);
         private final CountDownLatch initialTeleport = new CountDownLatch(1);
         private final CountDownLatch placed = new CountDownLatch(1);
+        private final CountDownLatch joinDisconnected = new CountDownLatch(1);
         private final Map<ResourceKey<? extends Registry<?>>, List<net.minecraft.core.RegistrySynchronization.PackedRegistryEntry>> registryEntries = new HashMap<>();
         private final Map<ResourceKey<? extends Registry<?>>, TagNetworkSerialization.NetworkPayload> registryTags = new HashMap<>();
         private volatile PositionMoveRotation position = new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0.0F, 0.0F);
         private volatile RegistryAccess registryAccess;
         private volatile GameType gameType;
         private volatile String lastTargetState = "no block update received";
+        private volatile boolean joinFailed;
         private Connection connection;
         private ClientLoginPacketListener loginListener;
         private ClientConfigurationPacketListener configurationListener;
