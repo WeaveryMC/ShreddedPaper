@@ -313,6 +313,9 @@ public final class LoomRealPlayerClient {
         while (true) {
             this.throwIfFailed();
             Session current = this.session;
+            if (!current.connection.isConnected()) {
+                current.connection.handleDisconnection();
+            }
             if (current.joinFailed) {
                 this.awaitJoinRetry(current, requiredDeadline);
                 continue;
@@ -382,6 +385,9 @@ public final class LoomRealPlayerClient {
     private void awaitJoinRetry(Session previous, long deadline) throws Exception {
         JoinFailureRecovery recovery = this.joinFailureRecovery(previous);
         while (!previous.joinDisconnected.await(100L, TimeUnit.MILLISECONDS)) {
+            if (!previous.connection.isConnected()) {
+                previous.connection.handleDisconnection();
+            }
             this.throwIfFailed();
             Object event = this.events.poll();
             if (event instanceof StdinRequest request && request.line().equals("abort-join")) {
@@ -846,6 +852,9 @@ public final class LoomRealPlayerClient {
     private void await(Session current, CountDownLatch latch, Long deadline, long timeoutSeconds, String action) throws Exception {
         long effectiveDeadline = deadline == null ? System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds) : deadline;
         while (System.nanoTime() < effectiveDeadline) {
+            if (!current.connection.isConnected()) {
+                current.connection.handleDisconnection();
+            }
             this.throwIfFailed();
             this.throwIfJoinFailed(current);
             Object event = this.events.poll();

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from types import SimpleNamespace
@@ -1681,6 +1682,25 @@ class RpcFaultWindowContractTest(unittest.TestCase):
         self.assertEqual(record.fields["operation"], "commit")
         with self.assertRaises(MIGRATION.MigrationError):
             RUNNER.parse_fault_server_event("A", line.replace("see the server log", "unexpected"))
+
+    def test_fault_client_session_does_not_reread_previous_session(self):
+        client = RUNNER.GAMEPLAY.ClientProcess.__new__(RUNNER.GAMEPLAY.ClientProcess)
+        client._lines = [
+            "LOOM_REAL_PLAYER RECONNECTED name=LoomMigrateA uuid=" + PLAYER_UUID + " session=2\n",
+            "LOOM_REAL_PLAYER RECONNECTED name=LoomMigrateA uuid=" + PLAYER_UUID + " session=3\n",
+        ]
+        client._next_line = 0
+        client._eof = True
+        client._condition = threading.Condition()
+        client.process = SimpleNamespace(poll=lambda: 0)
+        client.name = "cursor"
+        client.log = Path("client.log")
+        events = []
+        record = RUNNER.wait_fault_client_session(
+            client, RUNNER.RECONNECTED_TOKEN, "client_reconnected", 3, 1, events)
+        self.assertEqual(record.fields["session"], "3")
+        self.assertEqual([event.fields["session"] for event in events], ["2", "3"])
+        self.assertEqual(client._next_line, 2)
 
     def test_proxy_ready_and_injection_are_strict(self):
         self.assertEqual(RUNNER.parse_fault_proxy_ready("LOOM_FAULT_PROXY_READY port=43210"),

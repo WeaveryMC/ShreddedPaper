@@ -117,6 +117,33 @@ final class LoomRealPlayerClientTest {
     }
 
     @Test
+    void closedConnectionIsHandledEvenWithoutConnectionTick() throws Exception {
+        Object options = parse("--join-failure-recovery", "transfer");
+        LoomRealPlayerClient client = client(options);
+        Object failedTarget = session(options, 2);
+        setField(client, "session", failedTarget);
+        ((CountDownLatch) field(failedTarget, "playLogin")).countDown();
+        call(client, "initializeNetworkConfiguration", new Class<?>[0]);
+        if (io.papermc.paper.configuration.GlobalConfiguration.get().misc == null) {
+            io.papermc.paper.configuration.GlobalConfiguration.get().misc =
+                    io.papermc.paper.configuration.GlobalConfiguration.get().new Misc();
+        }
+        net.minecraft.network.Connection connection = org.mockito.Mockito.mock(net.minecraft.network.Connection.class);
+        setField(failedTarget, "connection", connection);
+        org.mockito.Mockito.when(connection.isConnected()).thenReturn(false);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            setField(failedTarget, "joinFailed", true);
+            return null;
+        }).when(connection).handleDisconnection();
+
+        Exception failure = assertThrows(Exception.class, () -> call(client, "await",
+                new Class<?>[]{SESSION, CountDownLatch.class, Long.class, long.class, String.class},
+                failedTarget, new CountDownLatch(1), null, 1L, "test disconnect"));
+        assertEquals("JoinFailureException", failure.getClass().getSimpleName());
+        org.mockito.Mockito.verify(connection).handleDisconnection();
+    }
+
+    @Test
     void rejectsAmbiguousOrUnknownRecoveryControls() {
         assertThrows(IllegalArgumentException.class, () -> parse("--join-failure-recovery", "other"));
         assertThrows(IllegalArgumentException.class, () -> parse("--join-failure-recovery"));
