@@ -118,8 +118,17 @@ class EvidenceTest(unittest.TestCase):
             path.write_text("LOOM_EVIDENCE_JSON:" + encoded + "LOOM_EVIDENCE_JSON:" + encoded)
             with self.assertRaises(RENDER.EvidenceError):
                 RENDER.read_input(path)
-            path.write_text("PASS\nLOOM_EVIDENCE_JSON:" + encoded)
+            path.write_text("PASS: real multi-machine control preflight\nLOOM_EVIDENCE_JSON:" + encoded)
             self.assertEqual(RENDER.read_input(path), summary)
+            path.write_text("FAIL: old result\nLOOM_EVIDENCE_JSON:" + encoded)
+            with self.assertRaises(RENDER.EvidenceError):
+                RENDER.read_input(path)
+            path.write_text("LOOM_EVIDENCE_JSON:" + encoded + "\nFAIL: later failure")
+            with self.assertRaises(RENDER.EvidenceError):
+                RENDER.read_input(path)
+            path.write_text("plain text without a status\nLOOM_EVIDENCE_JSON:" + encoded)
+            with self.assertRaises(RENDER.EvidenceError):
+                RENDER.read_input(path)
     def test_secret_values_and_secret_fields_are_rejected(self):
         summary = control_summary()
         with mock.patch.dict(os.environ, {"VPS_SSHPASS": "dummy-test-secret"}):

@@ -7,9 +7,9 @@ Loom control binaries and identities, starts the coordinator and both sidecars,
 and by default exercises RegionControlProbe acquire/renew/release. That probe
 is a control utility, not a Minecraft JVM or real client.
 
-Sidecar gRPC listeners remain on remote loopback. For the lease probe, an
-operator-provided SSH local forward exposes each listener on local loopback.
-With --control-mode ssh, the coordinator likewise stays on VPS loopback and
+Sidecar gRPC listeners remain on remote loopback. Real lease probes run with a
+disposable Java classpath on each node's own loopback; no forwarded gRPC channel
+is needed. With --control-mode ssh, the coordinator likewise stays on VPS loopback and
 each node uses its outbound SSH control relay. These fixed relays are not NAT
 traversal, host failover, shared world storage, or an automatic HA layer.
 

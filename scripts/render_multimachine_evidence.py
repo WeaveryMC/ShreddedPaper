@@ -46,7 +46,14 @@ def read_input(path):
         return parse_json(text)
     records = [line.removeprefix("LOOM_EVIDENCE_JSON:").strip() for line in text.splitlines() if line.startswith("LOOM_EVIDENCE_JSON:")]
     require(len(records) == 1, "a PASS log needs exactly one LOOM_EVIDENCE_JSON line")
-    return parse_json(records[0])
+    summary = parse_json(records[0])
+    lines = [line for line in text.rstrip().splitlines() if line.strip()]
+    require(lines and lines[-1].startswith("LOOM_EVIDENCE_JSON:"), "the JSON evidence must be the last non-empty log line")
+    require(lines[-1].removeprefix("LOOM_EVIDENCE_JSON:").strip() == records[0], "the final JSON record is not the input evidence")
+    expected_prefix = "PASS:" if summary.get("status") == "PASS" else "FAIL:"
+    require(any(line.startswith(expected_prefix) for line in lines[:-1]),
+            f"log status does not match evidence status {summary.get('status')!r}")
+    return summary
 
 def reject_secrets(value):
     if isinstance(value, dict):
