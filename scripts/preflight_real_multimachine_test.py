@@ -109,6 +109,33 @@ class ProbeContractTest(unittest.TestCase):
         with self.assertRaises(RUNNER.MigrationError):
             PREFLIGHT.build_sidecar_probe_forward_argv(Host(), 46000, "0.0.0.0:50051")
 
+    def test_remote_probe_uses_node_loopback_and_disposable_classpath(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe_lib = root / "probe-lib"
+            probe_lib.mkdir()
+            (probe_lib / "loom-region-client-0.1.0-SNAPSHOT.jar").write_bytes(b"probe")
+            args = SimpleNamespace(node_java="/usr/bin/java", probe_lib=probe_lib)
+            state = PREFLIGHT.new_cleanup_state()
+            host = SimpleNamespace(root="/home/user/loom-multimachine.AbC123", pushed=[])
+            process = SimpleNamespace(
+                label="lease-probe-node-a", remote_pid="/tmp/probe.pid", stopped=False,
+                console=SimpleNamespace(text=lambda: receipt_text()))
+            process.stop = lambda: setattr(process, "stopped", True)
+            host.push_tree = lambda local, remote: host.pushed.append((local, remote))
+            host.launch_process = lambda *args: process
+            state["hosts"] = {"node-a": host}
+            with ExitStack() as stack:
+                state["stack"] = stack
+                with mock.patch.object(RUNNER, "read_remote_startup", return_value=receipt()), \
+                        mock.patch.object(RUNNER, "wait_remote_pid_gone", return_value=True):
+                    result = PREFLIGHT.run_lease_probe(args, root, "node-a", "127.0.0.1:45000", state)
+            self.assertEqual(result["status"], "PASS")
+            self.assertTrue(process.stopped)
+            self.assertEqual(host.pushed[0][1], "/home/user/loom-multimachine.AbC123/probe-lib")
+            self.assertIn("probe-lib/*", PREFLIGHT.remote_lease_probe_script(args, host, "node-a", "127.0.0.1:45000"))
+            self.assertNotIn("mvn", PREFLIGHT.remote_lease_probe_script(args, host, "node-a", "127.0.0.1:45000"))
+
     def test_single_failed_probe_is_not_retried_or_reported_as_pass(self):
         instances = []
 
@@ -279,7 +306,7 @@ class FakeHost:
 
     @staticmethod
     def assert_control_files(files):
-        if any(name.endswith(".jar") for name in files):
+        if any(name == "paperclip.jar" for name in files):
             raise AssertionError("game artifact entered control preflight")
 
     def launch_process(self, label, script, remote_log, remote_pid, remote_fifo, local_log):
@@ -333,7 +360,7 @@ class OrchestrationTest(unittest.TestCase):
             keys[name] = path
         return keys, []
 
-    def execute(self, skip, probe_side_effect=None):
+    def execute(self, skip, probe_side_effect=None, node_java=None):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             binary_dir = base / "provided-bin"
@@ -345,6 +372,8 @@ class OrchestrationTest(unittest.TestCase):
             root = base / "work"
             root.mkdir()
             args = self.args(base, binary_dir, skip)
+            args.node_java = node_java
+            args.probe_lib = base if node_java is not None else None
             summary = PREFLIGHT.new_summary(args)
             state = PREFLIGHT.new_cleanup_state()
             self.last_summary = summary
@@ -409,6 +438,18 @@ class OrchestrationTest(unittest.TestCase):
         self.assertEqual(summary["lease_probe"]["nodes"]["node-b"]["probe_reported_epoch"], 7)
         self.assertEqual(len(FakeLocalForward.instances), 2)
         self.assertTrue(all(item.closed for item in FakeLocalForward.instances))
+        self.assertTrue(all(PREFLIGHT.finalize_cleanup(summary, state).values()))
+
+    def test_real_probe_uses_named_remote_hosts(self):
+        calls = []
+        def probe(args, root, node, target, state):
+            calls.append(node)
+            return PREFLIGHT.node_probe_result(node, receipt(node))
+        summary, state = self.execute(skip=False, probe_side_effect=probe, node_java="/usr/bin/java")
+        self.assertEqual(summary["stage"], "control-lease-probe")
+        self.assertEqual(calls, ["node-a", "node-b"])
+        self.assertEqual(set(state["hosts"]), {"node-a", "node-b"})
+        self.assertEqual(FakeLocalForward.instances, [])
         self.assertTrue(all(PREFLIGHT.finalize_cleanup(summary, state).values()))
 
     def test_partial_probe_never_advances_or_skips_cleanup(self):

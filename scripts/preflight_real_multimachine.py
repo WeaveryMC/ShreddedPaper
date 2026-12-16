@@ -29,6 +29,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -202,6 +203,19 @@ def lease_probe_command(args, target, node):
     ]
 
 
+def remote_lease_probe_script(args, host, node, target):
+    """Run the real Java probe on the node that owns the loopback sidecar."""
+    RUNNER.validate_loopback_address(target, "remote lease probe target")
+    require(node in NODES, f"unknown lease probe node: {node}")
+    classpath = shlex.quote(f"{host.root}/probe-lib/*")
+    command = (f"{shlex.quote(args.node_java)} -cp {classpath} "
+               f"mc.weavery.loom.region.RegionControlProbe {shlex.quote(target)} "
+               f"{shlex.quote(node)} integration_preflight_{shlex.quote(node)} 1")
+    inner = (f"echo $$ > {shlex.quote(host.root + '/logs/lease-probe-' + node + '.pid')}\n"
+             f"exec {command} > {shlex.quote(host.root + '/logs/lease-probe-' + node + '.log')} 2>&1")
+    return RUNNER._setsid_wrapper(inner)
+
+
 def parse_lease_probe_record(text, node):
     """Require the real probe receipt; exit zero alone is insufficient."""
     records = []
@@ -249,6 +263,8 @@ def node_probe_result(node, record):
 
 
 def run_lease_probe(args, root, node, target, state):
+    if getattr(args, "node_java", None) is not None:
+        return run_remote_lease_probe(args, root, state["hosts"][node], node, target, state)
     """Run one bounded control probe and always reap its exact local PGID."""
     command = lease_probe_command(args, target, node)
     label = f"lease-probe-{node}"
@@ -273,6 +289,31 @@ def run_lease_probe(args, root, node, target, state):
             f"{node}: acquire/renew/release probe exited {code}: "
             + safe_error(GAMEPLAY.tail(text, 80)))
     return node_probe_result(node, parse_lease_probe_record(text, node))
+
+
+def run_remote_lease_probe(args, root, host, node, target, state):
+    """Use a disposable Java classpath on the remote node, never a forwarded gRPC channel."""
+    stage = root / "staging" / f"probe-lib-{node}"
+    shutil.copytree(args.probe_lib, stage)
+    host.push_tree(stage, f"{host.root}/probe-lib")
+    process = host.launch_process(
+        f"lease-probe-{node}", remote_lease_probe_script(args, host, node, target),
+        f"{host.root}/logs/lease-probe-{node}.log",
+        f"{host.root}/logs/lease-probe-{node}.pid", None,
+        root / "logs" / f"lease-probe-{node}.log")
+    register_remote_process(state["stack"], process, state)
+    try:
+        RUNNER.read_remote_startup(process.console, LEASE_PROBE_TIMEOUT)
+        text = process.console.text()
+        require(RUNNER.wait_remote_pid_gone(host, process.remote_pid, LEASE_PROBE_TIMEOUT),
+                f"{node}: remote lease probe did not exit")
+        result = node_probe_result(node, parse_lease_probe_record(text, node))
+    except BaseException:
+        process.stop()
+        raise
+    process.stop()
+    return result
+
 
 
 def _copy_executable(source, destination):
@@ -313,6 +354,7 @@ def run(args, root, summary, state):
     hosts = (vps, node_a, node_b)
 
     with ExitStack() as stack:
+        state["stack"] = stack
         for host in hosts:
             register_root(stack, host, state)
             host.create_one_time_root()
@@ -416,17 +458,21 @@ def run(args, root, summary, state):
             print("preflight stage=lease_probe status=not_run reason=user-skip", flush=True)
             return
 
-        local_ports = GAMEPLAY.discover_free_tcp_ports(2)
-        probe_targets = {}
-        for host, node, local_port in zip((node_a, node_b), NODES, local_ports):
-            forward = RUNNER.LocalForward(
-                f"lease-probe-forward-{node}",
-                build_sidecar_probe_forward_argv(
-                    host, local_port, summary["sidecar_grpc"][node]),
-                root / "logs" / f"lease-probe-forward-{node}.log")
-            register_local_forward(stack, forward, state)
-            RUNNER.wait_local_forward(local_port)
-            probe_targets[node] = f"127.0.0.1:{local_port}"
+        state["hosts"] = {"node-a": node_a, "node-b": node_b}
+        if getattr(args, "node_java", None) is not None:
+            probe_targets = {node: summary["sidecar_grpc"][node] for node in NODES}
+        else:
+            local_ports = GAMEPLAY.discover_free_tcp_ports(2)
+            probe_targets = {}
+            for host, node, local_port in zip((node_a, node_b), NODES, local_ports):
+                forward = RUNNER.LocalForward(
+                    f"lease-probe-forward-{node}",
+                    build_sidecar_probe_forward_argv(
+                        host, local_port, summary["sidecar_grpc"][node]),
+                    root / "logs" / f"lease-probe-forward-{node}.log")
+                register_local_forward(stack, forward, state)
+                RUNNER.wait_local_forward(local_port)
+                probe_targets[node] = f"127.0.0.1:{local_port}"
 
         observations = {}
         for node in NODES:
@@ -461,6 +507,10 @@ def build_parser():
                         default=SCRIPT_DIR.parent / "loom-control-protocol")
     parser.add_argument("--binary-dir", type=lambda value: Path(value).resolve(),
                         help="reuse three control binaries instead of building")
+    parser.add_argument("--node-java",
+                        help="remote JDK Java executable for the node-local lease probe")
+    parser.add_argument("--probe-lib", type=lambda value: Path(value).resolve(),
+                        help="disposable directory containing the RegionControlProbe classpath")
     parser.add_argument("--binary-hash", action="append", default=[],
                         help="pin every reused binary with NAME=SHA256; repeat for all three")
     parser.add_argument("--control-port", type=int, default=0)
@@ -498,9 +548,12 @@ def validate_args(args, parser):
     if args.binary_dir is None and shutil.which("go") is None:
         parser.error("go is required on this host when --binary-dir is absent")
     if not args.skip_lease_probe:
-        require((args.loom / "java" / "region-client" / "pom.xml").is_file(),
-                "the RegionControlProbe Maven project is required unless --skip-lease-probe")
-        GAMEPLAY.maven_prefix()
+        require(args.node_java is not None, "--node-java is required for the node-local lease probe")
+        RUNNER.validate_absolute_remote_path(args.node_java, "remote lease probe Java")
+        require(args.probe_lib is not None and args.probe_lib.is_dir(),
+                "--probe-lib must contain the disposable RegionControlProbe classpath")
+        require((args.probe_lib / "loom-region-client-0.1.0-SNAPSHOT.jar").is_file(),
+                "--probe-lib is missing loom-region-client-0.1.0-SNAPSHOT.jar")
 
 
 def write_summary(path, summary):
