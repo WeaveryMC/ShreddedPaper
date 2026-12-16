@@ -383,6 +383,12 @@ public final class LoomRealPlayerClient {
         JoinFailureRecovery recovery = this.joinFailureRecovery(previous);
         while (!previous.joinDisconnected.await(100L, TimeUnit.MILLISECONDS)) {
             this.throwIfFailed();
+            Object event = this.events.poll();
+            if (event instanceof StdinRequest request && request.line().equals("abort-join")) {
+                this.abortFailedJoin(previous);
+            } else if (event != null) {
+                this.events.offer(event);
+            }
             if (System.nanoTime() >= deadline) {
                 throw new IOException("timed out waiting for failed target connection to close");
             }
