@@ -1650,6 +1650,31 @@ class RpcFaultWindowContractTest(unittest.TestCase):
                     with self.assertRaises(MIGRATION.MigrationError):
                         RUNNER.validate_fault_event_sequence(spec, records)
 
+    def test_expected_failure_offset_advances_before_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "server-a.log"
+            path.write_text("LOOM_PLAYER_MIGRATION_FAILED operation=commit error=injected\n")
+            class Child:
+                log = path
+                def sync(self):
+                    pass
+                def lines(self, _seconds, offset):
+                    for line in self.log.read_bytes()[offset:].splitlines(keepends=True):
+                        yield line.decode()
+            child = Child()
+            events = []
+            RUNNER.remote_event(child, "A", MIGRATION.parse_server_event,
+                                "migration_failed", 1, 0, events)
+            retry_offset = RUNNER.remote_offset(child)
+            with path.open("a") as stream:
+                stream.write("LOOM_PLAYER_MIGRATION_COMMITTED player=" + PLAYER_UUID
+                             + " transferId=" + TRANSFER_ID + " epoch=2\n")
+            committed = RUNNER.remote_event(child, "A", MIGRATION.parse_server_event,
+                                            "migration_committed", 1, retry_offset, events)
+            self.assertEqual(committed.kind, "migration_committed")
+            self.assertEqual([record.kind for record in events],
+                             ["migration_failed", "migration_committed"])
+
     def test_proxy_ready_and_injection_are_strict(self):
         self.assertEqual(RUNNER.parse_fault_proxy_ready("LOOM_FAULT_PROXY_READY port=43210"),
                          "127.0.0.1:43210")

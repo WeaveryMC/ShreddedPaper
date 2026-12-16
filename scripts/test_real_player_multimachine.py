@@ -2698,6 +2698,8 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
                               GAMEPLAY.SERVER_READY_TIMEOUT, a_release_offset, events)
         require(failed.fields.get("operation") == "commit",
                 "the injected Mark failure did not fail the source commit")
+        # Do not re-read the expected failure while waiting for the retry's success.
+        a_release_offset = remote_offset(server_a)
         fault_before = capture_fault_authority(
             node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
         print(f"A console exact retry: {commit}", flush=True)
