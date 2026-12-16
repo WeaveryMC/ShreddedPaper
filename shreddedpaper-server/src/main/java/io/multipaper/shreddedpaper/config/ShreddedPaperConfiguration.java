@@ -62,6 +62,7 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public String sidecarAddress = "127.0.0.1:50051";
         public int leaseDurationMillis = 10000;
         public int renewalIntervalMillis = 2000;
+        public int renewalMarginMillis = 2000;
         public int tickSafetyMarginMillis = 250;
         public int acquisitionTimeoutMillis = 10000;
         public int rpcTimeoutMillis = 2000;
