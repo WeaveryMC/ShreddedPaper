@@ -139,7 +139,11 @@ RECOVERY_ADMITTED_TOKEN = "LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED"
 SSH_CONNECT_TIMEOUT = 20
 SSH_COMMAND_TIMEOUT = 180
 SSH_QUICK_TIMEOUT = 60
-SSH_MAX_ATTEMPTS = 4
+SSH_MAX_ATTEMPTS = 6
+
+
+def ssh_retry_delay(attempt):
+    return min(attempt, 2)
 TRANSIENT_SSH_RE = re.compile(
     r"banner exchange|connection timed out|connection refused|connection reset|"
     r"broken pipe|connection closed|no route to host|kex_exchange_identification|"
@@ -214,6 +218,159 @@ def parse_recovery_event(line, expectation=None):
                 "recovery checksum does not match the sealed snapshot")
     return MIGRATION.event("recovery_admitted", "B", fields, line)
 
+
+# ------------------------------------------------ synthetic failure evidence
+
+# Pure-local contract oracle only: these witnesses are not production log tokens
+# or a fault-injection mode. Sequences end at the tested retry barrier. A second
+# pre-ACTIVE TRANSFER restore is legal; a post-ACTIVE restore is forbidden.
+SYNTHETIC_FAILURE_FORBIDDEN = (
+    "source_fallback", "source_acquire", "client_process_restarted", "process_crashed",
+)
+SYNTHETIC_CLEANUP_ASSERTIONS = {
+    "client_reaped": True, "remote_process_groups_stopped": True,
+    "remote_roots_removed": True,
+}
+SYNTHETIC_TRANSFER_FAILURE_MATRIX = (
+    {
+        "name": "mark-before-persistence", "rpc": "MarkTransferSent",
+        "actor": SOURCE_NODE, "persistence": "before",
+        "expected": (
+            "A:transfer_packet", "control:mark_failed", "A:commit_retried",
+            "control:mark_confirmed", "A:migration_committed", "A:migration_transfer_sent"),
+        "forbidden": SYNTHETIC_FAILURE_FORBIDDEN + (
+            "mark_response_lost", "snapshot_restore_retry", "migration_admit_failed"),
+        "after_failure": {
+            "state": "COMMITTED", "owner": TARGET_NODE, "transfer_sent": False,
+            "snapshot": "retained", "restore_required": True, "login_recovery": "denied",
+            "source_player_quiesced": True, "source_region_quiesced": True,
+            "source_saves_skipped": True, "source_acquires": 0},
+        "after_retry": {
+            "state": "COMMITTED", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "retained", "restore_required": True, "login_recovery": "snapshot",
+            "source_player_quiesced": True, "source_region_quiesced": False,
+            "source_saves_skipped": True, "source_acquires": 0},
+        "cleanup_assertions": dict(SYNTHETIC_CLEANUP_ASSERTIONS),
+    },
+    {
+        "name": "mark-after-persistence-response-loss", "rpc": "MarkTransferSent",
+        "actor": SOURCE_NODE, "persistence": "after-response-loss",
+        "expected": (
+            "A:transfer_packet", "control:mark_response_lost", "A:commit_retried",
+            "control:authority_query", "A:migration_committed", "A:migration_transfer_sent"),
+        "forbidden": SYNTHETIC_FAILURE_FORBIDDEN + (
+            "mark_confirmed", "snapshot_restore_retry", "migration_admit_failed"),
+        "after_failure": {
+            "state": "COMMITTED", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "retained", "restore_required": True, "login_recovery": "snapshot",
+            "source_player_quiesced": True, "source_region_quiesced": True,
+            "source_saves_skipped": True, "source_acquires": 0},
+        "after_retry": {
+            "state": "COMMITTED", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "retained", "restore_required": True, "login_recovery": "snapshot",
+            "source_player_quiesced": True, "source_region_quiesced": False,
+            "source_saves_skipped": True, "source_acquires": 0},
+        "cleanup_assertions": dict(SYNTHETIC_CLEANUP_ASSERTIONS),
+    },
+    {
+        "name": "join-before-persistence", "rpc": "JoinComplete",
+        "actor": TARGET_NODE, "persistence": "before",
+        "expected": (
+            "control:prepare_transfer", "B:snapshot_restore_initial",
+            "control:join_failed", "B:migration_admit_failed", "B:target_disconnected",
+            "control:prepare_transfer_retry", "B:snapshot_restore_retry"),
+        "forbidden": SYNTHETIC_FAILURE_FORBIDDEN + (
+            "join_response_lost", "join_retried", "prepare_login",
+            "migration_admitted", "recovery_admitted"),
+        "after_failure": {
+            "state": "COMMITTED", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "retained", "restore_required": True, "login_recovery": "snapshot",
+            "source_acquires": 0},
+        "after_retry": {
+            "state": "COMMITTED", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "retained", "restore_required": True, "login_recovery": "snapshot",
+            "source_acquires": 0, "retained_snapshot_restored": True},
+        "cleanup_assertions": dict(
+            SYNTHETIC_CLEANUP_ASSERTIONS, pending_joins_cleared=True),
+    },
+    {
+        "name": "join-after-persistence-response-loss", "rpc": "JoinComplete",
+        "actor": TARGET_NODE, "persistence": "after-response-loss",
+        "expected": (
+            "control:prepare_transfer", "B:snapshot_restore_initial",
+            "control:join_response_lost", "B:migration_admit_failed", "B:target_disconnected",
+            "control:prepare_login", "control:join_retried", "B:migration_admitted"),
+        "forbidden": SYNTHETIC_FAILURE_FORBIDDEN + (
+            "join_failed", "prepare_transfer_retry", "snapshot_restore_retry",
+            "recovery_admitted"),
+        "after_failure": {
+            "state": "ACTIVE", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "deleted", "restore_required": False, "login_recovery": "not_required",
+            "source_acquires": 0},
+        "after_retry": {
+            "state": "ACTIVE", "owner": TARGET_NODE, "transfer_sent": True,
+            "snapshot": "deleted", "restore_required": False, "login_recovery": "not_required",
+            "source_acquires": 0, "live_files_preserved": True},
+        "cleanup_assertions": dict(
+            SYNTHETIC_CLEANUP_ASSERTIONS, pending_joins_cleared=True),
+    },
+)
+
+
+def validate_synthetic_failure_window(name, evidence):
+    """Check synthetic RPC evidence; never claim injection, crash, or real cleanup."""
+    cases = [item for item in SYNTHETIC_TRANSFER_FAILURE_MATRIX if item["name"] == name]
+    require(len(cases) == 1, f"unknown synthetic failure window: {name!r}")
+    case = cases[0]
+    require(isinstance(evidence, dict), f"{name}: evidence must be a mapping")
+    require(evidence.get("process_crash") is False,
+            f"{name}: process crashes are outside this synthetic oracle")
+    identities = []
+    fields = {"actor", "player", "transferId", "epoch", "checksum"}
+    for label in ("recorded", "initial", "retry"):
+        identity = evidence.get(label)
+        require(isinstance(identity, dict) and set(identity) == fields,
+                f"{name}: {label} identity has wrong fields")
+        require(identity["actor"] == case["actor"], f"{name}: {label} has wrong actor")
+        player = MIGRATION.canonical_uuid(identity["player"], f"{name} {label} player")
+        require(player == identity["player"], f"{name}: {label} player is not canonical")
+        MIGRATION.require_transfer_id(identity["transferId"], f"{name} {label} transferId")
+        epoch = MIGRATION.require_int(identity["epoch"], f"{name} {label} epoch")
+        require(epoch == MIGRATION.EXPECTED_SESSION_EPOCH, f"{name}: {label} wrong epoch")
+        MIGRATION.require_checksum(identity["checksum"], f"{name} {label} checksum")
+        identities.append(identity)
+    require(identities[0] == identities[1] == identities[2],
+            f"{name}: every attempt must use the recorded exact identity")
+
+    records = evidence.get("events")
+    require(isinstance(records, (list, tuple)), f"{name}: events must be a sequence")
+    require(all(isinstance(getattr(record, "kind", None), str)
+                and isinstance(getattr(record, "side", None), str) for record in records),
+            f"{name}: every event needs a kind and side")
+    actual = [f"{record.side}:{record.kind}" for record in records]
+    positions = []
+    for expected in case["expected"]:
+        kind = expected.split(":", 1)[1]
+        matches = [index for index, record in enumerate(records) if record.kind == kind]
+        require(len(matches) == 1, f"{name}: expected one {kind}, got {len(matches)}")
+        index = matches[0]
+        require(actual[index] == expected, f"{name}: {kind} has wrong side")
+        positions.append(index)
+    require(positions == sorted(positions), f"{name}: events are out of order")
+    for kind in case["forbidden"]:
+        require(all(record.kind != kind for record in records),
+                f"{name}: forbidden event {kind}")
+    for phase in ("after_failure", "after_retry", "cleanup_assertions"):
+        expected = case[phase]
+        observed = evidence.get(phase)
+        require(isinstance(observed, dict), f"{name}: {phase} must be a mapping")
+        for key, wanted in expected.items():
+            require(key in observed and type(observed[key]) is type(wanted)
+                    and observed[key] == wanted,
+                    f"{name}: {phase}.{key} expected {wanted!r}, got {observed.get(key)!r}")
+    return {"failure_window": name, "rpc": case["rpc"], "persistence": case["persistence"],
+            "validation_scope": "synthetic-contract-only", "process_crash_validated": False,
+            "real_cleanup_proven": False}
 
 # -------------------------------------------------------------- validation
 
@@ -494,13 +651,13 @@ class SshHost:
                         + first_line) from exception
                 print(f"{self.label}: SSH connection attempt timed out; retrying "
                       f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-                time.sleep(attempt)
+                time.sleep(ssh_retry_delay(attempt))
                 continue
             if not is_transient_ssh_failure(completed) or attempt == SSH_MAX_ATTEMPTS:
                 return completed
             print(f"{self.label}: transient SSH transport failure; retrying "
                   f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-            time.sleep(attempt)
+            time.sleep(ssh_retry_delay(attempt))
 
     def create_one_time_root(self):
         home = self.text('printf %s "$HOME"', timeout=SSH_QUICK_TIMEOUT)
@@ -559,7 +716,7 @@ class SshHost:
                     raise
                 print(f"{self.label}: transient tar transport failure; retrying "
                       f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-                time.sleep(attempt)
+                time.sleep(ssh_retry_delay(attempt))
 
     def _push_tree_once(self, local_directory, remote_directory):
         validate_remote_child(self.root, remote_directory)
@@ -806,7 +963,7 @@ def upload_secret(host, secret, remote_path):
                     raise MigrationError(f"{host.label}: secret upload timed out") from exception
                 print(f"{host.label}: secret upload timed out; retrying "
                       f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-                time.sleep(attempt)
+                time.sleep(ssh_retry_delay(attempt))
                 continue
         finally:
             if process.poll() is None:
