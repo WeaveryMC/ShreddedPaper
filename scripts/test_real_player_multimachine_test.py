@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import tempfile
 import unittest
 from unittest import mock
 from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLAYER = "LoomMigrateA"
@@ -1588,6 +1589,260 @@ class RunnerCliAndEvidenceTest(unittest.TestCase):
                     RUNNER.main([])
             self.assertFalse(destination.exists())
             run.assert_not_called()
+
+
+class RpcFaultWindowContractTest(unittest.TestCase):
+    def event(self, spec, kind, session=None):
+        fields = {}
+        if session is not None:
+            fields["session"] = str(session)
+        if kind == "fault_proxy_injected":
+            fields.update(rpc=spec["rpc"], mode=spec["mode"], count="1")
+        elif kind == "migration_failed":
+            fields["operation"] = "commit"
+        elif kind in ("join_retry_wait", "join_retry_connect"):
+            fields.update(retry=spec["retry"], restore=spec["restore"], replay="none")
+        elif kind == "transfer_connect":
+            fields["intent"] = "transfer"
+        elif kind == "login_connect":
+            fields["intent"] = "login"
+        return MIGRATION.event(kind, spec["side"], fields)
+
+    def events(self, spec):
+        records = [self.event(spec, kind, session)
+                   for kind, session in RUNNER.fault_event_sequence(spec)]
+        for index, record in enumerate(records, 1):
+            record.order = index
+        return records
+
+    def test_four_real_sequences_and_full_logs(self):
+        self.assertEqual(set(RUNNER.RPC_FAULT_WINDOWS), {
+            "mark-before-persistence", "mark-after-response-loss",
+            "join-before-persistence", "join-after-response-loss"})
+        for name in RUNNER.RPC_FAULT_WINDOWS:
+            with self.subTest(window=name):
+                spec = RUNNER.fault_window_spec(name)
+                records = self.events(spec)
+                RUNNER.validate_fault_event_sequence(spec, records)
+                RUNNER.validate_fault_full_logs(spec, records, [], [])
+
+    def test_missing_duplicate_reordered_and_wrong_intent_are_rejected(self):
+        for name in RUNNER.RPC_FAULT_WINDOWS:
+            spec = RUNNER.fault_window_spec(name)
+            with self.subTest(window=name, mutation="missing"):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_fault_event_sequence(spec, self.events(spec)[1:])
+            with self.subTest(window=name, mutation="duplicate"):
+                records = self.events(spec)
+                records.append(records[0])
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_fault_event_sequence(spec, records)
+            with self.subTest(window=name, mutation="reordered"):
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_fault_event_sequence(spec, list(reversed(self.events(spec))))
+            if spec["retry"] is not None:
+                with self.subTest(window=name, mutation="intent"):
+                    records = self.events(spec)
+                    retry = next(record for record in records
+                                 if record.kind in ("transfer_connect", "login_connect")
+                                 and record.fields.get("session") == "3")
+                    retry.fields["intent"] = "login" if spec["retry"] == "transfer" else "transfer"
+                    with self.assertRaises(MIGRATION.MigrationError):
+                        RUNNER.validate_fault_event_sequence(spec, records)
+
+    def test_proxy_ready_and_injection_are_strict(self):
+        self.assertEqual(RUNNER.parse_fault_proxy_ready("LOOM_FAULT_PROXY_READY port=43210"),
+                         "127.0.0.1:43210")
+        for bad in ("LOOM_FAULT_PROXY_READY port=0", "LOOM_FAULT_PROXY_READY port=1 port=2",
+                    "LOOM_FAULT_PROXY_READY port=123 extra=x", "prefix LOOM_FAULT_PROXY_READY port=123"):
+            with self.subTest(bad=bad), self.assertRaises(MIGRATION.MigrationError):
+                RUNNER.parse_fault_proxy_ready(bad)
+        record = RUNNER.parse_fault_proxy_event(
+            "B", "LOOM_FAULT_PROXY_INJECTED rpc=JoinComplete mode=after-response-loss count=1")
+        self.assertEqual(record.kind, "fault_proxy_injected")
+        self.assertEqual(record.fields["mode"], "after-response-loss")
+
+    def authority(self, spec, after=False):
+        if after:
+            state = "COMMITTED" if spec["rpc"] == "MarkTransferSent" else "ACTIVE"
+            restore = spec["rpc"] == "MarkTransferSent"
+            sent = True
+        else:
+            state = "ACTIVE" if spec["name"] == "join-after-response-loss" else "COMMITTED"
+            restore = state != "ACTIVE"
+            sent = spec["mode"] == "after-response-loss" or spec["rpc"] == "JoinComplete"
+        return {
+            "node": RUNNER.TARGET_NODE, "player": PLAYER_UUID, "epoch": 2,
+            "owner": RUNNER.TARGET_NODE, "state": state, "source": RUNNER.SOURCE_NODE,
+            "target": RUNNER.TARGET_NODE, "transferId": TRANSFER_ID, "checksum": CHECKSUM,
+            "snapshotSize": 128, "transferSent": sent, "restoreRequired": restore,
+            "snapshotBytes": 128 if restore else 0,
+        }
+
+    def expected(self):
+        return {"player": PLAYER_UUID, "transferId": TRANSFER_ID, "epoch": 2, "checksum": CHECKSUM}
+
+    def test_authority_transitions_and_target_identity(self):
+        for name in RUNNER.RPC_FAULT_WINDOWS:
+            spec = RUNNER.fault_window_spec(name)
+            before = self.authority(spec)
+            after = self.authority(spec, after=True)
+            with self.subTest(window=name):
+                evidence = RUNNER.validate_fault_authority(spec, self.expected(), before, after)
+                self.assertEqual(evidence["after_failure"], before)
+                wrong = dict(before, node=RUNNER.SOURCE_NODE)
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_fault_authority(spec, self.expected(), wrong, after)
+
+    def test_authority_parser_rejects_contradictions(self):
+        line = ("LOOM_AUTHORITY_SNAPSHOT node=node-b player=" + PLAYER_UUID +
+                " epoch=2 owner=node-b state=COMMITTED source=node-a target=node-b"
+                " transferId=" + TRANSFER_ID + " checksum=" + CHECKSUM +
+                " snapshotSize=128 transferSent=false restoreRequired=true snapshotBytes=128")
+        parsed = RUNNER.parse_authority_snapshot(line)
+        self.assertFalse(parsed["transferSent"])
+        self.assertTrue(parsed["restoreRequired"])
+        for bad in (line + "\n" + line, line.replace("snapshotBytes=128", "snapshotBytes=0"),
+                    line.replace("state=COMMITTED", "state=SEALED")):
+            with self.subTest(bad=bad), self.assertRaises(MIGRATION.MigrationError):
+                RUNNER.parse_authority_snapshot(bad)
+
+    def test_exact_authority_probe_arguments_use_target_node(self):
+        output = ("LOOM_AUTHORITY_SNAPSHOT node=node-b player=" + PLAYER_UUID +
+                  " epoch=2 owner=node-b state=COMMITTED source=node-a target=node-b"
+                  " transferId=" + TRANSFER_ID + " checksum=" + CHECKSUM +
+                  " snapshotSize=128 transferSent=true restoreRequired=true snapshotBytes=128")
+        host = SimpleNamespace(root=MARKER, label="node-b")
+        host.text = mock.Mock(return_value=output)
+        snapshot = RUNNER.capture_fault_authority(host, "/opt/jdk/bin/java",
+                                                 "127.0.0.1:43001", PLAYER_UUID)
+        self.assertEqual(snapshot["node"], RUNNER.TARGET_NODE)
+        argv = shlex.split(host.text.call_args.args[0])
+        self.assertEqual(argv[:2], ["/opt/jdk/bin/java", "--class-path"])
+        self.assertEqual(argv[3], MARKER + "/fault-proxy/SessionAuthorityProbe.java")
+        self.assertEqual(argv[4:], ["127.0.0.1:43001", RUNNER.TARGET_NODE, PLAYER_UUID])
+        self.assertEqual(host.text.call_args.kwargs["timeout"], RUNNER.SSH_COMMAND_TIMEOUT)
+
+    def test_client_controls_preserve_normal_and_recovery_defaults(self):
+        normal = RUNNER.MIGRATION.client_command(["gradle"], 25565, recovery=False)
+        recovery = RUNNER.MIGRATION.client_command(["gradle"], 25565, recovery=True)
+        self.assertNotIn("join-failure-recovery", normal[-1])
+        self.assertIn("--pause-before-transfer --recovery-login", recovery[-1])
+        mark = RUNNER.fault_client_command(["gradle"], 25565,
+                                          RUNNER.fault_window_spec("mark-before-persistence"))
+        self.assertIn("--pause-before-transfer", mark[-1])
+        self.assertNotIn("--recovery-login", mark[-1])
+        join = RUNNER.fault_client_command(["gradle"], 25565,
+                                          RUNNER.fault_window_spec("join-after-response-loss"))
+        self.assertIn("--join-failure-recovery login", join[-1])
+
+    def test_play_time_parser_is_strict(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stats = Path(temporary) / "world" / "players" / "stats"
+            stats.mkdir(parents=True)
+            path = stats / (PLAYER_UUID + ".json")
+            path.write_text(json.dumps({"stats": {"minecraft:custom": {"minecraft:play_time": 42}}}))
+            self.assertEqual(RUNNER.read_play_time(temporary, PLAYER_UUID), 42)
+            path.write_text(json.dumps({"stats": {"minecraft:custom": {"minecraft:play_time": True}}}))
+            with self.assertRaises(MIGRATION.MigrationError):
+                RUNNER.read_play_time(temporary, PLAYER_UUID)
+
+
+class RpcFaultProxyPackagingTest(unittest.TestCase):
+    def test_maven_prefix_and_test_classpath_are_packaged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            module = root / "loom" / "java" / "region-client"
+            proxy = module / "target" / "test-classes" / "mc" / "weavery" / "loom" / "region"
+            proxy.mkdir(parents=True)
+            (proxy / "SessionFaultProxy.class").write_bytes(b"proxy")
+            (module / "target" / "classes").mkdir(parents=True)
+            (module / "pom.xml").write_text("<project/>")
+            jar = root / "grpc.jar"
+            jar.write_bytes(b"jar")
+            def package_run(argv, **_kwargs):
+                output = next(value.split("=", 1)[1] for value in argv
+                              if value.startswith("-Dmdep.outputFile="))
+                Path(output).write_text(str(jar))
+                return RUNNER._Completed(0, b"", b"")
+            args = SimpleNamespace(loom=root / "loom")
+            with mock.patch.object(RUNNER.GAMEPLAY, "maven_prefix",
+                                   return_value=["/opt/maven/bin/mvn"]) as maven, \
+                    mock.patch.object(RUNNER.subprocess, "run", side_effect=package_run) as run:
+                staged = RUNNER.package_fault_proxy(args, root, root / "staged")
+            maven.assert_called_once_with()
+            self.assertEqual(run.call_args.args[0][0], "/opt/maven/bin/mvn")
+            self.assertIn("test-compile", run.call_args.args[0])
+            self.assertEqual((staged / "lib" / "grpc.jar").read_bytes(), b"jar")
+            self.assertTrue((staged / "test-classes" / "mc" / "weavery" / "loom" / "region" /
+                             "SessionFaultProxy.class").is_file())
+            self.assertIn("PlayerSessionClient", (staged / "SessionAuthorityProbe.java").read_text())
+
+    def test_proxy_launch_is_registered_before_ready_and_stopped_before_root(self):
+        events = []
+        class Process:
+            label = "fault-proxy-node-a"
+            def lines(self, _seconds, _offset):
+                return iter(("LOOM_FAULT_PROXY_READY port=43100\n",))
+            def stop(self):
+                events.append("proxy-stopped")
+        process = Process()
+        host = SimpleNamespace(root=MARKER, label="node-a")
+        host.launch_process = mock.Mock(return_value=process)
+        host.remove_one_time_root = mock.Mock(side_effect=lambda: events.append("root-removed"))
+        spec = RUNNER.fault_window_spec("mark-before-persistence")
+        args = SimpleNamespace(node_java="/opt/jdk/bin/java")
+        with tempfile.TemporaryDirectory() as temporary:
+            with ExitStack() as stack:
+                stack.callback(host.remove_one_time_root)
+                proxy, address = RUNNER.launch_fault_proxy(
+                    args, Path(temporary), host, spec, "127.0.0.1:42001",
+                    lambda item: stack.callback(item.stop))
+                self.assertIs(proxy, process)
+                self.assertEqual(address, "127.0.0.1:43100")
+        self.assertEqual(events, ["proxy-stopped", "root-removed"])
+        script = host.launch_process.call_args.args[1]
+        self.assertIn("--target=127.0.0.1:42001", script)
+        self.assertIn("--rpc=MarkTransferSent", script)
+        self.assertIn("setsid", script)
+
+
+class RpcFaultCliTest(unittest.TestCase):
+    def test_fault_choices_and_mutual_exclusion(self):
+        base = ["--vps-ssh-host", "vps.example.test", "--vps-domain", "vps.overlay.test",
+                "--node-a-ssh-host", "a.example.test", "--node-b-ssh-host", "b.example.test",
+                "--node-a-domain", "a.overlay.test", "--node-b-domain", "b.overlay.test",
+                "--node-ssh-user", "operator"]
+        for name in RUNNER.RPC_FAULT_WINDOWS:
+            args = RUNNER.build_parser().parse_args([*base, "--fault-window", name])
+            self.assertEqual(args.fault_window, name)
+        with mock.patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit):
+            RUNNER.build_parser().parse_args([
+                *base, "--fault-after-transfer-sent", "--fault-window", "mark-before-persistence"])
+
+    def test_validate_uses_maven_override_and_rejects_control_fault(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            paperclip = root / "paperclip.jar"
+            paperclip.write_bytes(b"paperclip")
+            pom = root / "loom" / "java" / "region-client" / "pom.xml"
+            pom.parent.mkdir(parents=True)
+            pom.write_text("<project/>")
+            cli = RunnerCliAndEvidenceTest().cli
+            args = cli(artifacts, "--fault-window", "mark-before-persistence",
+                       "--node-java", "/opt/jdk/bin/java", "--paperclip", str(paperclip))
+            args.loom = root / "loom"
+            with mock.patch.object(RUNNER.shutil, "which", return_value="/usr/bin/ssh"), \
+                    mock.patch.object(RUNNER.GAMEPLAY, "maven_prefix",
+                                      return_value=["/opt/maven/bin/mvn"]) as maven:
+                RUNNER.validate_args(args, RUNNER.build_parser())
+            maven.assert_called_once_with()
+            control = cli(artifacts, "--stop-after-control-sidecars",
+                          "--fault-window", "mark-before-persistence")
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "cannot be combined"):
+                RUNNER.validate_args(control, RUNNER.build_parser())
 
 
 if __name__ == "__main__":
