@@ -2773,6 +2773,9 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
                      GAMEPLAY.CLIENT_READY_TIMEOUT, b_join_offset, events)
         fault_before = capture_fault_authority(
             node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
+        # ADMIT_FAILED is observed by the runner; abort the failed client session
+        # before asking it to perform the same-process controlled retry.
+        client.send_line("abort-join")
         MIGRATION.wait_client_event(client, JOIN_RETRY_WAIT_TOKEN, "join_retry_wait",
                                     GAMEPLAY.CLIENT_READY_TIMEOUT, events,
                                     parser=parse_fault_client_event)

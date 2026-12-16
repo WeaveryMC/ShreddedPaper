@@ -320,6 +320,11 @@ public final class LoomRealPlayerClient {
             Object event = this.events.poll(250L, TimeUnit.MILLISECONDS);
             if (event instanceof StdinRequest) {
                 String command = ((StdinRequest) event).line();
+                if (this.shouldAbortJoin(current, command)) {
+                    this.abortFailedJoin(current);
+                    this.awaitJoinRetry(current, requiredDeadline);
+                    continue;
+                }
                 if (command.equals("reconnect")) {
                     this.reconnectAfterRecovery();
                     continue;
@@ -392,11 +397,26 @@ public final class LoomRealPlayerClient {
                 this.retryJoin(previous, recovery, deadline);
                 return;
             }
+            if (event instanceof StdinRequest request && request.line().equals("abort-join")) {
+                // The runner may issue abort-join after the server already closed the session.
+                continue;
+            }
             if (event != null) {
                 throw new IOException("expected retry-join after target disconnect, got " + event);
             }
         }
         throw new IOException("timed out waiting for retry-join after target disconnect");
+    }
+
+    private boolean shouldAbortJoin(Session current, String command) {
+        TransferOptions transfer = this.options.transfer();
+        return current.id == 2 && command.equals("abort-join")
+                && transfer != null && transfer.joinFailureRecovery() != null;
+    }
+
+    private void abortFailedJoin(Session current) {
+        current.joinFailed = true;
+        current.connection.disconnect(Component.literal("Loom real player aborting failed target join"));
     }
 
     private JoinFailureRecovery joinFailureRecovery(Session previous) throws IOException {
@@ -726,7 +746,8 @@ public final class LoomRealPlayerClient {
 
     private boolean markJoinFailure(Session current) {
         TransferOptions transfer = this.options.transfer();
-        if (this.session != current || current.id != 2 || current.playLogin.getCount() != 0L
+        if (this.session != current || current.id != 2
+                || (current.playLogin.getCount() != 0L && !current.joinFailed)
                 || transfer == null || transfer.joinFailureRecovery() == null) {
             return false;
         }
@@ -821,6 +842,12 @@ public final class LoomRealPlayerClient {
         while (System.nanoTime() < effectiveDeadline) {
             this.throwIfFailed();
             this.throwIfJoinFailed(current);
+            Object event = this.events.poll();
+            if (event instanceof StdinRequest request && this.shouldAbortJoin(current, request.line())) {
+                this.abortFailedJoin(current);
+                throw new JoinFailureException();
+            }
+            if (event != null) this.events.offer(event);
             if (latch.await(100L, TimeUnit.MILLISECONDS)) {
                 this.throwIfFailed();
                 this.throwIfJoinFailed(current);
