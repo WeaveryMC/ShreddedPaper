@@ -509,8 +509,8 @@ class SshHost:
             "umask 077\n"
             f'd=$(mktemp -d "$HOME/{ONE_TIME_PREFIX}.XXXXXX") || exit 7\n'
             'printf "%s" "$d"\n')
-        reported = self.text(script, timeout=SSH_QUICK_TIMEOUT).strip()
         try:
+            reported = self.text(script, timeout=SSH_QUICK_TIMEOUT).strip()
             self.root = validate_one_time_directory(self.home, reported)
             self.run(f"test -d {shlex.quote(self.root)} && test -w {shlex.quote(self.root)}",
                      timeout=SSH_QUICK_TIMEOUT)
@@ -524,7 +524,7 @@ class SshHost:
                         f"{cleanup_failure}")
             else:
                 failure.add_note(
-                    f"{self.label}: reported one-time directory failed validation; "
+                    f"{self.label}: one-time directory creation outcome is unverified; "
                     "refusing unsafe automatic deletion; possible LEAK")
             raise
         return self.root
@@ -2472,9 +2472,9 @@ def validate_args(args, parser):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    validate_args(args, parser)
     if args.summary_json is not None:
         invalidate_summary_json(args.summary_json)
+    validate_args(args, parser)
     with tempfile.TemporaryDirectory(prefix="loom-multimachine-") as directory:
         root = Path(directory)
         summary = run(args, root)

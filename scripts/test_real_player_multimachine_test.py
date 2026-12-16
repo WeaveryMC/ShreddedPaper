@@ -506,6 +506,17 @@ class SshFailureTest(unittest.TestCase):
         self.assertTrue(any("LEAK" in note for note in caught.exception.__notes__))
         commands.assert_not_called()
 
+    def test_unknown_create_outcome_fails_with_leak_note_and_no_delete(self):
+        host = self.host()
+        with mock.patch.object(host, "text", side_effect=[
+                "/home/user", MIGRATION.MigrationError("SSH outcome unknown")]), \
+                mock.patch.object(host, "run") as commands:
+            with self.assertRaises(MIGRATION.MigrationError) as caught:
+                host.create_one_time_root()
+        self.assertTrue(any("unverified" in note and "LEAK" in note
+                            for note in caught.exception.__notes__))
+        commands.assert_not_called()
+
     def test_run_registers_cleanup_before_root_creation(self):
         source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
         callback = source.index("stack.callback(_cleanup_remote, host)")
@@ -1455,6 +1466,22 @@ class RunnerCliAndEvidenceTest(unittest.TestCase):
                     RUNNER.main([])
             self.assertFalse(destination.exists())
             self.assertNotIn("PASS", output.getvalue())
+
+    def test_validation_failure_also_invalidates_stale_pass_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "summary.json"
+            destination.write_text('{"status":"PASS"}\n')
+            args = SimpleNamespace(summary_json=destination)
+            parser = mock.Mock()
+            parser.parse_args.return_value = args
+            with mock.patch.object(RUNNER, "build_parser", return_value=parser), \
+                    mock.patch.object(RUNNER, "validate_args",
+                                      side_effect=MIGRATION.MigrationError("bad arguments")), \
+                    mock.patch.object(RUNNER, "run") as run:
+                with self.assertRaisesRegex(MIGRATION.MigrationError, "bad arguments"):
+                    RUNNER.main([])
+            self.assertFalse(destination.exists())
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
