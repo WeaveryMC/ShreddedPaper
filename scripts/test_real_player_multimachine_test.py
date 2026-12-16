@@ -481,6 +481,37 @@ class SshFailureTest(unittest.TestCase):
                 host.remove_one_time_root()
         self.assertEqual(host.root, MARKER)
 
+    def test_create_root_writable_failure_immediately_cleans_verified_directory(self):
+        host = self.host()
+        with mock.patch.object(host, "text", side_effect=["/home/user", MARKER]), \
+                mock.patch.object(host, "run", side_effect=[
+                    MIGRATION.MigrationError("not writable"),
+                    RUNNER._Completed(0, "", ""),
+                    RUNNER._Completed(1, "", ""),
+                ]) as commands:
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "not writable"):
+                host.create_one_time_root()
+        self.assertEqual(host.root, "")
+        self.assertEqual(commands.call_count, 3)
+        self.assertIn("rm -rf", commands.call_args_list[1].args[0])
+        self.assertIn("test -e", commands.call_args_list[2].args[0])
+
+    def test_invalid_created_path_fails_with_leak_note_and_no_unsafe_delete(self):
+        host = self.host()
+        with mock.patch.object(host, "text",
+                               side_effect=["/home/user", "/home/user/not-a-run-root"]), \
+                mock.patch.object(host, "run") as commands:
+            with self.assertRaises(MIGRATION.MigrationError) as caught:
+                host.create_one_time_root()
+        self.assertTrue(any("LEAK" in note for note in caught.exception.__notes__))
+        commands.assert_not_called()
+
+    def test_run_registers_cleanup_before_root_creation(self):
+        source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
+        callback = source.index("stack.callback(_cleanup_remote, host)")
+        create = source.index("host.create_one_time_root()")
+        self.assertLess(callback, create)
+
 
 class ValidationTest(unittest.TestCase):
     def test_dns4_names(self):
@@ -1399,6 +1430,31 @@ class RunnerCliAndEvidenceTest(unittest.TestCase):
             self.assertNotIn("migration acceptance", lines[0])
             self.assertTrue(lines[-1].startswith("LOOM_EVIDENCE_JSON: "))
             self.assertEqual(json.loads(lines[-1].split(": ", 1)[1]), summary)
+
+    def test_summary_serialization_failure_prints_no_pass_prefix(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            with self.assertRaises(ValueError):
+                RUNNER.print_summary({"stage": "control-sidecars", "bad": float("nan")})
+        self.assertEqual(output.getvalue(), "")
+
+    def test_failed_new_run_invalidates_stale_pass_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "summary.json"
+            destination.write_text('{"status":"PASS"}\n')
+            args = SimpleNamespace(summary_json=destination)
+            parser = mock.Mock()
+            parser.parse_args.return_value = args
+            output = io.StringIO()
+            with mock.patch.object(RUNNER, "build_parser", return_value=parser), \
+                    mock.patch.object(RUNNER, "validate_args"), \
+                    mock.patch.object(RUNNER, "run",
+                                      side_effect=MIGRATION.MigrationError("injected failure")), \
+                    redirect_stdout(output):
+                with self.assertRaisesRegex(MIGRATION.MigrationError, "injected failure"):
+                    RUNNER.main([])
+            self.assertFalse(destination.exists())
+            self.assertNotIn("PASS", output.getvalue())
 
 
 if __name__ == "__main__":

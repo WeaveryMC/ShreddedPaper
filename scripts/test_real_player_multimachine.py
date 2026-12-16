@@ -510,9 +510,23 @@ class SshHost:
             f'd=$(mktemp -d "$HOME/{ONE_TIME_PREFIX}.XXXXXX") || exit 7\n'
             'printf "%s" "$d"\n')
         reported = self.text(script, timeout=SSH_QUICK_TIMEOUT).strip()
-        self.root = validate_one_time_directory(self.home, reported)
-        self.run(f"test -d {shlex.quote(self.root)} && test -w {shlex.quote(self.root)}",
-                 timeout=SSH_QUICK_TIMEOUT)
+        try:
+            self.root = validate_one_time_directory(self.home, reported)
+            self.run(f"test -d {shlex.quote(self.root)} && test -w {shlex.quote(self.root)}",
+                     timeout=SSH_QUICK_TIMEOUT)
+        except BaseException as failure:
+            if self.root:
+                try:
+                    self.remove_one_time_root()
+                except BaseException as cleanup_failure:
+                    failure.add_note(
+                        f"{self.label}: creation cleanup also failed; possible LEAK: "
+                        f"{cleanup_failure}")
+            else:
+                failure.add_note(
+                    f"{self.label}: reported one-time directory failed validation; "
+                    "refusing unsafe automatic deletion; possible LEAK")
+            raise
         return self.root
 
     def remove_one_time_root(self):
@@ -1591,9 +1605,9 @@ def run(args, root):
             stack.callback(process.stop)
 
         for host in hosts:
+            stack.callback(_cleanup_remote, host)
             host.create_one_time_root()
             print(f"{host.label}: one-time directory {host.root}", flush=True)
-            stack.callback(_cleanup_remote, host)
 
         staging = root / "staging"
         deploy_vps = staging / "deploy-vps"
@@ -2246,6 +2260,7 @@ def _print_diagnostics(hosts, remote_processes, children, clients, forwards):
 
 
 def print_summary(summary):
+    encoded = encode_summary_json(summary)
     if summary["stage"] == CONTROL_SIDECARS_STAGE:
         print("PASS: real multi-machine control-sidecar preflight only", flush=True)
         print(f"  scope: {summary['scope']}; lease probe was not run", flush=True)
@@ -2260,7 +2275,7 @@ def print_summary(summary):
                   f"size={evidence['size']}", flush=True)
         print("  remote cleanup: one-time directories removed and their absence verified; "
               "recorded process groups stopped", flush=True)
-        print_evidence_json(summary)
+        print_evidence_json(summary, encoded)
         return
     stats = summary["play_time"]
     print("PASS: real multi-machine target-JVM crash recovery acceptance"
@@ -2300,11 +2315,17 @@ def print_summary(summary):
     for name, evidence in summary["artifacts"].items():
         print(f"  artifact: {name} sha256={evidence['sha256']} size={evidence['size']}",
               flush=True)
-    print_evidence_json(summary)
+    print_evidence_json(summary, encoded)
 
 
-def print_evidence_json(summary):
-    encoded = json.dumps(summary, sort_keys=True, separators=(",", ":"), allow_nan=False)
+def encode_summary_json(summary, indent=None):
+    return json.dumps(summary, sort_keys=True, separators=(",", ":"),
+                      indent=indent, allow_nan=False)
+
+
+def print_evidence_json(summary, encoded=None):
+    if encoded is None:
+        encoded = encode_summary_json(summary)
     print("LOOM_EVIDENCE_JSON: " + encoded, flush=True)
 
 
@@ -2322,18 +2343,27 @@ def finalize_summary(summary, root):
 def write_summary_json(summary, path):
     require(path.parent.is_dir(), f"summary JSON parent is not a directory: {path.parent}")
     require(not path.is_dir(), f"summary JSON path is a directory: {path}")
+    encoded = encode_summary_json(summary, indent=2)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=path.parent,
                 prefix="." + path.name + ".", delete=False) as stream:
             temporary = Path(stream.name)
-            json.dump(summary, stream, sort_keys=True, indent=2, allow_nan=False)
+            stream.write(encoded)
             stream.write("\n")
         os.replace(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def invalidate_summary_json(path):
+    """Ensure a failed new run cannot leave an older PASS at the same path."""
+    require(path.parent.is_dir(), f"summary JSON parent is not a directory: {path.parent}")
+    require(not path.is_dir(), f"summary JSON path is a directory: {path}")
+    if path.exists() or path.is_symlink():
+        path.unlink()
 
 
 def build_parser():
@@ -2385,7 +2415,7 @@ def build_parser():
                              "or start Minecraft or the real client")
     parser.add_argument("--summary-json",
                         type=lambda value: Path(value).resolve(), default=None,
-                        help="write the final machine-readable evidence summary to this path")
+                        help="write final evidence here; any older file is invalidated before the run")
     parser.add_argument("--heap", default="2g")
     return parser
 
@@ -2443,6 +2473,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     validate_args(args, parser)
+    if args.summary_json is not None:
+        invalidate_summary_json(args.summary_json)
     with tempfile.TemporaryDirectory(prefix="loom-multimachine-") as directory:
         root = Path(directory)
         summary = run(args, root)
