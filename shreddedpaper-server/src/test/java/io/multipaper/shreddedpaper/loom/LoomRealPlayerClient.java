@@ -707,7 +707,7 @@ public final class LoomRealPlayerClient {
             }
             case "handleTransfer" -> this.requestTransfer(current, (ClientboundTransferPacket) args[0]);
             case "handleDisconnect" -> {
-                if (!this.isExpectedTransferDisconnect(current) && !this.markJoinFailure(current)) {
+                if (!this.markJoinFailure(current) && !this.isExpectedTransferDisconnect(current)) {
                     this.fail("server disconnected during PLAY: "
                             + ((ClientboundDisconnectPacket) args[0]).reason().getString(), null);
                 }
@@ -791,10 +791,10 @@ public final class LoomRealPlayerClient {
                         && current.connection != null && current.connection.isConnected();
                 case "onDisconnect" -> {
                     DisconnectionDetails details = (DisconnectionDetails) args[0];
-                    if (!this.disconnecting.get() && !this.isExpectedTransferDisconnect(current)) {
+                    if (!this.disconnecting.get()) {
                         if (this.markJoinFailure(current)) {
                             current.joinDisconnected.countDown();
-                        } else {
+                        } else if (!this.isExpectedTransferDisconnect(current)) {
                             this.fail("connection closed during " + protocol + ": " + details.reason().getString(), null);
                         }
                     }
