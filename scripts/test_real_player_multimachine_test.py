@@ -837,6 +837,10 @@ class SshLongTimeoutRetryTest(unittest.TestCase):
 
 
 class SshShortTimeoutRetryTest(unittest.TestCase):
+    def test_retry_delay_is_bounded(self):
+        self.assertEqual([RUNNER.ssh_retry_delay(value) for value in (1, 2, 3, 100)], [1, 2, 2, 2])
+        self.assertEqual(RUNNER.SSH_MAX_ATTEMPTS, 6)
+
     def test_short_ssh_timeout_is_retried_with_a_bounded_attempt_count(self):
         failures = [subprocess.TimeoutExpired("ssh", 60), subprocess.TimeoutExpired("ssh", 60)]
         with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \

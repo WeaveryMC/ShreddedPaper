@@ -139,7 +139,11 @@ RECOVERY_ADMITTED_TOKEN = "LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED"
 SSH_CONNECT_TIMEOUT = 20
 SSH_COMMAND_TIMEOUT = 180
 SSH_QUICK_TIMEOUT = 60
-SSH_MAX_ATTEMPTS = 4
+SSH_MAX_ATTEMPTS = 6
+
+
+def ssh_retry_delay(attempt):
+    return min(attempt, 2)
 TRANSIENT_SSH_RE = re.compile(
     r"banner exchange|connection timed out|connection refused|connection reset|"
     r"broken pipe|connection closed|no route to host|kex_exchange_identification|"
@@ -647,13 +651,13 @@ class SshHost:
                         + first_line) from exception
                 print(f"{self.label}: SSH connection attempt timed out; retrying "
                       f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-                time.sleep(attempt)
+                time.sleep(ssh_retry_delay(attempt))
                 continue
             if not is_transient_ssh_failure(completed) or attempt == SSH_MAX_ATTEMPTS:
                 return completed
             print(f"{self.label}: transient SSH transport failure; retrying "
                   f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-            time.sleep(attempt)
+            time.sleep(ssh_retry_delay(attempt))
 
     def create_one_time_root(self):
         home = self.text('printf %s "$HOME"', timeout=SSH_QUICK_TIMEOUT)
@@ -712,7 +716,7 @@ class SshHost:
                     raise
                 print(f"{self.label}: transient tar transport failure; retrying "
                       f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-                time.sleep(attempt)
+                time.sleep(ssh_retry_delay(attempt))
 
     def _push_tree_once(self, local_directory, remote_directory):
         validate_remote_child(self.root, remote_directory)
@@ -959,7 +963,7 @@ def upload_secret(host, secret, remote_path):
                     raise MigrationError(f"{host.label}: secret upload timed out") from exception
                 print(f"{host.label}: secret upload timed out; retrying "
                       f"{attempt + 1}/{SSH_MAX_ATTEMPTS}", flush=True)
-                time.sleep(attempt)
+                time.sleep(ssh_retry_delay(attempt))
                 continue
         finally:
             if process.poll() is None:
