@@ -70,7 +70,7 @@ final class LoomRealPlayerClientTest {
     }
 
     @Test
-    void loginRetryUsesOrdinaryIntentCurrentPositionAndNoReplay() throws Exception {
+    void loginRetryUsesFirstTargetSpawnWithoutPlacementReplay() throws Exception {
         Object options = parse("--place-after-transfer", "11", "12", "13",
                 "--join-failure-recovery", "login");
         Object previous = session(options, 2);
@@ -84,9 +84,9 @@ final class LoomRealPlayerClientTest {
         assertFalse((Boolean) call(recovery, "transferIntent"));
         Object plan = call(recovery, "plan", new Class<?>[]{SESSION}, previous);
         assertFalse((Boolean) call(plan, "place"));
-        assertEquals(10.5D, (Double) call(plan, "x"));
-        assertEquals(101.0D, (Double) call(plan, "y"));
-        assertEquals(12.5D, (Double) call(plan, "z"));
+        assertEquals(1.0D, (Double) call(plan, "x"));
+        assertEquals(64.0D, (Double) call(plan, "y"));
+        assertEquals(2.0D, (Double) call(plan, "z"));
         assertSame(field(previous, "target"), call(plan, "target"));
     }
 

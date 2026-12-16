@@ -1093,8 +1093,9 @@ public final class LoomRealPlayerClient {
         }
 
         static SessionPlan afterJoinFailureLogin(Session previous) {
-            Vec3 position = previous.position.position();
-            return new SessionPlan(position.x, position.y, position.z, previous.target, false);
+            // The first target's live spawn is authoritative after ADMIT_FAILED.
+            // Do not turn a client-local planned movement into a position replay.
+            return new SessionPlan(previous.plan.x(), previous.plan.y(), previous.plan.z(), previous.target, false);
         }
     }
 
