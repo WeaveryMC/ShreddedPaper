@@ -1675,6 +1675,13 @@ class RpcFaultWindowContractTest(unittest.TestCase):
             self.assertEqual([record.kind for record in events],
                              ["migration_failed", "migration_committed"])
 
+    def test_console_commit_failure_is_normalized_only_for_known_suffix(self):
+        line = "LOOM_PLAYER_MIGRATION_FAILED operation=commit; see the server log"
+        record = RUNNER.parse_fault_server_event("A", line)
+        self.assertEqual(record.fields["operation"], "commit")
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.parse_fault_server_event("A", line.replace("see the server log", "unexpected"))
+
     def test_proxy_ready_and_injection_are_strict(self):
         self.assertEqual(RUNNER.parse_fault_proxy_ready("LOOM_FAULT_PROXY_READY port=43210"),
                          "127.0.0.1:43210")

@@ -458,7 +458,13 @@ def parse_fault_proxy_event(side, line):
 
 def parse_fault_server_event(side, line):
     if ADMIT_FAILED_TOKEN not in line:
-        return MIGRATION.parse_server_event(side, line)
+        record = MIGRATION.parse_server_event(side, line)
+        if (record is not None and record.kind == "migration_failed"
+                and record.fields.get("operation") == "commit;"):
+            require("operation=commit; see the server log" in line,
+                    f"unexpected migration failure operation format: {line}")
+            record.fields["operation"] = "commit"
+        return record
     fields = MIGRATION.parse_fields(line)
     MIGRATION.require_fields(fields, ("player", "transferId"), ADMIT_FAILED_TOKEN)
     MIGRATION.canonical_uuid(fields["player"], "ADMIT_FAILED player")
