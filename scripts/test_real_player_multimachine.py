@@ -51,6 +51,16 @@ host failover, shared world storage, NAT traversal, or automatic HA.  Every wait
 failure prints bounded diagnostics and then removes the disposable remote
 directories.
 
+The separate --restart-after-transfer-sent coordinator|sidecar-b mode holds the
+same client before target admission, stops the exact recorded control-process
+PGID after source release, and starts a replacement in the same disposable root
+with the same identity and authority.  The coordinator keeps its listen port;
+sidecar-b keeps its loopback gRPC port.  Queried COMMITTED authority and the
+retained snapshot are pinned before and after restart.  An operator-assisted,
+idempotent repeat of prepare-target then resumes with ordinary LOGIN, followed
+by an ACTIVE restore=false reconnect.  This is a real process restart, not RPC
+response-loss injection, source takeover, a B-JVM crash, or an HA claim.
+
 Usage (all values are deployment parameters, shown as placeholders):
   test_real_player_multimachine.py \
     --vps-ssh-host <vps-ssh-host> --vps-ssh-port <port> \
@@ -163,6 +173,9 @@ REMOTE_LOOPBACK = "127.0.0.1"
 CONTROL_SIDECARS_STAGE = "control-sidecars"
 BINARY_NAMES = ("loom-coordinator", "loom-sidecar", "loom-transport")
 CONTROL_ONLY_SCOPE = "control-preflight"
+RESTART_AFTER_TRANSFER_SENT = ("coordinator", "sidecar-b")
+RESTART_MAX_ATTEMPTS = 3
+RESTART_QUERY_ATTEMPTS = 6
 
 
 def require(condition, message):
@@ -433,6 +446,13 @@ def fault_window_spec(name):
         return None
     require(name in RPC_FAULT_WINDOWS, f"unknown RPC fault window: {name!r}")
     return dict(RPC_FAULT_WINDOWS[name], name=name)
+
+
+def control_restart_kind(args):
+    value = getattr(args, "restart_after_transfer_sent", None)
+    require(value is None or value in RESTART_AFTER_TRANSFER_SENT,
+            f"unknown control restart component: {value!r}")
+    return value
 
 
 def parse_fault_proxy_ready(line):
@@ -708,6 +728,58 @@ def validate_fault_authority(spec, expected, before, after):
     }
 
 
+def validate_restart_snapshot(expected, snapshot, state):
+    require(state in ("COMMITTED", "ACTIVE"), f"invalid restart authority expectation: {state}")
+    require(snapshot["node"] == TARGET_NODE,
+            "restart authority probe must run as the target node")
+    for key, wanted in expected.items():
+        require(snapshot[key] == wanted,
+                f"restart authority {key} does not match SEALED")
+    require(snapshot["source"] == SOURCE_NODE and snapshot["target"] == TARGET_NODE,
+            "restart authority source/target drifted")
+    restore = state == "COMMITTED"
+    require(snapshot["state"] == state and snapshot["owner"] == TARGET_NODE
+            and snapshot["transferSent"] is True and snapshot["restoreRequired"] is restore,
+            f"incorrect {state} restart authority: {snapshot}")
+    expected_bytes = snapshot["snapshotSize"] if restore else 0
+    require(snapshot["snapshotBytes"] == expected_bytes,
+            f"{state} restart snapshot replay evidence is inconsistent: {snapshot}")
+    return snapshot
+
+
+def validate_restart_authority(expected, before, after, active):
+    validate_restart_snapshot(expected, before, "COMMITTED")
+    validate_restart_snapshot(expected, after, "COMMITTED")
+    validate_restart_snapshot(expected, active, "ACTIVE")
+    require(before == after,
+            "coordinator/sidecar restart changed COMMITTED authority or retained snapshot")
+    return {
+        "before_restart": before,
+        "after_restart": after,
+        "after_active_reconnect": active,
+    }
+
+
+def await_restart_authority(host, java, sidecar_address, player_uuid, expected,
+                            state="COMMITTED", max_attempts=RESTART_QUERY_ATTEMPTS):
+    require(isinstance(max_attempts, int) and not isinstance(max_attempts, bool)
+            and 1 <= max_attempts <= 20, "restart authority attempts must be in 1..20")
+    for attempt in range(1, max_attempts + 1):
+        try:
+            snapshot = capture_fault_authority(host, java, sidecar_address, player_uuid)
+        except MigrationError as exception:
+            if attempt == max_attempts:
+                raise MigrationError(
+                    f"{host.label}: {state} authority query failed after {attempt} attempts") from exception
+            print(f"{host.label}: authority reconnect attempt {attempt}/{max_attempts} failed; "
+                  "retrying with a bounded delay", flush=True)
+            time.sleep(min(attempt, 2))
+            continue
+        validate_restart_snapshot(expected, snapshot, state)
+        return snapshot, attempt
+    raise AssertionError("unreachable")
+
+
 def fault_client_command(gradle, port, spec):
     command = list(MIGRATION.client_command(gradle, port, recovery=False))
     require(command[-1].startswith("--args="), "unexpected real-client Gradle arguments")
@@ -945,6 +1017,17 @@ def authority_multiaddr(domain, port, peer_id, transport="quic-v1"):
     if transport == "ssh":
         return f"/ip4/127.0.0.1/tcp/{port}/p2p/{peer_id}"
     raise MigrationError(f"unsupported control transport: {transport}")
+
+
+def control_listen_address(transport, port):
+    validate_port(port, "coordinator control port", allow_zero=True)
+    if transport == "quic-v1":
+        return f"/ip4/0.0.0.0/udp/{port}/quic-v1"
+    if transport == "tcp":
+        return f"/ip4/0.0.0.0/tcp/{port}"
+    if transport == "ssh":
+        return f"/ip4/127.0.0.1/tcp/{port}"
+    raise MigrationError(f"unsupported control transport: {transport!r}")
 
 
 def parse_control_plane_port(startup, transport="quic-v1"):
@@ -1786,6 +1869,90 @@ def crash_remote_process(process):
     print(f"{host.label}: crashed {process.label} PGID={process.pgid} with SIGKILL", flush=True)
 
 
+def restart_recorded_process(kind, process, launch, register, ready, contract,
+                             max_attempts=RESTART_MAX_ATTEMPTS):
+    """Stop one verified PGID, then bounded-relaunch a registered replacement."""
+    require(kind in RESTART_AFTER_TRANSFER_SENT, f"invalid restart kind: {kind!r}")
+    require(isinstance(max_attempts, int) and not isinstance(max_attempts, bool)
+            and 1 <= max_attempts <= 10, "restart launch attempts must be in 1..10")
+    require(not process.stopped, f"{process.label}: process was already stopped")
+    host = process.host
+    root = host.root
+    require(bool(root), f"{process.label}: disposable root is missing")
+    require(isinstance(contract.get("identity"), str) and contract["identity"],
+            "restart identity evidence is required")
+    require(isinstance(contract.get("authority"), str) and contract["authority"],
+            "restart authority evidence is required")
+    original = {
+        "label": process.label, "pgid": validate_process_id(process.pgid, "restart original PGID"),
+        "remote_pid": process.remote_pid,
+    }
+    process.stop()
+    require(process.stopped and host.root == root,
+            f"{process.label}: exact original process did not stop in the same root")
+    original["stopped"] = True
+    attempts = []
+    for attempt in range(1, max_attempts + 1):
+        replacement = launch(attempt)
+        try:
+            require(replacement.host is host and replacement.host.root == root,
+                    f"{process.label}: restart changed host or disposable root")
+            validate_process_id(replacement.pgid, "restart replacement PGID")
+        except BaseException:
+            replacement.stop()
+            raise
+        register(replacement)
+        record = {
+            "attempt": attempt, "label": replacement.label, "pgid": replacement.pgid,
+            "remote_pid": replacement.remote_pid,
+        }
+        try:
+            startup = ready(replacement, attempt)
+            require(isinstance(startup, dict), "restart readiness evidence must be an object")
+            require(not replacement.stopped, "restart readiness stopped the replacement")
+        except MigrationError as failure:
+            try:
+                replacement.stop()
+            except BaseException as cleanup_failure:
+                failure.add_note(f"restart readiness cleanup also failed: {cleanup_failure}")
+                raise
+            record["status"] = "stopped-after-readiness-failure"
+            attempts.append(record)
+            if attempt == max_attempts:
+                raise
+            print(f"{host.label}: restart readiness attempt {attempt}/{max_attempts} failed; "
+                  "retrying after verified cleanup", flush=True)
+            continue
+        record["status"] = "ready"
+        record["startup"] = startup
+        attempts.append(record)
+        evidence = {
+            "restart_kind": kind,
+            "actual_process_restart": True,
+            "synthetic_response_loss": False,
+            "target_jvm_restarted": False,
+            "operator_assisted": True,
+            "automatic_source_takeover": False,
+            "automatic_ha": False,
+            "disposable_root": root,
+            "identity": contract["identity"],
+            "authority": contract["authority"],
+            "original": original,
+            "replacement": {
+                "label": replacement.label, "pgid": replacement.pgid,
+                "remote_pid": replacement.remote_pid, "startup": startup,
+            },
+            "launch_attempts": attempts,
+            "max_launch_attempts": max_attempts,
+            "target_reprepare": "operator-assisted-idempotent-after-committed-transfer-sent",
+        }
+        for key in ("listen", "grpc"):
+            if key in contract:
+                evidence[key] = contract[key]
+        return replacement, evidence
+    raise AssertionError("unreachable")
+
+
 def wait_remote_pid_gone(host, remote_pid, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -2235,6 +2402,7 @@ def prepare_binaries(args, root):
 def run(args, root):
     control_only = args.stop_after_control_sidecars
     fault_spec = fault_window_spec(getattr(args, "fault_window", None))
+    restart_kind = control_restart_kind(args)
     if not control_only:
         MIGRATION.validate_fixture()
         gradle = GAMEPLAY.gradle_prefix()
@@ -2281,7 +2449,7 @@ def run(args, root):
 
         staging = root / "staging"
         fault_package = (package_fault_proxy(args, root, staging / "fault-proxy")
-                         if fault_spec is not None else None)
+                         if fault_spec is not None or restart_kind is not None else None)
         deploy_vps = staging / "deploy-vps"
         (deploy_vps / "bin").mkdir(parents=True)
         (deploy_vps / "keys").mkdir(parents=True)
@@ -2314,12 +2482,7 @@ def run(args, root):
 
         control_mode = args.control_mode
         control_port = choose_control_port(hosts, args.control_port, control_mode)
-        if control_mode == "quic-v1":
-            listen = f"/ip4/0.0.0.0/udp/{control_port}/quic-v1"
-        elif control_mode == "tcp":
-            listen = f"/ip4/0.0.0.0/tcp/{control_port}"
-        else:
-            listen = f"/ip4/127.0.0.1/tcp/{control_port}"
+        listen = control_listen_address(control_mode, control_port)
         coordinator = vps.launch_process(
             "coordinator",
             coordinator_script(
@@ -2354,6 +2517,7 @@ def run(args, root):
             print("control transport: outbound SSH local forwards to the VPS; not reverse EasyTier/NAT", flush=True)
 
         grpc_addresses = {}
+        sidecars = {}
         for host, node in ((node_a, SOURCE_NODE), (node_b, TARGET_NODE)):
             sidecar = host.launch_process(
                 f"{node}-sidecar",
@@ -2367,6 +2531,7 @@ def run(args, root):
                 f"{host.root}/logs/{node}-sidecar.pid", None,
                 root / "logs" / f"{node}-sidecar.log")
             register_process(sidecar)
+            sidecars[node] = sidecar
             record = read_remote_startup(sidecar.console, SSH_COMMAND_TIMEOUT)
             grpc_addresses[node] = parse_sidecar_startup(record, expected_peers[node])
             print(f"{host.label}: sidecar gRPC={grpc_addresses[node]}", flush=True)
@@ -2386,12 +2551,74 @@ def run(args, root):
         else:
             print("sidecars are up; each formal JVM validates its local lease directly", flush=True)
 
+        def restart_control(kind):
+            if kind == "coordinator":
+                restart_listen = control_listen_address(control_mode, control_port)
+
+                def launch(attempt):
+                    label = f"coordinator-restart-{attempt}"
+                    remote_log = f"{vps.root}/logs/{label}.log"
+                    remote_pid = f"{vps.root}/logs/{label}.pid"
+                    return vps.launch_process(
+                        label,
+                        coordinator_script(
+                            f"{vps.root}/bin/loom-coordinator",
+                            f"{vps.root}/keys/coordinator.key", f"{vps.root}/leases",
+                            f"{vps.root}/worldstore", f"{vps.root}/player-sessions",
+                            restart_listen, worker_pairs, remote_log, remote_pid),
+                        remote_log, remote_pid, None, root / "logs" / f"{label}.log")
+
+                def ready(process, _attempt):
+                    record = read_remote_startup(process.console, SSH_COMMAND_TIMEOUT)
+                    require(record.get("node_id") == coordinator_peer,
+                            "restarted coordinator peer does not match the original identity")
+                    actual_port = parse_control_plane_port(record, control_mode)
+                    require(actual_port == control_port,
+                            "restarted coordinator did not preserve its listen port")
+                    return {"node_id": coordinator_peer,
+                            "listen": record["listen_addresses"], "control_port": actual_port}
+
+                return restart_recorded_process(
+                    kind, coordinator, launch, register_process, ready,
+                    {"identity": coordinator_peer, "authority": authority,
+                     "listen": restart_listen})
+
+            require(kind == "sidecar-b", f"unsupported control restart: {kind!r}")
+            original = sidecars[TARGET_NODE]
+            grpc = grpc_addresses[TARGET_NODE]
+
+            def launch(attempt):
+                label = f"{TARGET_NODE}-sidecar-restart-{attempt}"
+                remote_log = f"{node_b.root}/logs/{label}.log"
+                remote_pid = f"{node_b.root}/logs/{label}.pid"
+                return node_b.launch_process(
+                    label,
+                    sidecar_script(
+                        f"{node_b.root}/bin/loom-sidecar",
+                        f"{node_b.root}/keys/{TARGET_NODE}.key", TARGET_NODE, authority,
+                        "/ip4/127.0.0.1/udp/0/quic-v1", f"{node_b.root}/checkpoints",
+                        grpc, worker_pairs, remote_log, remote_pid),
+                    remote_log, remote_pid, None, root / "logs" / f"{label}.log")
+
+            def ready(process, _attempt):
+                record = read_remote_startup(process.console, SSH_COMMAND_TIMEOUT)
+                actual = parse_sidecar_startup(record, expected_peers[TARGET_NODE])
+                require(actual == grpc,
+                        "restarted sidecar-b did not preserve its loopback gRPC port")
+                return {"node_id": expected_peers[TARGET_NODE], "grpc": actual,
+                        "authority": authority}
+
+            return restart_recorded_process(
+                kind, original, launch, register_process, ready,
+                {"identity": expected_peers[TARGET_NODE], "authority": authority,
+                 "grpc": grpc})
+
         if not control_only:
             summary = _run_gameplay(
                 args, root, stack, gradle, children, clients, forwards,
                 remote_processes, events, hosts, vps, node_a, node_b,
                 staging, session, grpc_addresses, control_port, authority,
-                coordinator)
+                coordinator, restart_control=restart_control if restart_kind else None)
 
     for item in [*children, *clients]:
         process = getattr(item, "process", None)
@@ -2404,11 +2631,14 @@ def run(args, root):
         "sidecar_grpc": dict(grpc_addresses),
         "stage": (CONTROL_SIDECARS_STAGE if control_only else
                   "target_jvm_recovery" if args.fault_after_transfer_sent
+                  else "control_process_restart" if restart_kind is not None
                   else "rpc_fault_window" if fault_spec is not None
                   else "migration_acceptance"),
         **({} if control_only else {
             "scope": ("real-player-multimachine-target-jvm-recovery"
                       if args.fault_after_transfer_sent
+                      else "real-player-multimachine-control-process-restart"
+                      if restart_kind is not None
                       else "real-player-multimachine-rpc-fault-window"
                       if fault_spec is not None
                       else "real-player-multimachine-migration"),
@@ -2426,7 +2656,7 @@ def run(args, root):
 def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
                   remote_processes, events, hosts, vps, node_a, node_b,
                   staging, session, grpc_addresses, control_port, authority,
-                  coordinator):
+                  coordinator, restart_control=None):
         """Run the unchanged world/JVM/client path after control-plane startup."""
         def register_process(process):
             remote_processes.append(process)
@@ -2570,7 +2800,8 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
         client_command = (fault_client_command(gradle, local_a, fault_spec)
                           if fault_spec is not None else
                           MIGRATION.client_command(gradle, local_a,
-                                                   recovery=args.fault_after_transfer_sent))
+                                                   recovery=(args.fault_after_transfer_sent
+                                                             or control_restart_kind(args) is not None)))
         client = GAMEPLAY.ClientProcess(client_command,
                                         GAMEPLAY.REPO_ROOT,
                                         root / "logs" / "client.log", PLAYER_NAME)
@@ -2583,6 +2814,7 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
                                local_a, local_b, ports, epochs, control_port,
                                authority, coordinator,
                                restart_target=restart_target if args.fault_after_transfer_sent else None,
+                               restart_control=restart_control,
                                fault_proxy=fault_proxy,
                                fault_proxy_address=fault_proxy_address,
                                jvm_grpc_addresses=jvm_grpc_addresses)
@@ -2604,17 +2836,24 @@ def _cleanup_remote(host):
 
 def _handoff(args, root, stack, gradle, children, client, events, server_a,
              server_b, node_a, node_b, local_a, local_b, ports, epochs, control_port,
-             authority, coordinator, restart_target=None, fault_proxy=None,
+             authority, coordinator, restart_target=None, restart_control=None, fault_proxy=None,
              fault_proxy_address=None, jvm_grpc_addresses=None):
     workspace = root / "remote-audit"
     server_a_directory = f"{node_a.root}/server"
     server_b_directory = f"{node_b.root}/server"
     fault_spec = fault_window_spec(getattr(args, "fault_window", None))
+    restart_kind = control_restart_kind(args)
+    target_jvm_recovery = args.fault_after_transfer_sent
     mark_fault = fault_spec is not None and fault_spec["rpc"] == "MarkTransferSent"
     join_fault = fault_spec is not None and fault_spec["rpc"] == "JoinComplete"
     no_replay_login = fault_spec is not None and fault_spec["name"] == "join-after-response-loss"
     fault_before = None
     fault_after = None
+    restart_expected = None
+    restart_before = None
+    restart_after = None
+    restart_active = None
+    restart_evidence = None
     jvm_grpc_addresses = jvm_grpc_addresses or {}
 
     ready_line = client.wait_for_text(GAMEPLAY.CLIENT_READY,
@@ -2723,9 +2962,11 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
             f"TRANSFER_SENT destination port {transfer_sent.fields['port']} != {local_b}")
     client.assert_alive("the commit/transfer boundary")
 
-    recovery = args.fault_after_transfer_sent
+    recovery = target_jvm_recovery or restart_kind is not None
     recovery_parser = MIGRATION.parse_recovery_client_event if recovery else None
-    previous_server_b_log = server_b.log if recovery else None
+    previous_server_b_log = (server_b.log if target_jvm_recovery else
+                             root / "logs" / f"server-b-before-{restart_kind}-restart.log"
+                             if restart_kind is not None else None)
     if not mark_fault:
         MIGRATION.wait_client_event(
             client, TRANSFER_REQUEST_TOKEN, "transfer_request",
@@ -2734,23 +2975,40 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
     if recovery:
         MIGRATION.wait_client_event(client, TRANSFER_HOLD_TOKEN, "transfer_hold",
                                     GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
-        client.assert_alive("the target crash barrier")
+        client.assert_alive("the pre-admission restart barrier")
         for token in (TRANSFER_CONNECT_TOKEN, LOGIN_CONNECT_TOKEN,
                       RECONNECTED_TOKEN, TRANSFERRED_READY_TOKEN):
-            client.assert_no_token(token, "the target crash barrier")
+            client.assert_no_token(token, "the pre-admission restart barrier")
         old_b_text = server_b.log.read_text(errors="replace")
         require(MIGRATION.ADMITTED_TOKEN not in old_b_text
                 and RECOVERY_ADMITTED_TOKEN not in old_b_text,
-                "B admitted a player before the injected crash")
+                "B admitted a player before the injected restart")
         remote_event(server_a, "A", MIGRATION.parse_server_event,
                      "migration_source_released", GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT,
                      a_release_offset, events)
         remote_event(server_a, "A", MIGRATION.parse_player_event, "a_player_left",
                      GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, a_release_offset, events)
-        crash_remote_process(server_b)
-        require(restart_target is not None, "fault mode requires a B restart callback")
-        server_b = restart_target()
-        b_join_offset = 0
+        if target_jvm_recovery:
+            crash_remote_process(server_b)
+            require(restart_target is not None, "fault mode requires a B restart callback")
+            server_b = restart_target()
+            b_join_offset = 0
+        else:
+            require(restart_control is not None, "restart mode requires a control restart callback")
+            restart_expected = fault_expected_identity(events)
+            previous_server_b_log.write_bytes(server_b.log.read_bytes())
+            restart_before = capture_fault_authority(
+                node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
+            validate_restart_snapshot(restart_expected, restart_before, "COMMITTED")
+            restarted, restart_evidence = restart_control(restart_kind)
+            if restart_kind == "coordinator":
+                coordinator = restarted
+            restart_after, query_attempts = await_restart_authority(
+                node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid,
+                restart_expected)
+            restart_evidence["authority_query_attempts_after_restart"] = query_attempts
+            print(f"{restart_kind}: exact process restarted with stable identity/authority; "
+                  "operator-assisted exact TargetReady follows", flush=True)
         remote_command_and_wait(server_b, "B", prepare, "migration_target_ready",
                                 GAMEPLAY.SERVER_READY_TIMEOUT, events)
         client.send_line("resume-transfer")
@@ -2842,8 +3100,10 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
     else:
         MIGRATION.wait_client_event(client, TRANSFERRED_PLACED_TOKEN, "transferred_placed",
                                     GAMEPLAY.CLIENT_PLACED_TIMEOUT, events, parser=recovery_parser)
-        print(("player recovered with ordinary LOGIN after B JVM crash and placed "
-               if recovery else "player transferred with TRANSFER intent and placed ")
+        print((f"player recovered with ordinary LOGIN after {restart_kind} restart and placed "
+               if restart_kind is not None else
+               "player recovered with ordinary LOGIN after B JVM crash and placed "
+               if target_jvm_recovery else "player transferred with TRANSFER intent and placed ")
               + "the second gold block on B", flush=True)
 
     save_b = GAMEPLAY.ordinary_save(server_b)
@@ -2890,6 +3150,14 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
                                         "post-JoinComplete TRANSFERRED_READY " + axis),
                 float(expected), "post-JoinComplete TRANSFERRED_READY " + axis)
         print("post-JoinComplete ordinary reconnect completed on B", flush=True)
+        if restart_kind is not None:
+            require(restart_evidence is not None, "missing control restart process evidence")
+            restart_active, active_attempts = await_restart_authority(
+                node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid,
+                restart_expected, state="ACTIVE")
+            restart_evidence["authority_query_attempts_after_active"] = active_attempts
+            restart_evidence["authority_evidence"] = validate_restart_authority(
+                restart_expected, restart_before, restart_after, restart_active)
 
     b_left_offset = remote_offset(server_b)
     client.send_line("disconnect")
@@ -2972,7 +3240,7 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
                 "the second ordinary admission was not after the recovery barrier")
         old_b_text = previous_server_b_log.read_text(errors="replace")
         require(RECOVERY_ADMITTED_TOKEN not in old_b_text,
-                "the pre-crash B log contains a recovery record")
+                "the pre-restart B log contains a recovery record")
         require("LOOM_PLAYER_MIGRATION_ADMIT_FAILED" not in b_text
                 and "LOOM_PLAYER_MIGRATION_ADMIT_FAILED" not in old_b_text,
                 "recovery or ordinary admission failed")
@@ -2987,6 +3255,15 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         require(not any(record.kind in ("transfer_connect", "client_error", "migration_failed")
                         for record in c_events),
                 "recovery client used TRANSFER intent or emitted an error")
+        if restart_kind is not None:
+            require(restart_evidence is not None
+                    and restart_evidence.get("authority_evidence") is not None,
+                    "control restart lacks process or queried-authority evidence")
+            summary["restart_kind"] = restart_kind
+            summary["process_restart"] = restart_evidence
+            summary["target_jvm_recovery"] = False
+        else:
+            summary["target_jvm_recovery"] = True
     elif fault_spec is not None:
         validate_fault_event_sequence(fault_spec, events)
         expected_identity = fault_expected_identity(events)
@@ -3029,8 +3306,11 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         "server_directory_b": server_b_directory,
         "save_a": save_a,
         "save_b": save_b,
-        "audit_mode": ("real-player multi-machine target-JVM crash recovery"
-                       if recovery else
+        "audit_mode": (f"real-player multi-machine {restart_kind} process restart; "
+                       "COMMITTED retained-snapshot LOGIN then ACTIVE no-replay"
+                       if restart_kind is not None else
+                       "real-player multi-machine target-JVM crash recovery"
+                       if target_jvm_recovery else
                        "real-player multi-machine post-ACTIVE LOGIN; play_time and no-replay evidence"
                        if no_replay_login else
                        "real-player multi-machine RPC fault-window handoff"
@@ -3076,7 +3356,11 @@ def _print_diagnostics(hosts, remote_processes, children, clients, forwards):
                       f"{host.root}/proc/server-a.log", f"{host.root}/proc/server-b.log",
                       f"{host.root}/proc/server-b-recovery.log",
                       f"{host.root}/logs/fault-proxy-{SOURCE_NODE}.log",
-                      f"{host.root}/logs/fault-proxy-{TARGET_NODE}.log"]
+                      f"{host.root}/logs/fault-proxy-{TARGET_NODE}.log",
+                      *(f"{host.root}/logs/coordinator-restart-{attempt}.log"
+                        for attempt in range(1, RESTART_MAX_ATTEMPTS + 1)),
+                      *(f"{host.root}/logs/{TARGET_NODE}-sidecar-restart-{attempt}.log"
+                        for attempt in range(1, RESTART_MAX_ATTEMPTS + 1))]
         for path in candidates:
             try:
                 print(f"--- {host.label}:{path} (tail 200) ---", flush=True)
@@ -3112,7 +3396,9 @@ def print_summary(summary):
         print_evidence_json(summary, encoded)
         return
     stats = summary["play_time"]
-    print("PASS: real multi-machine RPC fault-window acceptance"
+    print("PASS: real multi-machine control-process restart acceptance"
+          if summary.get("restart_kind") else
+          "PASS: real multi-machine RPC fault-window acceptance"
           if summary.get("fault_window") else
           "PASS: real multi-machine target-JVM crash recovery acceptance"
           if summary.get("recovery") else
@@ -3139,7 +3425,24 @@ def print_summary(summary):
         print("  audits: source online + source after-stop (first block), target online "
               "+ target after-stop (second block, inventory, play_time); the source audit "
               "for the second block must fail", flush=True)
-    if summary.get("fault_window"):
+    if summary.get("restart_kind"):
+        evidence = summary["process_restart"]
+        authority_evidence = evidence["authority_evidence"]
+        print(f"  restart: {summary['restart_kind']} "
+              f"PGID={evidence['original']['pgid']} -> {evidence['replacement']['pgid']} "
+              f"root={evidence['disposable_root']}", flush=True)
+        print(f"  restart identity: {evidence['identity']}; authority={evidence['authority']}; "
+              + (f"listen={evidence['listen']}" if "listen" in evidence
+                 else f"grpc={evidence['grpc']}"), flush=True)
+        print(f"  authority: before={authority_evidence['before_restart']['state']} "
+              f"after={authority_evidence['after_restart']['state']} "
+              f"active={authority_evidence['after_active_reconnect']['state']} "
+              "restore=true->true->false; owner=B", flush=True)
+        print("  anti-fake: exact recorded process stop/relaunch, no RPC response-loss proxy, "
+              "no B-JVM restart, source takeover, client restart, or automatic HA claim", flush=True)
+        print("  recovery: operator-assisted exact TARGET_READY repeat, ordinary LOGIN, "
+              "then post-JoinComplete session 3 with restore=false", flush=True)
+    elif summary.get("fault_window"):
         evidence = summary["authority_evidence"]
         print(f"  fault: {summary['fault_window']} proxy={summary['fault_proxy']['address']} "
               f"node={summary['fault_proxy']['node']} injections=1", flush=True)
@@ -3187,6 +3490,13 @@ def finalize_summary(summary, root):
     }
     if summary.get("fault_window"):
         summary["cleanup"]["fault_proxy_group_stopped"] = True
+    if summary.get("restart_kind"):
+        evidence = summary["process_restart"]
+        require(evidence["actual_process_restart"] is True
+                and evidence["original"]["stopped"] is True,
+                "restart evidence does not prove the original process stopped")
+        summary["cleanup"]["restart_original_group_stopped"] = True
+        summary["cleanup"]["restart_replacement_group_stopped"] = True
     return summary
 
 
@@ -3263,6 +3573,9 @@ def build_parser():
                              help="crash and restart only the B JVM after durable TRANSFER_SENT")
     fault_group.add_argument("--fault-window", choices=tuple(RPC_FAULT_WINDOWS), default=None,
                              help="inject one test-proxy RPC failure and exercise its exact recovery")
+    fault_group.add_argument(
+        "--restart-after-transfer-sent", choices=RESTART_AFTER_TRANSFER_SENT, default=None,
+        help="really restart coordinator or sidecar-b before admission, preserving identity/ports")
     parser.add_argument("--stop-after-control-sidecars", action="store_true",
                         help="stop after coordinator/relay/sidecar startup; never set up a world "
                              "or start Minecraft or the real client")
@@ -3286,15 +3599,22 @@ def validate_args(args, parser):
     validate_port(args.node_ssh_port, "node SSH port")
     control_only = args.stop_after_control_sidecars
     fault_spec = fault_window_spec(getattr(args, "fault_window", None))
+    restart_kind = control_restart_kind(args)
     require(not (args.fault_after_transfer_sent and fault_spec is not None),
             "--fault-window cannot be combined with --fault-after-transfer-sent")
     require(not (control_only and args.fault_after_transfer_sent),
             "--stop-after-control-sidecars cannot be combined with --fault-after-transfer-sent")
     require(not (control_only and fault_spec is not None),
             "--stop-after-control-sidecars cannot be combined with --fault-window")
-    if fault_spec is not None:
+    require(not (restart_kind is not None and args.fault_after_transfer_sent),
+            "--restart-after-transfer-sent cannot be combined with --fault-after-transfer-sent")
+    require(not (restart_kind is not None and fault_spec is not None),
+            "--restart-after-transfer-sent cannot be combined with --fault-window")
+    require(not (control_only and restart_kind is not None),
+            "--stop-after-control-sidecars cannot be combined with --restart-after-transfer-sent")
+    if fault_spec is not None or restart_kind is not None:
         require((args.loom / "java" / "region-client" / "pom.xml").is_file(),
-                f"fault-window requires the region-client Maven module under {args.loom}")
+                f"fault-window/restart requires the region-client Maven module under {args.loom}")
         try:
             GAMEPLAY.maven_prefix()
         except RuntimeError as exception:
