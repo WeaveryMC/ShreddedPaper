@@ -119,6 +119,28 @@ final class LoomPlayerSessionTest {
     }
 
     @Test
+    void experimentRegionsAllowBothDirectionsOnlyWhenOwned() throws Exception {
+        Field instance = LoomRegionRuntime.class.getDeclaredField("instance");
+        instance.setAccessible(true);
+        LoomRegionRuntime runtime = mock(LoomRegionRuntime.class);
+        instance.set(null, runtime);
+        try {
+            when(runtime.owns(any())).thenReturn(true);
+            LoomPlayerSession.requireExperimentRegionOwnership(new RegionPos(100, 100), "source");
+            LoomPlayerSession.requireExperimentRegionOwnership(new RegionPos(104, 100), "target");
+            IllegalStateException unrelated = assertThrows(IllegalStateException.class,
+                    () -> LoomPlayerSession.requireExperimentRegionOwnership(new RegionPos(101, 100), "target"));
+            assertTrue(unrelated.getMessage().contains("100,100 or 104,100"));
+            when(runtime.owns(new RegionPos(104, 100))).thenReturn(false);
+            IllegalStateException unowned = assertThrows(IllegalStateException.class,
+                    () -> LoomPlayerSession.requireExperimentRegionOwnership(new RegionPos(104, 100), "target"));
+            assertTrue(unowned.getMessage().contains("not assigned to this node"));
+        } finally {
+            instance.set(null, null);
+        }
+    }
+
+    @Test
     void startupRejectsAsyncPlayerSavesBeforeCreatingAClient() {
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         config.enabled = true;
