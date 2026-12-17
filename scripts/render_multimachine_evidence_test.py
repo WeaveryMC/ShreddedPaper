@@ -62,6 +62,42 @@ def fault_summary(name="mark-before-persistence"):
         summary["authority_evidence"] = {"after_failure": authority_snapshot(before_state, True, before_restore), "after_retry": authority_snapshot("ACTIVE", True, False)}
     return summary
 
+def restart_summary(kind="coordinator"):
+    summary = full_summary(True)
+    summary.update(stage="control_process_restart", scope="real-player-multimachine-control-process-restart", restart_kind=kind, target_jvm_recovery=False)
+    summary.pop("recovery", None)
+    summary["control_port"] = 20000
+    root = "/tmp/loom-multimachine.AbC123"
+    identity = "12D3KooWTestRestartPeerIdentity0123456789abcdef"
+    startup = {"node_id": identity, "control_port": 20000, "listen": ["/ip4/127.0.0.1/tcp/20000"]}
+    if kind == "sidecar-b":
+        startup = {"node_id": identity, "grpc": "127.0.0.1:45529"}
+    process = {
+        "restart_kind": kind, "actual_process_restart": True, "synthetic_response_loss": False,
+        "target_jvm_restarted": False, "operator_assisted": True, "automatic_source_takeover": False,
+        "automatic_ha": False, "disposable_root": root, "identity": identity,
+        "authority": "/ip4/127.0.0.1/tcp/20000/p2p/" + identity,
+        "target_reprepare": "operator-assisted-idempotent-after-committed-transfer-sent",
+        "original": {"label": kind, "pgid": 4100, "remote_pid": root + "/logs/original.pid", "stopped": True},
+        "replacement": {"label": kind + "-restart-1", "pgid": 4200, "remote_pid": root + "/logs/restart.pid", "startup": startup},
+        "launch_attempts": [{"attempt": 1, "label": kind + "-restart-1", "pgid": 4200, "status": "ready"}],
+        "max_launch_attempts": 3,
+        "authority_query_attempts_after_restart": 1,
+        "authority_evidence": {
+            "before_restart": authority_snapshot("COMMITTED", True, True),
+            "after_restart": authority_snapshot("COMMITTED", True, True),
+            "after_active_reconnect": authority_snapshot("ACTIVE", True, False),
+        },
+    }
+    if kind == "coordinator":
+        process["listen"] = "/ip4/127.0.0.1/tcp/20000"
+        summary["coordinator_peer"] = identity
+    else:
+        process["grpc"] = "127.0.0.1:45529"
+    summary["process_restart"] = process
+    summary["cleanup"].update(restart_original_group_stopped=True, restart_replacement_group_stopped=True)
+    return summary
+
 class EvidenceTest(unittest.TestCase):
     def write_summary(self, directory, summary):
         path = Path(directory) / "summary.json"
@@ -161,6 +197,35 @@ class EvidenceTest(unittest.TestCase):
         summary["timeline"].remove("transfer_connect")
         with self.assertRaises(RENDER.EvidenceError):
             RENDER.validate_summary(summary)
+    def test_control_restart_evidence_renders_bilingual_and_checks_cleanup(self):
+        for kind in RENDER.RESTART_KINDS:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                summary = restart_summary(kind)
+                output = Path(directory) / "out"
+                RENDER.write_rendered(summary, output)
+                self.assertIn(kind, (output / "evidence.md").read_text())
+                self.assertIn("not automatic HA", (output / "evidence.md").read_text())
+                self.assertIn("不是自动 HA", (output / "evidence.zh-CN.md").read_text())
+                self.assertIn("replacement group stopped: `True`", (output / "evidence.md").read_text())
+                self.assertIn("restoreRequired=`False`", (output / "evidence.md").read_text())
+    def test_control_restart_rejects_bad_process_authority_and_cleanup(self):
+        summary = restart_summary()
+        summary["process_restart"]["original"]["stopped"] = False
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
+        for mutate in (
+                lambda value: value["process_restart"].update(automatic_ha=True),
+                lambda value: value["process_restart"]["replacement"].update(pgid=value["process_restart"]["original"]["pgid"]),
+                lambda value: value["process_restart"]["replacement"]["startup"].update(control_port=29999),
+                lambda value: value["cleanup"].update(restart_replacement_group_stopped=False),
+                lambda value: value["process_restart"]["authority_evidence"]["after_restart"].update(restoreRequired=False),
+                lambda value: value.update(scope="control-preflight"),
+                lambda value: value.update(target_jvm_recovery=True),
+                lambda value: value["process_restart"]["authority_evidence"].update(before_restart=dict(value["process_restart"]["authority_evidence"]["before_restart"], snapshotBytes=0))):
+            summary = restart_summary()
+            mutate(summary)
+            with self.subTest(mutate=mutate), self.assertRaises(RENDER.EvidenceError):
+                RENDER.validate_summary(summary)
     def test_log_input_requires_exactly_one_json_record(self):
         summary = control_summary()
         encoded = RENDER.canonical_json(summary)
