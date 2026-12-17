@@ -266,6 +266,7 @@ class ClientProcess:
         self.log = log
         self.name = name
         self._lines = []
+        self._next_line = 0
         self._eof = False
         self._closed = False
         self._condition = threading.Condition(threading.Lock())
@@ -300,13 +301,14 @@ class ClientProcess:
 
     def _wait_line(self, predicate, description, seconds):
         deadline = time.monotonic() + seconds
-        index = 0
+        index = self._next_line
         with self._condition:
             while True:
                 while index < len(self._lines):
                     line = self._lines[index]
                     index += 1
                     if predicate(line):
+                        self._next_line = index
                         return line
                 if self._eof:
                     code = self.process.poll()

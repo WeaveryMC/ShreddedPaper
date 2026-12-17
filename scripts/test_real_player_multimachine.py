@@ -372,6 +372,434 @@ def validate_synthetic_failure_window(name, evidence):
             "validation_scope": "synthetic-contract-only", "process_crash_validated": False,
             "real_cleanup_proven": False}
 
+# ------------------------------------------------------- real RPC fault windows
+
+FAULT_PROXY_READY_TOKEN = "LOOM_FAULT_PROXY_READY"
+FAULT_PROXY_INJECTED_TOKEN = "LOOM_FAULT_PROXY_INJECTED"
+AUTHORITY_SNAPSHOT_TOKEN = "LOOM_AUTHORITY_SNAPSHOT"
+JOIN_RETRY_WAIT_TOKEN = "LOOM_REAL_PLAYER JOIN_RETRY_WAIT"
+JOIN_RETRY_CONNECT_TOKEN = "LOOM_REAL_PLAYER JOIN_RETRY_CONNECT"
+ADMIT_FAILED_TOKEN = "LOOM_PLAYER_MIGRATION_ADMIT_FAILED"
+FAULT_PROXY_MAIN_CLASS = "mc.weavery.loom.region.SessionFaultProxy"
+RPC_FAULT_WINDOWS = {
+    "mark-before-persistence": {
+        "rpc": "MarkTransferSent", "mode": "before-persistence",
+        "node": SOURCE_NODE, "side": "A", "retry": None, "restore": None,
+    },
+    "mark-after-response-loss": {
+        "rpc": "MarkTransferSent", "mode": "after-response-loss",
+        "node": SOURCE_NODE, "side": "A", "retry": None, "restore": None,
+    },
+    "join-before-persistence": {
+        "rpc": "JoinComplete", "mode": "before-persistence",
+        "node": TARGET_NODE, "side": "B", "retry": "transfer", "restore": "retained",
+    },
+    "join-after-response-loss": {
+        "rpc": "JoinComplete", "mode": "after-response-loss",
+        "node": TARGET_NODE, "side": "B", "retry": "login", "restore": "none",
+    },
+}
+
+AUTHORITY_PROBE_SOURCE = "\n".join((
+    "import java.time.Duration;",
+    "import java.util.UUID;",
+    "import mc.weavery.loom.region.PlayerSessionClient;",
+    "import mc.weavery.loom.region.PlayerSessionView;",
+    "import mc.weavery.loom.region.PrepareJoinResult;",
+    "public final class SessionAuthorityProbe {",
+    "    public static void main(String[] args) throws Exception {",
+    "        if (args.length != 3) throw new IllegalArgumentException(\"target node uuid required\");",
+    "        try (PlayerSessionClient client = new PlayerSessionClient(args[0], args[1], Duration.ofSeconds(30))) {",
+    "            PlayerSessionView session = client.query(UUID.fromString(args[2]));",
+    "            PrepareJoinResult join = client.prepareJoin(session.playerUuid(), session.transferId(),",
+    "                    session.sessionEpoch(), session.snapshotChecksum(), true);",
+    "            System.out.println(\"LOOM_AUTHORITY_SNAPSHOT node=\" + args[1]",
+    "                    + \" player=\" + session.playerUuid() + \" epoch=\" + session.sessionEpoch()",
+    "                    + \" owner=\" + (session.ownerNodeId().isEmpty() ? \"-\" : session.ownerNodeId())",
+    "                    + \" state=\" + session.state() + \" source=\" + session.sourceNodeId()",
+    "                    + \" target=\" + session.targetNodeId() + \" transferId=\" + session.transferId()",
+    "                    + \" checksum=\" + session.snapshotChecksum() + \" snapshotSize=\" + session.snapshotSize()",
+    "                    + \" transferSent=\" + session.transferSent()",
+    "                    + \" restoreRequired=\" + join.restoreRequired()",
+    "                    + \" snapshotBytes=\" + join.snapshot().length);",
+    "        }",
+    "    }",
+    "}",
+    ""))
+
+
+def fault_window_spec(name):
+    if name is None:
+        return None
+    require(name in RPC_FAULT_WINDOWS, f"unknown RPC fault window: {name!r}")
+    return dict(RPC_FAULT_WINDOWS[name], name=name)
+
+
+def parse_fault_proxy_ready(line):
+    require(isinstance(line, str) and line.strip().startswith(FAULT_PROXY_READY_TOKEN + " "),
+            f"not a {FAULT_PROXY_READY_TOKEN} record: {line!r}")
+    fields = MIGRATION.parse_fields(line)
+    require(set(fields) == {"port"}, f"fault proxy READY has wrong fields: {fields}")
+    port = validate_port(MIGRATION.require_int(fields["port"], "fault proxy port"),
+                         "fault proxy port")
+    return f"127.0.0.1:{port}"
+
+
+def parse_fault_proxy_event(side, line):
+    if FAULT_PROXY_INJECTED_TOKEN not in line:
+        return None
+    fields = MIGRATION.parse_fields(line)
+    MIGRATION.require_fields(fields, ("rpc", "mode", "count"), FAULT_PROXY_INJECTED_TOKEN)
+    require(set(fields) == {"rpc", "mode", "count"},
+            f"fault proxy injection has unexpected fields: {fields}")
+    require(fields["count"] == "1", f"fault proxy injection count is not one: {fields}")
+    return MIGRATION.event("fault_proxy_injected", side, fields, line)
+
+
+def parse_fault_server_event(side, line):
+    if ADMIT_FAILED_TOKEN not in line:
+        record = MIGRATION.parse_server_event(side, line)
+        if (record is not None and record.kind == "migration_failed"
+                and record.fields.get("operation") == "commit;"):
+            require("operation=commit; see the server log" in line,
+                    f"unexpected migration failure operation format: {line}")
+            record.fields["operation"] = "commit"
+        return record
+    fields = MIGRATION.parse_fields(line)
+    MIGRATION.require_fields(fields, ("player", "transferId"), ADMIT_FAILED_TOKEN)
+    MIGRATION.canonical_uuid(fields["player"], "ADMIT_FAILED player")
+    MIGRATION.require_transfer_id(fields["transferId"], "ADMIT_FAILED transferId")
+    return MIGRATION.event("migration_admit_failed", side, fields, line)
+
+
+def _parse_session_three_client_event(side, line):
+    fields = MIGRATION.parse_fields(line)
+    if fields.get("session") != "3":
+        return None
+    if TRANSFER_CONNECT_TOKEN in line:
+        MIGRATION.require_fields(fields, ("name", "uuid", "session", "host", "port", "intent"),
+                                 TRANSFER_CONNECT_TOKEN)
+        require(fields["intent"] == "transfer", "session 3 retry did not use TRANSFER intent")
+        MIGRATION.canonical_uuid(fields["uuid"], "TRANSFER_CONNECT uuid")
+        return MIGRATION.event("transfer_connect", side, fields, line)
+    if TRANSFERRED_PLACED_TOKEN in line:
+        MIGRATION.require_fields(fields, ("name", "uuid", "session", "x", "y", "z"),
+                                 TRANSFERRED_PLACED_TOKEN)
+        MIGRATION.canonical_uuid(fields["uuid"], "TRANSFERRED_PLACED uuid")
+        for axis in ("x", "y", "z"):
+            MIGRATION.require_float(fields[axis], "TRANSFERRED_PLACED " + axis)
+        return MIGRATION.event("transferred_placed", side, fields, line)
+    return None
+
+
+def parse_fault_client_event(side, line):
+    if JOIN_RETRY_WAIT_TOKEN in line or JOIN_RETRY_CONNECT_TOKEN in line:
+        waiting = JOIN_RETRY_WAIT_TOKEN in line
+        token = JOIN_RETRY_WAIT_TOKEN if waiting else JOIN_RETRY_CONNECT_TOKEN
+        fields = MIGRATION.parse_fields(line)
+        required = ("name", "uuid", "session", "retry", "restore", "replay")
+        if not waiting:
+            required += ("host", "port")
+        MIGRATION.require_fields(fields, required, token)
+        require(MIGRATION.require_int(fields["session"], token + " session") == (2 if waiting else 3),
+                f"{token} has the wrong client session")
+        require(fields["retry"] in ("transfer", "login"), f"invalid join retry: {fields}")
+        require(fields["restore"] in ("retained", "none"), f"invalid join restore: {fields}")
+        require(fields["replay"] == "none", f"join retry replay must be none: {fields}")
+        MIGRATION.canonical_uuid(fields["uuid"], token + " uuid")
+        return MIGRATION.event("join_retry_wait" if waiting else "join_retry_connect",
+                               side, fields, line)
+    session_three = _parse_session_three_client_event(side, line)
+    if session_three is not None:
+        return session_three
+    return MIGRATION.parse_recovery_client_event(side, line)
+
+
+def collect_fault_client_log_events(path):
+    records = []
+    for line in Path(path).read_text(errors="replace").splitlines():
+        record = parse_fault_client_event("C", line)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def collect_fault_server_log_events(path, side):
+    records = []
+    for line in Path(path).read_text(errors="replace").splitlines():
+        record = parse_fault_server_event(side, line)
+        if record is None:
+            record = MIGRATION.parse_player_event(side, line)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def parse_authority_snapshot(output):
+    lines = [line for line in output.splitlines() if AUTHORITY_SNAPSHOT_TOKEN in line]
+    require(len(lines) == 1, f"expected one authority snapshot, got {len(lines)}")
+    fields = MIGRATION.parse_fields(lines[0])
+    required = {"node", "player", "epoch", "owner", "state", "source", "target",
+                "transferId", "checksum", "snapshotSize", "transferSent",
+                "restoreRequired", "snapshotBytes"}
+    require(set(fields) == required, f"authority snapshot has wrong fields: {fields}")
+    snapshot = dict(fields)
+    snapshot["player"] = MIGRATION.canonical_uuid(fields["player"], "authority player")
+    snapshot["epoch"] = MIGRATION.require_int(fields["epoch"], "authority epoch")
+    snapshot["snapshotSize"] = MIGRATION.require_int(fields["snapshotSize"], "authority snapshotSize")
+    snapshot["snapshotBytes"] = MIGRATION.require_int(fields["snapshotBytes"], "authority snapshotBytes")
+    require(snapshot["epoch"] > 0 and snapshot["snapshotSize"] > 0 and snapshot["snapshotBytes"] >= 0,
+            f"invalid authority epoch or snapshot size: {snapshot}")
+    MIGRATION.require_transfer_id(fields["transferId"], "authority transferId")
+    MIGRATION.require_checksum(fields["checksum"], "authority checksum")
+    require(fields["state"] in ("COMMITTED", "ACTIVE"), f"unexpected authority state: {fields}")
+    for key in ("transferSent", "restoreRequired"):
+        require(fields[key] in ("true", "false"), f"authority {key} is not boolean: {fields}")
+        snapshot[key] = fields[key] == "true"
+    snapshot["owner"] = "" if fields["owner"] == "-" else fields["owner"]
+    require(bool(snapshot["restoreRequired"]) == (snapshot["snapshotBytes"] > 0),
+            f"authority restoreRequired and snapshot bytes disagree: {snapshot}")
+    return snapshot
+
+
+def fault_event_sequence(spec):
+    if spec["rpc"] == "MarkTransferSent":
+        return (
+            ("migration_sealed", None), ("migration_target_ready", None),
+            ("transfer_request", 1), ("transfer_hold", 1),
+            ("fault_proxy_injected", None), ("migration_failed", None),
+            ("migration_committed", None), ("migration_transfer_sent", None),
+            ("transfer_connect", 2), ("migration_admitted", None),
+            ("client_reconnected", 2), ("transferred_ready", 2),
+            ("transferred_placed", 2), ("client_disconnected", 2),
+        )
+    retry_kind = "transfer_connect" if spec["retry"] == "transfer" else "login_connect"
+    sequence = [
+        ("migration_sealed", None), ("migration_target_ready", None),
+        ("migration_committed", None), ("migration_transfer_sent", None),
+        ("transfer_request", 1), ("transfer_connect", 2),
+        ("fault_proxy_injected", None), ("migration_admit_failed", None),
+        ("join_retry_wait", 2), (retry_kind, 3), ("join_retry_connect", 3),
+        ("migration_admitted", None), ("client_reconnected", 3),
+        ("transferred_ready", 3),
+    ]
+    if spec["retry"] == "transfer":
+        sequence.append(("transferred_placed", 3))
+    sequence.append(("client_disconnected", 3))
+    return tuple(sequence)
+
+
+def validate_fault_event_sequence(spec, events):
+    by_kind = {}
+    for record in events:
+        by_kind.setdefault(record.kind, []).append(record)
+
+    def one(kind, session=None):
+        candidates = by_kind.get(kind, [])
+        if session is not None:
+            candidates = [record for record in candidates
+                          if MIGRATION.require_int(record.fields.get("session", "1"),
+                                                   kind + " session") == session]
+        require(len(candidates) == 1,
+                f"{spec['name']}: expected one {kind} session={session}, got {len(candidates)}")
+        return candidates[0]
+
+    ordered = []
+    for kind, session in fault_event_sequence(spec):
+        record = one(kind, session)
+        ordered.append(record)
+    positions = [events.index(record) for record in ordered]
+    require(positions == sorted(positions), f"{spec['name']}: fault events are out of order")
+    require(not by_kind.get("client_error"), f"{spec['name']}: client emitted ERROR")
+    require(not by_kind.get("recovery_admitted"),
+            f"{spec['name']}: RPC fault used the B-JVM recovery shortcut")
+    proxy = one("fault_proxy_injected")
+    require(proxy.side == spec["side"] and proxy.fields.get("rpc") == spec["rpc"]
+            and proxy.fields.get("mode") == spec["mode"] and proxy.fields.get("count") == "1",
+            f"{spec['name']}: proxy injection does not match the selected window")
+    if spec["rpc"] == "MarkTransferSent":
+        require(one("migration_failed").fields.get("operation") == "commit",
+                "Mark fault did not fail the exact source commit operation")
+        require(not by_kind.get("migration_admit_failed"),
+                "Mark fault unexpectedly reached JoinComplete failure")
+        require(not by_kind.get("join_retry_wait") and not by_kind.get("join_retry_connect"),
+                "Mark fault used a join retry control")
+    else:
+        require(not by_kind.get("migration_failed"),
+                "Join fault unexpectedly failed the source commit")
+        wait = one("join_retry_wait", 2)
+        connect = one("join_retry_connect", 3)
+        for record, session in ((wait, 2), (connect, 3)):
+            require(record.fields.get("retry") == spec["retry"]
+                    and record.fields.get("restore") == spec["restore"]
+                    and record.fields.get("replay") == "none",
+                    f"{spec['name']}: wrong retry/restore/replay control evidence")
+        if spec["retry"] == "transfer":
+            require(one("transfer_connect", 3).fields.get("intent") == "transfer",
+                    "join retry did not use TRANSFER intent")
+            require(not by_kind.get("login_connect"),
+                    "pre-ACTIVE join retry used ordinary LOGIN")
+        else:
+            require(one("login_connect", 3).fields.get("intent") == "login",
+                    "post-ACTIVE join retry did not use ordinary LOGIN")
+            require(not [record for record in by_kind.get("transfer_connect", [])
+                         if record.fields.get("session") == "3"],
+                    "post-ACTIVE join retry reused TRANSFER intent")
+            require(not [record for record in by_kind.get("transferred_placed", [])
+                         if record.fields.get("session") == "3"],
+                    "post-ACTIVE LOGIN replayed block placement")
+    return ordered
+
+
+def fault_expected_identity(events):
+    sealed = [record for record in events if record.kind == "migration_sealed"]
+    require(len(sealed) == 1, f"expected one SEALED record, got {len(sealed)}")
+    fields = sealed[0].fields
+    expected = {
+        "player": MIGRATION.canonical_uuid(fields["player"], "SEALED player"),
+        "transferId": MIGRATION.require_transfer_id(fields["transferId"], "SEALED transferId"),
+        "epoch": MIGRATION.require_int(fields["epoch"], "SEALED epoch"),
+        "checksum": MIGRATION.require_checksum(fields["checksum"], "SEALED checksum"),
+    }
+    for record in events:
+        player = record.fields.get("player", record.fields.get("uuid"))
+        if player is not None:
+            require(MIGRATION.canonical_uuid(player, record.kind + " player") == expected["player"],
+                    f"{record.kind} player identity drifted")
+        if "transferId" in record.fields:
+            require(record.fields["transferId"] == expected["transferId"],
+                    f"{record.kind} transferId identity drifted")
+        if "epoch" in record.fields:
+            require(MIGRATION.require_int(record.fields["epoch"], record.kind + " epoch")
+                    == expected["epoch"], f"{record.kind} epoch identity drifted")
+        if "checksum" in record.fields:
+            require(record.fields["checksum"] == expected["checksum"],
+                    f"{record.kind} checksum identity drifted")
+    return expected
+
+
+def validate_fault_authority(spec, expected, before, after):
+    # PrepareJoin is target-authorized. ACTIVE restore=false proves no replay;
+    # it is not evidence about the authority's physical snapshot bucket deletion.
+    require(before["node"] == TARGET_NODE and after["node"] == TARGET_NODE,
+            "authority PrepareJoin probe must run as the target node")
+    for label, snapshot in (("before", before), ("after", after)):
+        for key, wanted in expected.items():
+            require(snapshot[key] == wanted,
+                    f"{spec['name']} {label} authority {key} does not match SEALED")
+        require(snapshot["source"] == SOURCE_NODE and snapshot["target"] == TARGET_NODE,
+                f"{spec['name']} {label} authority source/target drifted")
+    before_sent = spec["mode"] == "after-response-loss" or spec["rpc"] == "JoinComplete"
+    before_state = "ACTIVE" if spec["name"] == "join-after-response-loss" else "COMMITTED"
+    before_restore = before_state != "ACTIVE"
+    require(before["state"] == before_state and before["transferSent"] is before_sent
+            and before["restoreRequired"] is before_restore,
+            f"{spec['name']}: incorrect post-failure authority state: {before}")
+    require(before["owner"] == TARGET_NODE,
+            f"{spec['name']}: source regained ownership after injection")
+    after_state = "COMMITTED" if spec["rpc"] == "MarkTransferSent" else "ACTIVE"
+    after_restore = spec["rpc"] == "MarkTransferSent"
+    require(after["state"] == after_state and after["transferSent"] is True
+            and after["restoreRequired"] is after_restore and after["owner"] == TARGET_NODE,
+            f"{spec['name']}: incorrect post-retry authority state: {after}")
+    return {
+        "after_failure": before,
+        "after_retry": after,
+    }
+
+
+def fault_client_command(gradle, port, spec):
+    command = list(MIGRATION.client_command(gradle, port, recovery=False))
+    require(command[-1].startswith("--args="), "unexpected real-client Gradle arguments")
+    if spec["rpc"] == "MarkTransferSent":
+        command[-1] += " --pause-before-transfer"
+    else:
+        command[-1] += f" --join-failure-recovery {spec['retry']}"
+    return command
+
+
+def wait_fault_client_session(client, token, kind, session, seconds, events):
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, f"timed out waiting for {kind} session {session}")
+        record = MIGRATION.wait_client_event(client, token, kind, remaining, events,
+                                             parser=parse_fault_client_event)
+        actual = MIGRATION.require_int(record.fields.get("session", "1"), kind + " session")
+        if actual == session:
+            return record
+        require(actual < session, f"{kind} moved backwards from session {session} to {actual}")
+
+
+def read_play_time(directory, player_uuid):
+    path = Path(directory) / "world" / "players" / "stats" / f"{player_uuid}.json"
+    value = json.loads(path.read_text())
+    require(isinstance(value, dict), f"stats root is not an object: {path}")
+    custom = value.get("stats", {}).get("minecraft:custom", {})
+    play_time = custom.get("minecraft:play_time")
+    require(type(play_time) is int and play_time >= 0,
+            f"stats play_time is not a non-negative integer: {path}")
+    return play_time
+
+
+def validate_fault_full_logs(spec, a_events, b_events, c_events):
+    combined = [*a_events, *b_events, *c_events]
+    expected_keys = set()
+    for kind, session in fault_event_sequence(spec):
+        if kind in ("fault_proxy_injected", "migration_failed"):
+            continue
+        key = (kind, session)
+        expected_keys.add(key)
+        actual = [record for record in combined if record.kind == kind
+                  and (session is None or MIGRATION.require_int(
+                      record.fields.get("session", "1"), kind + " session") == session)]
+        require(len(actual) == 1,
+                f"{spec['name']}: full logs contain {len(actual)} {kind} session={session}")
+    optional = set()
+    if spec["rpc"] == "JoinComplete":
+        optional = {("client_reconnected", 2), ("transferred_ready", 2),
+                    ("transferred_placed", 2)}
+    counted_kinds = {kind for kind, _session in expected_keys}
+    for record in combined:
+        if record.kind not in counted_kinds:
+            continue
+        session = MIGRATION.require_int(record.fields.get("session", "1"),
+                                        record.kind + " session")
+        key = (record.kind, session)
+        require((record.kind, None) in expected_keys or key in expected_keys or key in optional,
+                f"{spec['name']}: unexpected full-log event {key}")
+    failures = [record for record in combined if record.kind == "migration_failed"]
+    if spec["rpc"] == "MarkTransferSent":
+        require(failures and all(record.fields.get("operation") == "commit" for record in failures),
+                "full logs contain an unexpected source operation failure")
+    else:
+        require(not failures, "Join window contains an unexpected source commit failure")
+    require(not any(record.kind == "client_error" for record in combined),
+            "fault-window client log contains ERROR")
+
+
+def scan_fault_forbidden(spec, paths):
+    total_admit_failures = 0
+    for path in paths:
+        text = Path(path).read_text(errors="replace")
+        for literal in MIGRATION.MIGRATION_FORBIDDEN_LITERALS:
+            lines = [line for line in text.splitlines() if literal in line]
+            if literal == "LOOM_PLAYER_MIGRATION_FAILED" and spec["rpc"] == "MarkTransferSent":
+                require(all("operation=commit" in line for line in lines),
+                        f"unexpected source operation failure in {path}")
+            else:
+                require(not lines, f"forbidden migration condition {literal!r} in {path}")
+        for pattern in MIGRATION.MIGRATION_FORBIDDEN_PATTERNS:
+            require(pattern.search(text) is None,
+                    f"forbidden migration condition {pattern.pattern!r} in {path}")
+        total_admit_failures += text.count(ADMIT_FAILED_TOKEN)
+    if spec["rpc"] == "JoinComplete":
+        require(total_admit_failures == 1,
+                f"expected one ADMIT_FAILED across formal logs, got {total_admit_failures}")
+    else:
+        require(total_admit_failures == 0, "unexpected ADMIT_FAILED in formal logs")
+
+
 # -------------------------------------------------------------- validation
 
 DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -1398,6 +1826,47 @@ def stop_remote_server(process, timeout=SERVER_STOP_TIMEOUT):
 
 # ------------------------------------------------------------ launch scripts
 
+def package_fault_proxy(args, root, destination):
+    """Compile the test proxy and stage a self-contained remote test classpath."""
+    module = args.loom / "java" / "region-client"
+    pom = module / "pom.xml"
+    require(pom.is_file(), f"fault-proxy Maven module is missing: {pom}")
+    destination = Path(destination)
+    require(not destination.exists(), f"fault-proxy staging already exists: {destination}")
+    classpath_file = root / "fault-proxy-classpath.txt"
+    build_log = root / "logs" / "fault-proxy-package.log"
+    build_log.parent.mkdir(parents=True, exist_ok=True)
+    argv = [*GAMEPLAY.maven_prefix(), "-f", str(pom), "-q", "-DskipTests", "test-compile",
+            "dependency:build-classpath", "-Dmdep.includeScope=test",
+            f"-Dmdep.outputFile={classpath_file}"]
+    try:
+        with build_log.open("wb") as output:
+            completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output,
+                                       stderr=subprocess.STDOUT, timeout=DEPLOY_TIMEOUT)
+    except subprocess.TimeoutExpired as exception:
+        raise MigrationError("fault-proxy Maven packaging timed out") from exception
+    require(completed.returncode == 0,
+            "fault-proxy Maven packaging failed:\n" + GAMEPLAY.tail(build_log.read_text(errors="replace")))
+    entries = classpath_file.read_text().strip().split(os.pathsep)
+    require(entries and all(entries), "Maven returned an empty fault-proxy classpath")
+    destination.mkdir(parents=True)
+    shutil.copytree(module / "target" / "classes", destination / "classes")
+    shutil.copytree(module / "target" / "test-classes", destination / "test-classes")
+    lib = destination / "lib"
+    lib.mkdir()
+    names = set()
+    for entry in entries:
+        jar = Path(entry)
+        require(jar.is_file(), f"fault-proxy dependency is missing: {jar}")
+        require(jar.name not in names, f"duplicate fault-proxy dependency name: {jar.name}")
+        names.add(jar.name)
+        shutil.copyfile(jar, lib / jar.name)
+    proxy_class = destination / "test-classes" / "mc" / "weavery" / "loom" / "region" / "SessionFaultProxy.class"
+    require(proxy_class.is_file(), f"compiled fault proxy is missing: {proxy_class}")
+    (destination / "SessionAuthorityProbe.java").write_text(AUTHORITY_PROBE_SOURCE)
+    return destination
+
+
 def _setsid_wrapper(inner_script):
     return (
         "set -e\n"
@@ -1429,6 +1898,49 @@ def sidecar_script(binary, identity, node_id, authority, listen, checkpoint_stor
     inner = (f"echo $$ > {shlex.quote(pid_path)}\n"
              f"exec {shlex.join(argv)} > {shlex.quote(log_path)} 2>&1")
     return _setsid_wrapper(inner)
+
+
+def fault_proxy_script(java, directory, target, spec, log_path, pid_path):
+    validate_loopback_address(target, "fault-proxy target")
+    classpath = f"{directory}/classes:{directory}/test-classes:{directory}/lib/*"
+    argv = [java, "-cp", classpath, FAULT_PROXY_MAIN_CLASS,
+            f"--target={target}", f"--rpc={spec['rpc']}",
+            f"--mode={spec['mode']}", "--port=0"]
+    inner = (f"echo $$ > {shlex.quote(pid_path)}\n"
+             f"exec {shlex.join(argv)} > {shlex.quote(log_path)} 2>&1")
+    return _setsid_wrapper(inner)
+
+
+def launch_fault_proxy(args, root, host, spec, target, register_process):
+    directory = f"{host.root}/fault-proxy"
+    remote_log = f"{host.root}/logs/fault-proxy-{spec['node']}.log"
+    remote_pid = f"{host.root}/logs/fault-proxy-{spec['node']}.pid"
+    proxy = host.launch_process(
+        f"fault-proxy-{spec['node']}",
+        fault_proxy_script(args.node_java, directory, target, spec, remote_log, remote_pid),
+        remote_log, remote_pid, None, root / "logs" / f"fault-proxy-{spec['node']}.log")
+    register_process(proxy)
+    for line in proxy.lines(SSH_COMMAND_TIMEOUT, 0):
+        if FAULT_PROXY_READY_TOKEN in line:
+            address = parse_fault_proxy_ready(line)
+            validate_loopback_address(address, "fault-proxy listen")
+            print(f"{host.label}: {spec['name']} proxy={address} target={target}", flush=True)
+            return proxy, address
+    raise MigrationError(f"{proxy.label}: timed out waiting for {FAULT_PROXY_READY_TOKEN}")
+
+
+def capture_fault_authority(host, java, sidecar_address, player_uuid):
+    directory = f"{host.root}/fault-proxy"
+    classpath = f"{directory}/classes:{directory}/test-classes:{directory}/lib/*"
+    source = f"{directory}/SessionAuthorityProbe.java"
+    argv = [java, "--class-path", classpath, source, sidecar_address,
+            TARGET_NODE, player_uuid]
+    output = host.text(shlex.join(argv), timeout=SSH_COMMAND_TIMEOUT)
+    snapshot = parse_authority_snapshot(output)
+    print(f"{host.label}: authority {snapshot['state']} owner={snapshot['owner'] or '-'} "
+          f"transferSent={snapshot['transferSent']} restoreRequired={snapshot['restoreRequired']}",
+          flush=True)
+    return snapshot
 
 
 def server_script(java, paperclip, server_directory, process_directory, name, heap="2g",
@@ -1722,6 +2234,7 @@ def prepare_binaries(args, root):
 
 def run(args, root):
     control_only = args.stop_after_control_sidecars
+    fault_spec = fault_window_spec(getattr(args, "fault_window", None))
     if not control_only:
         MIGRATION.validate_fixture()
         gradle = GAMEPLAY.gradle_prefix()
@@ -1767,6 +2280,8 @@ def run(args, root):
             print(f"{host.label}: one-time directory {host.root}", flush=True)
 
         staging = root / "staging"
+        fault_package = (package_fault_proxy(args, root, staging / "fault-proxy")
+                         if fault_spec is not None else None)
         deploy_vps = staging / "deploy-vps"
         (deploy_vps / "bin").mkdir(parents=True)
         (deploy_vps / "keys").mkdir(parents=True)
@@ -1785,6 +2300,8 @@ def run(args, root):
             os.chmod(deploy / "bin" / "loom-sidecar", 0o755)
             if not control_only:
                 shutil.copyfile(args.paperclip, deploy / "paperclip.jar")
+            if fault_package is not None:
+                shutil.copytree(fault_package, deploy / "fault-proxy")
             host.push_tree(deploy, host.root)
             _make_remote_directories(host, "logs", "proc")
             if not control_only:
@@ -1887,12 +2404,16 @@ def run(args, root):
         "sidecar_grpc": dict(grpc_addresses),
         "stage": (CONTROL_SIDECARS_STAGE if control_only else
                   "target_jvm_recovery" if args.fault_after_transfer_sent
+                  else "rpc_fault_window" if fault_spec is not None
                   else "migration_acceptance"),
         **({} if control_only else {
             "scope": ("real-player-multimachine-target-jvm-recovery"
                       if args.fault_after_transfer_sent
+                      else "real-player-multimachine-rpc-fault-window"
+                      if fault_spec is not None
                       else "real-player-multimachine-migration"),
         }),
+        **({"fault_window": fault_spec["name"]} if fault_spec is not None else {}),
         "artifact_source": artifact_source,
         "artifacts": artifacts,
         "minecraft_started": not control_only,
@@ -1911,6 +2432,17 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
             remote_processes.append(process)
             stack.callback(process.stop)
 
+        fault_spec = fault_window_spec(getattr(args, "fault_window", None))
+        fault_proxy = None
+        fault_proxy_address = None
+        jvm_grpc_addresses = dict(grpc_addresses)
+        if fault_spec is not None:
+            fault_host = node_a if fault_spec["node"] == SOURCE_NODE else node_b
+            fault_proxy, fault_proxy_address = launch_fault_proxy(
+                args, root, fault_host, fault_spec, grpc_addresses[fault_spec["node"]],
+                register_process)
+            jvm_grpc_addresses[fault_spec["node"]] = fault_proxy_address
+
         setup_plan = (
             (node_a, "a", SOURCE_NODE, SETUP_SPEC_A, SOURCE_REGION, SOURCE_REGION_TEXT),
             (node_b, "b", TARGET_NODE, SETUP_SPEC_B, TARGET_REGION, TARGET_REGION_TEXT),
@@ -1923,7 +2455,7 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
         for host, short, node, spec, region, region_text in setup_plan:
             server_directory = f"{host.root}/server"
             setup_stage = staging / f"setup-{short}"
-            render_remote_setup_server(setup_stage, node, grpc_addresses[node],
+            render_remote_setup_server(setup_stage, node, jvm_grpc_addresses[node],
                                        [region_text])
             host.push_tree(setup_stage, server_directory)
             if args.vanilla_jar is not None:
@@ -1967,7 +2499,7 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
             server_directory = f"{host.root}/server"
             formal_stage = staging / f"formal-{short}"
             render_remote_formal_server(formal_stage, node, ports[short],
-                                        grpc_addresses[node], [region_text])
+                                        jvm_grpc_addresses[node], [region_text])
             host.push_tree(formal_stage, server_directory)
             server = host.launch_process(
                 f"server-{short}",
@@ -2035,8 +2567,11 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
             print(f"target JVM restarted after TRANSFER_SENT; epoch={epochs['b']}", flush=True)
             return server
 
-        client = GAMEPLAY.ClientProcess(MIGRATION.client_command(gradle, local_a,
-                                                                  recovery=args.fault_after_transfer_sent),
+        client_command = (fault_client_command(gradle, local_a, fault_spec)
+                          if fault_spec is not None else
+                          MIGRATION.client_command(gradle, local_a,
+                                                   recovery=args.fault_after_transfer_sent))
+        client = GAMEPLAY.ClientProcess(client_command,
                                         GAMEPLAY.REPO_ROOT,
                                         root / "logs" / "client.log", PLAYER_NAME)
         clients.append(client)
@@ -2047,7 +2582,10 @@ def _run_gameplay(args, root, stack, gradle, children, clients, forwards,
                                servers["a"], servers["b"], node_a, node_b,
                                local_a, local_b, ports, epochs, control_port,
                                authority, coordinator,
-                               restart_target=restart_target if args.fault_after_transfer_sent else None)
+                               restart_target=restart_target if args.fault_after_transfer_sent else None,
+                               fault_proxy=fault_proxy,
+                               fault_proxy_address=fault_proxy_address,
+                               jvm_grpc_addresses=jvm_grpc_addresses)
         except BaseException:
             _print_diagnostics(hosts, remote_processes, children, clients, forwards)
             raise
@@ -2066,10 +2604,18 @@ def _cleanup_remote(host):
 
 def _handoff(args, root, stack, gradle, children, client, events, server_a,
              server_b, node_a, node_b, local_a, local_b, ports, epochs, control_port,
-             authority, coordinator, restart_target=None):
+             authority, coordinator, restart_target=None, fault_proxy=None,
+             fault_proxy_address=None, jvm_grpc_addresses=None):
     workspace = root / "remote-audit"
     server_a_directory = f"{node_a.root}/server"
     server_b_directory = f"{node_b.root}/server"
+    fault_spec = fault_window_spec(getattr(args, "fault_window", None))
+    mark_fault = fault_spec is not None and fault_spec["rpc"] == "MarkTransferSent"
+    join_fault = fault_spec is not None and fault_spec["rpc"] == "JoinComplete"
+    no_replay_login = fault_spec is not None and fault_spec["name"] == "join-after-response-loss"
+    fault_before = None
+    fault_after = None
+    jvm_grpc_addresses = jvm_grpc_addresses or {}
 
     ready_line = client.wait_for_text(GAMEPLAY.CLIENT_READY,
                                       GAMEPLAY.CLIENT_READY_TIMEOUT)
@@ -2141,12 +2687,37 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
     a_release_offset = remote_offset(server_a)
     commit = f"loom-player-migration commit {player_uuid} 127.0.0.1 {local_b}"
     print(f"A console: {commit}", flush=True)
+    fault_proxy_offset = remote_offset(fault_proxy) if fault_spec is not None else 0
     server_a.command(commit)
+    if mark_fault:
+        # The first commit fails after queuing one packet but before its success logs.
+        MIGRATION.wait_client_event(client, TRANSFER_REQUEST_TOKEN, "transfer_request",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+                                    parser=parse_fault_client_event)
+        MIGRATION.wait_client_event(client, TRANSFER_HOLD_TOKEN, "transfer_hold",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+                                    parser=parse_fault_client_event)
+        client.assert_no_token(TRANSFER_CONNECT_TOKEN, "the MarkTransferSent failure")
+        remote_event(fault_proxy, "A", parse_fault_proxy_event, "fault_proxy_injected",
+                     GAMEPLAY.SERVER_READY_TIMEOUT, fault_proxy_offset, events)
+        failed = remote_event(server_a, "A", MIGRATION.parse_server_event, "migration_failed",
+                              GAMEPLAY.SERVER_READY_TIMEOUT, a_release_offset, events)
+        require(failed.fields.get("operation") == "commit",
+                "the injected Mark failure did not fail the source commit")
+        # Do not re-read the expected failure while waiting for the retry's success.
+        a_release_offset = remote_offset(server_a)
+        fault_before = capture_fault_authority(
+            node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
+        print(f"A console exact retry: {commit}", flush=True)
+        server_a.command(commit)
     remote_event(server_a, "A", MIGRATION.parse_server_event, "migration_committed",
                  GAMEPLAY.SERVER_READY_TIMEOUT, a_release_offset, events)
     transfer_sent = remote_event(
         server_a, "A", MIGRATION.parse_server_event, "migration_transfer_sent",
         GAMEPLAY.SERVER_READY_TIMEOUT, a_release_offset, events)
+    if mark_fault:
+        fault_after = capture_fault_authority(
+            node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
     require(MIGRATION.require_int(transfer_sent.fields["port"], "TRANSFER_SENT port")
             == local_b,
             f"TRANSFER_SENT destination port {transfer_sent.fields['port']} != {local_b}")
@@ -2155,8 +2726,11 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
     recovery = args.fault_after_transfer_sent
     recovery_parser = MIGRATION.parse_recovery_client_event if recovery else None
     previous_server_b_log = server_b.log if recovery else None
-    MIGRATION.wait_client_event(client, TRANSFER_REQUEST_TOKEN, "transfer_request",
-                                GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+    if not mark_fault:
+        MIGRATION.wait_client_event(
+            client, TRANSFER_REQUEST_TOKEN, "transfer_request",
+            GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+            parser=parse_fault_client_event if join_fault else recovery_parser)
     if recovery:
         MIGRATION.wait_client_event(client, TRANSFER_HOLD_TOKEN, "transfer_hold",
                                     GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
@@ -2183,8 +2757,39 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         MIGRATION.wait_client_event(client, LOGIN_CONNECT_TOKEN, "login_connect",
                                     GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
     else:
-        MIGRATION.wait_client_event(client, TRANSFER_CONNECT_TOKEN, "transfer_connect",
-                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events)
+        if mark_fault:
+            client.send_line("resume-transfer")
+        MIGRATION.wait_client_event(
+            client, TRANSFER_CONNECT_TOKEN, "transfer_connect",
+            GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+            parser=parse_fault_client_event if fault_spec is not None else None)
+    retry_b_join_offset = b_join_offset
+    if join_fault:
+        remote_event(server_b, "B", MIGRATION.parse_player_event, "b_player_joined",
+                     GAMEPLAY.CLIENT_READY_TIMEOUT, b_join_offset, events)
+        remote_event(fault_proxy, "B", parse_fault_proxy_event, "fault_proxy_injected",
+                     GAMEPLAY.SERVER_READY_TIMEOUT, fault_proxy_offset, events)
+        remote_event(server_b, "B", parse_fault_server_event, "migration_admit_failed",
+                     GAMEPLAY.CLIENT_READY_TIMEOUT, b_join_offset, events)
+        fault_before = capture_fault_authority(
+            node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
+        # ADMIT_FAILED is observed by the runner; abort the failed client session
+        # before asking it to perform the same-process controlled retry.
+        client.send_line("abort-join")
+        MIGRATION.wait_client_event(client, JOIN_RETRY_WAIT_TOKEN, "join_retry_wait",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+                                    parser=parse_fault_client_event)
+        client.send_line("retry-join")
+        retry_b_join_offset = remote_offset(server_b)
+        retry_token = TRANSFER_CONNECT_TOKEN if fault_spec["retry"] == "transfer" else LOGIN_CONNECT_TOKEN
+        retry_kind = "transfer_connect" if fault_spec["retry"] == "transfer" else "login_connect"
+        MIGRATION.wait_client_event(client, retry_token, retry_kind,
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+                                    parser=parse_fault_client_event)
+        # openSession emits the real intent before JOIN_RETRY_CONNECT.
+        MIGRATION.wait_client_event(client, JOIN_RETRY_CONNECT_TOKEN, "join_retry_connect",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events,
+                                    parser=parse_fault_client_event)
     admitted = remote_event(server_b, "B", MIGRATION.parse_server_event,
                             "migration_admitted", GAMEPLAY.CLIENT_READY_TIMEOUT,
                             b_join_offset, events)
@@ -2196,14 +2801,28 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         remote_event(server_b, "B", parse_recovery_server_event,
                      "recovery_admitted", GAMEPLAY.CLIENT_READY_TIMEOUT,
                      b_join_offset, events)
+    if join_fault:
+        fault_after = capture_fault_authority(
+            node_b, args.node_java, jvm_grpc_addresses[TARGET_NODE], player_uuid)
     remote_event(server_b, "B", MIGRATION.parse_player_event, "b_player_joined",
-                 GAMEPLAY.CLIENT_READY_TIMEOUT, b_join_offset, events)
-    MIGRATION.wait_client_event(client, RECONNECTED_TOKEN, "client_reconnected",
-                                GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
-    transferred_ready = MIGRATION.wait_client_event(
-        client, TRANSFERRED_READY_TOKEN, "transferred_ready",
-        GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+                 GAMEPLAY.CLIENT_READY_TIMEOUT, retry_b_join_offset, events)
+    if fault_spec is not None:
+        final_client_session = 2 if mark_fault else 3
+        wait_fault_client_session(client, RECONNECTED_TOKEN, "client_reconnected",
+                                  final_client_session, GAMEPLAY.CLIENT_READY_TIMEOUT, events)
+        transferred_ready = wait_fault_client_session(
+            client, TRANSFERRED_READY_TOKEN, "transferred_ready", final_client_session,
+            GAMEPLAY.CLIENT_READY_TIMEOUT, events)
+    else:
+        MIGRATION.wait_client_event(client, RECONNECTED_TOKEN, "client_reconnected",
+                                    GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
+        transferred_ready = MIGRATION.wait_client_event(
+            client, TRANSFERRED_READY_TOKEN, "transferred_ready",
+            GAMEPLAY.CLIENT_READY_TIMEOUT, events, parser=recovery_parser)
     for axis, expected in zip(("x", "y", "z"), TARGET_SPAWN):
+        if no_replay_login:
+            MIGRATION.require_float(transferred_ready.fields[axis], "LOGIN retry position " + axis)
+            continue
         MIGRATION.require_close(
             MIGRATION.require_float(transferred_ready.fields[axis],
                                     "TRANSFERRED_READY " + axis),
@@ -2214,30 +2833,41 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
                      a_release_offset, events)
         remote_event(server_a, "A", MIGRATION.parse_player_event, "a_player_left",
                      GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, a_release_offset, events)
-    MIGRATION.wait_client_event(client, TRANSFERRED_PLACED_TOKEN, "transferred_placed",
-                                GAMEPLAY.CLIENT_PLACED_TIMEOUT, events, parser=recovery_parser)
-    print(("player recovered with ordinary LOGIN after B JVM crash and placed "
-           if recovery else "player transferred with TRANSFER intent and placed ")
-          + "the second gold block on B", flush=True)
+    if no_replay_login:
+        print("post-ACTIVE ordinary LOGIN resumed without snapshot or placement replay", flush=True)
+    elif fault_spec is not None:
+        wait_fault_client_session(client, TRANSFERRED_PLACED_TOKEN, "transferred_placed",
+                                  final_client_session, GAMEPLAY.CLIENT_PLACED_TIMEOUT, events)
+        print("RPC fault retry placed the second gold block on B", flush=True)
+    else:
+        MIGRATION.wait_client_event(client, TRANSFERRED_PLACED_TOKEN, "transferred_placed",
+                                    GAMEPLAY.CLIENT_PLACED_TIMEOUT, events, parser=recovery_parser)
+        print(("player recovered with ordinary LOGIN after B JVM crash and placed "
+               if recovery else "player transferred with TRANSFER intent and placed ")
+              + "the second gold block on B", flush=True)
 
     save_b = GAMEPLAY.ordinary_save(server_b)
     bundle_b_online = pull_audit_bundle(
         node_b, server_b_directory, player_uuid, SECOND_CHUNK,
         workspace / "audit-b-online")
-    play_time_b_online, _ = run_local_audit(
-        gradle, bundle_b_online, player_uuid, SECOND_CHUNK, SECOND_TARGET,
-        root / "logs" / "audit-b-online.log", "target online gameplayDiskAudit",
-        children, stack)
+    if no_replay_login:
+        play_time_b_online = read_play_time(bundle_b_online, player_uuid)
+    else:
+        play_time_b_online, _ = run_local_audit(
+            gradle, bundle_b_online, player_uuid, SECOND_CHUNK, SECOND_TARGET,
+            root / "logs" / "audit-b-online.log", "target online gameplayDiskAudit",
+            children, stack)
     client.assert_alive("the target online audit")
 
-    negative_directory = pull_audit_bundle(
-        node_a, server_a_directory, player_uuid, SECOND_CHUNK,
-        workspace / "audit-a-second-block", require_region=False)
-    run_negative_audit(
-        gradle, negative_directory, player_uuid, SECOND_CHUNK, SECOND_TARGET,
-        root / "logs" / "audit-a-second-block.log",
-        "source second-block audit", children, stack)
-    print("source has no post-migration block; only B wrote it", flush=True)
+    if not no_replay_login:
+        negative_directory = pull_audit_bundle(
+            node_a, server_a_directory, player_uuid, SECOND_CHUNK,
+            workspace / "audit-a-second-block", require_region=False)
+        run_negative_audit(
+            gradle, negative_directory, player_uuid, SECOND_CHUNK, SECOND_TARGET,
+            root / "logs" / "audit-a-second-block.log",
+            "source second-block audit", children, stack)
+        print("source has no post-migration block; only B wrote it", flush=True)
 
     if recovery:
         client.send_line("reconnect")
@@ -2265,8 +2895,9 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
     client.send_line("disconnect")
     disconnected = MIGRATION.wait_client_event(
         client, CLIENT_DISCONNECTED_TOKEN, "client_disconnected",
-        GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, events, parser=recovery_parser)
-    expected_disconnect_session = 3 if recovery else 2
+        GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, events,
+        parser=parse_fault_client_event if fault_spec is not None else recovery_parser)
+    expected_disconnect_session = 3 if recovery or join_fault else 2
     require(MIGRATION.require_int(disconnected.fields.get("session", "1"),
                                   "DISCONNECTED session") == expected_disconnect_session,
             f"the final client disconnect is not from session {expected_disconnect_session}")
@@ -2283,10 +2914,13 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
     bundle_b_stopped = pull_audit_bundle(
         node_b, server_b_directory, player_uuid, SECOND_CHUNK,
         workspace / "audit-b-after-stop")
-    play_time_b_stopped, _ = run_local_audit(
-        gradle, bundle_b_stopped, player_uuid, SECOND_CHUNK, SECOND_TARGET,
-        root / "logs" / "audit-b-after-stop.log",
-        "target after-stop gameplayDiskAudit", children, stack)
+    if no_replay_login:
+        play_time_b_stopped = read_play_time(bundle_b_stopped, player_uuid)
+    else:
+        play_time_b_stopped, _ = run_local_audit(
+            gradle, bundle_b_stopped, player_uuid, SECOND_CHUNK, SECOND_TARGET,
+            root / "logs" / "audit-b-after-stop.log",
+            "target after-stop gameplayDiskAudit", children, stack)
     stats = MIGRATION.validate_stats(play_time_source, play_time_b_online,
                                      play_time_b_stopped)
 
@@ -2311,9 +2945,19 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         process.sync()
     for server in (server_a, server_b):
         server.sync()
-    a_events = MIGRATION.collect_server_log_events(server_a.log, "A")
-    b_events = MIGRATION.collect_server_log_events(server_b.log, "B")
-    c_events = (MIGRATION.collect_recovery_client_log_events(client.log) if recovery
+    if fault_spec is not None:
+        fault_proxy.sync()
+        proxy_text = fault_proxy.log.read_text(errors="replace")
+        require(proxy_text.count(FAULT_PROXY_READY_TOKEN) == 1,
+                "fault proxy emitted a missing or duplicate READY record")
+        require(proxy_text.count(FAULT_PROXY_INJECTED_TOKEN) == 1,
+                "fault proxy did not inject exactly once")
+    a_events = (collect_fault_server_log_events(server_a.log, "A") if fault_spec is not None
+                else MIGRATION.collect_server_log_events(server_a.log, "A"))
+    b_events = (collect_fault_server_log_events(server_b.log, "B") if fault_spec is not None
+                else MIGRATION.collect_server_log_events(server_b.log, "B"))
+    c_events = (collect_fault_client_log_events(client.log) if fault_spec is not None
+                else MIGRATION.collect_recovery_client_log_events(client.log) if recovery
                 else MIGRATION.collect_client_log_events(client.log))
     if recovery:
         summary = MIGRATION.validate_recovery_events(events, expect)
@@ -2343,6 +2987,28 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         require(not any(record.kind in ("transfer_connect", "client_error", "migration_failed")
                         for record in c_events),
                 "recovery client used TRANSFER intent or emitted an error")
+    elif fault_spec is not None:
+        validate_fault_event_sequence(fault_spec, events)
+        expected_identity = fault_expected_identity(events)
+        authority_evidence = validate_fault_authority(
+            fault_spec, expected_identity, fault_before, fault_after)
+        validate_fault_full_logs(fault_spec, a_events, b_events, c_events)
+        summary = {
+            "validated": True, "player": expected_identity["player"],
+            "transfer_id": expected_identity["transferId"],
+            "checksum": expected_identity["checksum"], "epoch": expected_identity["epoch"],
+            "source_node": SOURCE_NODE, "target_node": TARGET_NODE,
+            "target_host": "127.0.0.1", "target_port": local_b,
+            "timeline": [record.kind for record in events],
+            "fault_window": fault_spec["name"],
+            "fault_proxy": {
+                "node": fault_spec["node"], "address": fault_proxy_address,
+                "rpc": fault_spec["rpc"], "mode": fault_spec["mode"],
+                "injected_count": 1,
+            },
+            "jvm_grpc": dict(jvm_grpc_addresses),
+            "authority_evidence": authority_evidence,
+        }
     else:
         MIGRATION.validate_log_record_counts(a_events, b_events, c_events)
         MIGRATION.validate_log_record_order(a_events, b_events, c_events)
@@ -2364,18 +3030,27 @@ def _handoff(args, root, stack, gradle, children, client, events, server_a,
         "save_a": save_a,
         "save_b": save_b,
         "audit_mode": ("real-player multi-machine target-JVM crash recovery"
-                       if recovery else "real-player multi-machine player-only handoff"),
+                       if recovery else
+                       "real-player multi-machine post-ACTIVE LOGIN; play_time and no-replay evidence"
+                       if no_replay_login else
+                       "real-player multi-machine RPC fault-window handoff"
+                       if fault_spec is not None else
+                       "real-player multi-machine player-only handoff"),
     })
     forbidden_paths = (
         server_a.log, server_b.log,
         *((previous_server_b_log,) if recovery else ()), client.log,
         root / "logs" / "setup-a.log", root / "logs" / "setup-b.log",
-        root / "logs" / "audit-a-online.log", root / "logs" / "audit-b-online.log",
-        root / "logs" / "audit-a-second-block.log",
-        root / "logs" / "audit-b-after-stop.log",
+        root / "logs" / "audit-a-online.log",
+        *((root / "logs" / "audit-b-online.log",
+           root / "logs" / "audit-a-second-block.log",
+           root / "logs" / "audit-b-after-stop.log") if not no_replay_login else ()),
         root / "logs" / "audit-a-after-stop.log",
     )
-    MIGRATION.scan_migration_forbidden(forbidden_paths)
+    if fault_spec is not None:
+        scan_fault_forbidden(fault_spec, forbidden_paths)
+    else:
+        MIGRATION.scan_migration_forbidden(forbidden_paths)
     print("forbidden migration conditions were absent from every formal log", flush=True)
     return summary
 
@@ -2399,7 +3074,9 @@ def _print_diagnostics(hosts, remote_processes, children, clients, forwards):
                       f"{host.root}/logs/{TARGET_NODE}-sidecar.log",
                       f"{host.root}/proc/setup-a.log", f"{host.root}/proc/setup-b.log",
                       f"{host.root}/proc/server-a.log", f"{host.root}/proc/server-b.log",
-                      f"{host.root}/proc/server-b-recovery.log"]
+                      f"{host.root}/proc/server-b-recovery.log",
+                      f"{host.root}/logs/fault-proxy-{SOURCE_NODE}.log",
+                      f"{host.root}/logs/fault-proxy-{TARGET_NODE}.log"]
         for path in candidates:
             try:
                 print(f"--- {host.label}:{path} (tail 200) ---", flush=True)
@@ -2435,7 +3112,9 @@ def print_summary(summary):
         print_evidence_json(summary, encoded)
         return
     stats = summary["play_time"]
-    print("PASS: real multi-machine target-JVM crash recovery acceptance"
+    print("PASS: real multi-machine RPC fault-window acceptance"
+          if summary.get("fault_window") else
+          "PASS: real multi-machine target-JVM crash recovery acceptance"
           if summary.get("recovery") else
           "PASS: real multi-machine player-only A->B migration acceptance", flush=True)
     print(f"  player: {summary['player']} transferId={summary['transfer_id']} "
@@ -2453,10 +3132,22 @@ def print_summary(summary):
     print(f"  source digest: {summary['source_snapshot']}", flush=True)
     print(f"  source final:  {summary['source_final']} "
           "(byte-identical after transfer and stop)", flush=True)
-    print("  audits: source online + source after-stop (first block), target online "
-          "+ target after-stop (second block, inventory, play_time); the source audit "
-          "for the second block must fail", flush=True)
-    if summary.get("recovery"):
+    if summary.get("fault_window") == "join-after-response-loss":
+        print("  audits: source first-block audits plus target play_time continuity; "
+              "post-ACTIVE LOGIN intentionally has no second-block or replay claim", flush=True)
+    else:
+        print("  audits: source online + source after-stop (first block), target online "
+              "+ target after-stop (second block, inventory, play_time); the source audit "
+              "for the second block must fail", flush=True)
+    if summary.get("fault_window"):
+        evidence = summary["authority_evidence"]
+        print(f"  fault: {summary['fault_window']} proxy={summary['fault_proxy']['address']} "
+              f"node={summary['fault_proxy']['node']} injections=1", flush=True)
+        print(f"  authority: failure={evidence['after_failure']['state']} "
+              f"retry={evidence['after_retry']['state']} owner=B; exact identity retained", flush=True)
+        print("  anti-fake: one client process, exact retry/intent, no source fallback, "
+              "no unauthorized snapshot or placement replay", flush=True)
+    elif summary.get("recovery"):
         print("  anti-fake: one client process, one UUID, ordinary LOGIN recovery, "
               "zero TRANSFER_CONNECT, no client restart", flush=True)
         print("  recovery: two identical TARGET_READY records, one RECOVERY_ADMITTED, "
@@ -2494,6 +3185,8 @@ def finalize_summary(summary, root):
         "remote_roots_removed": True,
         "process_groups_stopped": True,
     }
+    if summary.get("fault_window"):
+        summary["cleanup"]["fault_proxy_group_stopped"] = True
     return summary
 
 
@@ -2565,8 +3258,11 @@ def build_parser():
     parser.add_argument("--port-base", type=int, default=30000)
     parser.add_argument("--control-port", type=int, default=0)
     parser.add_argument("--control-mode", choices=("quic-v1", "tcp", "ssh"), default="quic-v1")
-    parser.add_argument("--fault-after-transfer-sent", action="store_true",
-                        help="crash and restart only the B JVM after durable TRANSFER_SENT")
+    fault_group = parser.add_mutually_exclusive_group()
+    fault_group.add_argument("--fault-after-transfer-sent", action="store_true",
+                             help="crash and restart only the B JVM after durable TRANSFER_SENT")
+    fault_group.add_argument("--fault-window", choices=tuple(RPC_FAULT_WINDOWS), default=None,
+                             help="inject one test-proxy RPC failure and exercise its exact recovery")
     parser.add_argument("--stop-after-control-sidecars", action="store_true",
                         help="stop after coordinator/relay/sidecar startup; never set up a world "
                              "or start Minecraft or the real client")
@@ -2589,8 +3285,20 @@ def validate_args(args, parser):
     validate_ssh_user(args.node_ssh_user, "node SSH user")
     validate_port(args.node_ssh_port, "node SSH port")
     control_only = args.stop_after_control_sidecars
+    fault_spec = fault_window_spec(getattr(args, "fault_window", None))
+    require(not (args.fault_after_transfer_sent and fault_spec is not None),
+            "--fault-window cannot be combined with --fault-after-transfer-sent")
     require(not (control_only and args.fault_after_transfer_sent),
             "--stop-after-control-sidecars cannot be combined with --fault-after-transfer-sent")
+    require(not (control_only and fault_spec is not None),
+            "--stop-after-control-sidecars cannot be combined with --fault-window")
+    if fault_spec is not None:
+        require((args.loom / "java" / "region-client" / "pom.xml").is_file(),
+                f"fault-window requires the region-client Maven module under {args.loom}")
+        try:
+            GAMEPLAY.maven_prefix()
+        except RuntimeError as exception:
+            parser.error(str(exception))
     if args.node_java is not None:
         validate_absolute_remote_path(args.node_java, "remote node java")
     elif not control_only:
@@ -2620,7 +3328,7 @@ def validate_args(args, parser):
             f"invalid heap value: {args.heap!r}")
     require(len({args.vps_ssh_host, args.node_a_ssh_host, args.node_b_ssh_host}) == 3,
             "the VPS, node A, and node B SSH hosts must be distinct")
-    required_tools = ("ssh",) if args.binary_dir is not None else ("ssh", "go")
+    required_tools = ["ssh"] if args.binary_dir is not None else ["ssh", "go"]
     for tool in required_tools:
         if shutil.which(tool) is None:
             parser.error(f"{tool} is required on this host")

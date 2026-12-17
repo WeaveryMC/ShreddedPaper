@@ -1133,7 +1133,8 @@ def wait_event(child, side, parser, expected_kind, seconds, offset, events):
         for line in child.lines(seconds, offset):
             record = parser(side, line)
             if record is not None:
-                if record.kind in ("migration_failed", "client_error"):
+                if record.kind == "client_error" or (record.kind == "migration_failed"
+                                                       and expected_kind != "migration_failed"):
                     raise MigrationError(
                         f"handoff failure in {child.log.name}: {line.strip()}")
                 if record.kind == expected_kind:

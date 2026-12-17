@@ -33,6 +33,35 @@ def full_summary(recovery=True):
         timeline = ["client_ready", "client_placed", "migration_sealed", "migration_target_ready", "migration_committed", "migration_transfer_sent", "transfer_request", "transfer_connect", "migration_admitted", "b_player_joined", "client_reconnected", "transferred_ready", "migration_source_released", "a_player_left", "transferred_placed", "client_disconnected", "b_player_left"]
     return {"schema_version": 1, "status": "PASS", "stage": "target_jvm_recovery" if recovery else "migration_acceptance", "scope": "real-player-multimachine-target-jvm-recovery" if recovery else "real-player-multimachine-migration", "control_mode": "ssh", "control_port": 20000, "authority": "/ip4/127.0.0.1/tcp/20000/p2p/test", "sidecar_grpc": {"node-a": "127.0.0.1:40001", "node-b": "127.0.0.1:40002"}, "artifacts": copy.deepcopy(ARTIFACTS), "minecraft_started": True, "world_setup_performed": True, "real_client_started": True, "player": PLAYER, "transfer_id": TRANSFER_ID, "epoch": 2, "checksum": HASH_A, "recovery": recovery, "timeline": timeline, "source_snapshot": {"player_data": HASH_A, "stats": HASH_B, "advancements": HASH_C}, "source_final": {"player_data": HASH_A, "stats": HASH_B, "advancements": HASH_C}, "play_time": {"play_time_source": 211, "play_time_target_online": 859, "play_time_target_after_stop": 1487, "growth": 628}, "cleanup": {"remote_roots_removed": True, "process_groups_stopped": True}}
 
+def authority_snapshot(state, sent, restore):
+    return {"checksum": HASH_A, "epoch": 2, "node": "node-b", "owner": "node-b", "player": PLAYER, "restoreRequired": restore, "snapshotBytes": 1930 if restore else 0, "snapshotSize": 1930, "source": "node-a", "state": state, "target": "node-b", "transferId": TRANSFER_ID, "transferSent": sent}
+
+def fault_summary(name="mark-before-persistence"):
+    summary = full_summary(False)
+    summary.update(stage="rpc_fault_window", scope="real-player-multimachine-rpc-fault-window", fault_window=name, process_crash_validated=False)
+    summary.pop("recovery", None)
+    rpc = "MarkTransferSent" if name.startswith("mark-") else "JoinComplete"
+    mode = "after-response-loss" if name.endswith("response-loss") else "before-persistence"
+    node = "node-a" if rpc == "MarkTransferSent" else "node-b"
+    address = "127.0.0.1:40001" if node == "node-a" else "127.0.0.1:40002"
+    summary["fault_proxy"] = {"node": node, "address": address, "rpc": rpc, "mode": mode, "injected_count": 1}
+    summary["jvm_grpc"] = {"node-a": address if node == "node-a" else "127.0.0.1:40001", "node-b": address if node == "node-b" else "127.0.0.1:40002"}
+    summary["cleanup"]["fault_proxy_group_stopped"] = True
+    if rpc == "MarkTransferSent":
+        summary["timeline"] = ["client_ready", "client_placed", "migration_sealed", "migration_target_ready", "transfer_request", "transfer_hold", "fault_proxy_injected", "migration_failed", "migration_committed", "migration_transfer_sent", "transfer_connect", "migration_admitted", "b_player_joined", "client_reconnected", "transferred_ready", "migration_source_released", "a_player_left", "transferred_placed", "client_disconnected", "b_player_left"]
+        before_sent = mode == "after-response-loss"
+        summary["authority_evidence"] = {"after_failure": authority_snapshot("COMMITTED", before_sent, True), "after_retry": authority_snapshot("COMMITTED", True, True)}
+    else:
+        retry = "transfer_connect" if name == "join-before-persistence" else "login_connect"
+        summary["timeline"] = ["client_ready", "client_placed", "migration_sealed", "migration_target_ready", "migration_committed", "migration_transfer_sent", "transfer_request", "transfer_connect", "fault_proxy_injected", "migration_admit_failed", "join_retry_wait", retry, "join_retry_connect", "migration_admitted", "b_player_joined", "client_reconnected", "transferred_ready"]
+        if name == "join-before-persistence":
+            summary["timeline"].append("transferred_placed")
+        summary["timeline"] += ["client_disconnected", "b_player_left"]
+        before_state = "ACTIVE" if name == "join-after-response-loss" else "COMMITTED"
+        before_restore = before_state != "ACTIVE"
+        summary["authority_evidence"] = {"after_failure": authority_snapshot(before_state, True, before_restore), "after_retry": authority_snapshot("ACTIVE", True, False)}
+    return summary
+
 class EvidenceTest(unittest.TestCase):
     def write_summary(self, directory, summary):
         path = Path(directory) / "summary.json"
@@ -103,6 +132,31 @@ class EvidenceTest(unittest.TestCase):
         summary["timeline"].append("recovery_admitted")
         with self.assertRaises(RENDER.EvidenceError):
             RENDER.validate_summary(summary)
+    def test_rpc_fault_evidence_renders_bilingual_and_checks_cleanup(self):
+        for name in RENDER.FAULT_WINDOWS:
+            summary = fault_summary(name)
+            with self.subTest(window=name), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                RENDER.write_rendered(summary, output)
+                self.assertIn(name, (output / "evidence.md").read_text())
+                self.assertIn("not process-crash validation", (output / "evidence.md").read_text())
+                self.assertIn("不是进程崩溃验证", (output / "evidence.zh-CN.md").read_text())
+                self.assertIn("Proxy process group stopped: `True`", (output / "evidence.md").read_text())
+    def test_rpc_fault_rejects_bad_authority_proxy_and_crash_claims(self):
+        summary = fault_summary()
+        summary["authority_evidence"]["after_failure"]["transferSent"] = True
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
+        for mutate in (
+                lambda value: value["fault_proxy"].update(injected_count=2),
+                lambda value: value["cleanup"].update(fault_proxy_group_stopped=False),
+                lambda value: value.update(process_crash_validated=True),
+                lambda value: value["jvm_grpc"].update(**{"node-a": "127.0.0.1:49999"}),
+                lambda value: value.update(scope="control-preflight")):
+            summary = fault_summary()
+            mutate(summary)
+            with self.subTest(mutate=mutate), self.assertRaises(RENDER.EvidenceError):
+                RENDER.validate_summary(summary)
         summary = full_summary(False)
         summary["timeline"].remove("transfer_connect")
         with self.assertRaises(RENDER.EvidenceError):
