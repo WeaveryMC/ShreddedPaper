@@ -1312,6 +1312,167 @@ class ArtifactReuseTest(unittest.TestCase):
             self.assertEqual(set(binaries), set(self.payloads))
 
 
+class ControlRestartLifecycleTest(unittest.TestCase):
+    def process(self, host, label, pgid, events):
+        process = SimpleNamespace(
+            host=host, label=label, pgid=pgid,
+            remote_pid=f"{host.root}/logs/{label}.pid", stopped=False)
+
+        def stop():
+            if not process.stopped:
+                process.stopped = True
+                events.append(("stop", label))
+
+        process.stop = stop
+        return process
+
+    def contract(self):
+        return {"identity": PEER_ID, "authority": "/dns4/vps.test/tcp/41001/p2p/" + PEER_ID,
+                "grpc": "127.0.0.1:42002"}
+
+    def test_readiness_retry_cleans_failed_process_and_records_exact_lifecycle(self):
+        events = []
+        host = SimpleNamespace(root=MARKER, label="node-b")
+        original = self.process(host, "node-b-sidecar", 4100, events)
+        launched = []
+        registered = []
+
+        def launch(attempt):
+            events.append(("launch", attempt))
+            process = self.process(host, f"node-b-sidecar-restart-{attempt}", 4200 + attempt, events)
+            launched.append(process)
+            return process
+
+        def ready(process, attempt):
+            events.append(("ready", process.label))
+            if attempt == 1:
+                raise MIGRATION.MigrationError("not ready")
+            return {"node_id": PEER_ID, "grpc": "127.0.0.1:42002"}
+
+        replacement, evidence = RUNNER.restart_recorded_process(
+            "sidecar-b", original, launch, registered.append, ready, self.contract())
+        self.assertTrue(original.stopped)
+        self.assertTrue(launched[0].stopped)
+        self.assertFalse(replacement.stopped)
+        self.assertEqual(registered, launched)
+        self.assertEqual([record["status"] for record in evidence["launch_attempts"]],
+                         ["stopped-after-readiness-failure", "ready"])
+        self.assertEqual(evidence["original"]["pgid"], 4100)
+        self.assertEqual(evidence["replacement"]["pgid"], 4202)
+        self.assertEqual(evidence["disposable_root"], MARKER)
+        self.assertEqual(evidence["grpc"], "127.0.0.1:42002")
+        self.assertFalse(evidence["synthetic_response_loss"])
+        self.assertFalse(evidence["target_jvm_restarted"])
+        self.assertFalse(evidence["automatic_source_takeover"])
+
+    def test_readiness_retries_are_bounded_and_every_attempt_is_stopped(self):
+        events = []
+        host = SimpleNamespace(root=MARKER, label="vps")
+        original = self.process(host, "coordinator", 4300, events)
+        launched = []
+
+        def launch(attempt):
+            process = self.process(host, f"coordinator-restart-{attempt}", 4400 + attempt, events)
+            launched.append(process)
+            return process
+
+        with self.assertRaisesRegex(MIGRATION.MigrationError, "not ready"):
+            RUNNER.restart_recorded_process(
+                "coordinator", original, launch, lambda _process: None,
+                lambda _process, _attempt: (_ for _ in ()).throw(
+                    MIGRATION.MigrationError("not ready")),
+                {"identity": PEER_ID, "authority": "same", "listen": "same-listen"},
+                max_attempts=2)
+        self.assertEqual(len(launched), 2)
+        self.assertTrue(all(process.stopped for process in launched))
+        self.assertEqual(sum(item == ("stop", "coordinator") for item in events), 1)
+
+    def test_replacement_cleanup_precedes_root_removal_and_final_evidence(self):
+        events = []
+        host = SimpleNamespace(root=MARKER, label="vps")
+        original = self.process(host, "coordinator", 4500, events)
+        with tempfile.TemporaryDirectory() as temporary:
+            with ExitStack() as stack:
+                stack.callback(lambda: events.append(("root-removed",)))
+                replacement, evidence = RUNNER.restart_recorded_process(
+                    "coordinator", original,
+                    lambda attempt: self.process(host, f"coordinator-restart-{attempt}",
+                                                 4500 + attempt, events),
+                    lambda process: stack.callback(process.stop),
+                    lambda _process, _attempt: {"node_id": PEER_ID},
+                    {"identity": PEER_ID, "authority": "same", "listen": "same-listen"})
+            self.assertTrue(replacement.stopped)
+            self.assertEqual(events[-2:], [("stop", "coordinator-restart-1"), ("root-removed",)])
+            summary = {"restart_kind": "coordinator", "process_restart": evidence}
+            RUNNER.finalize_summary(summary, Path(temporary) / "already-removed")
+            self.assertEqual(summary["cleanup"], {
+                "remote_roots_removed": True, "process_groups_stopped": True,
+                "restart_original_group_stopped": True,
+                "restart_replacement_group_stopped": True,
+            })
+
+    def expected(self):
+        return {"player": PLAYER_UUID, "transferId": TRANSFER_ID, "epoch": 2,
+                "checksum": CHECKSUM}
+
+    def snapshot(self, state):
+        restore = state == "COMMITTED"
+        return {
+            "node": RUNNER.TARGET_NODE, "player": PLAYER_UUID, "epoch": 2,
+            "owner": RUNNER.TARGET_NODE, "state": state, "source": RUNNER.SOURCE_NODE,
+            "target": RUNNER.TARGET_NODE, "transferId": TRANSFER_ID, "checksum": CHECKSUM,
+            "snapshotSize": 128, "transferSent": True, "restoreRequired": restore,
+            "snapshotBytes": 128 if restore else 0,
+        }
+
+    def test_authority_requires_committed_restore_then_active_no_replay(self):
+        before = self.snapshot("COMMITTED")
+        evidence = RUNNER.validate_restart_authority(
+            self.expected(), before, dict(before), self.snapshot("ACTIVE"))
+        self.assertEqual(evidence["before_restart"]["state"], "COMMITTED")
+        self.assertTrue(evidence["after_restart"]["restoreRequired"])
+        self.assertFalse(evidence["after_active_reconnect"]["restoreRequired"])
+        bad_cases = []
+        for key, value in (("owner", RUNNER.SOURCE_NODE), ("transferSent", False),
+                           ("transferId", "f" * 32)):
+            bad_cases.append(("after-" + key, "after", key, value))
+        bad_cases.extend((("active-restore", "active", "restoreRequired", True),
+                          ("active-bytes", "active", "snapshotBytes", 128)))
+        for name, phase, key, value in bad_cases:
+            with self.subTest(case=name):
+                snapshots = {"before": dict(before), "after": dict(before),
+                             "active": self.snapshot("ACTIVE")}
+                snapshots[phase][key] = value
+                with self.assertRaises(MIGRATION.MigrationError):
+                    RUNNER.validate_restart_authority(
+                        self.expected(), snapshots["before"], snapshots["after"],
+                        snapshots["active"])
+
+    def test_authority_reconnect_retries_are_bounded(self):
+        expected = self.expected()
+        committed = self.snapshot("COMMITTED")
+        host = SimpleNamespace(root=MARKER, label="node-b")
+        with mock.patch.object(
+                RUNNER, "capture_fault_authority",
+                side_effect=[MIGRATION.MigrationError("down"),
+                             MIGRATION.MigrationError("down"), committed]) as query, \
+                mock.patch.object(RUNNER.time, "sleep") as sleep:
+            snapshot, attempts = RUNNER.await_restart_authority(
+                host, "/opt/jdk/bin/java", "127.0.0.1:42002", PLAYER_UUID, expected)
+        self.assertEqual(snapshot, committed)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        with mock.patch.object(RUNNER, "capture_fault_authority",
+                               side_effect=MIGRATION.MigrationError("down")) as query, \
+                mock.patch.object(RUNNER.time, "sleep"):
+            with self.assertRaisesRegex(MIGRATION.MigrationError, "after 2 attempts"):
+                RUNNER.await_restart_authority(
+                    host, "/opt/jdk/bin/java", "127.0.0.1:42002", PLAYER_UUID,
+                    expected, max_attempts=2)
+        self.assertEqual(query.call_count, 2)
+
+
 class ControlStageTest(unittest.TestCase):
     peers = {
         "coordinator": PEER_ID,
@@ -1319,7 +1480,7 @@ class ControlStageTest(unittest.TestCase):
         "node-b": PEER_ID + "B",
     }
 
-    def execute(self, temporary, control=True, mode="quic-v1", fault=False):
+    def execute(self, temporary, control=True, mode="quic-v1", fault=False, restart=None):
         root = Path(temporary)
         artifacts = root / "artifacts"
         artifacts.mkdir()
@@ -1333,6 +1494,7 @@ class ControlStageTest(unittest.TestCase):
         run_root.mkdir()
         args = SimpleNamespace(
             stop_after_control_sidecars=control, fault_after_transfer_sent=fault,
+            restart_after_transfer_sent=restart, fault_window=None,
             binary_dir=artifacts, binary_hash=[], loom=root / "unused",
             vps_ssh_host="vps.example.test", vps_ssh_user="root", vps_ssh_port=22,
             node_a_ssh_host="a.example.test", node_b_ssh_host="b.example.test",
@@ -1347,14 +1509,21 @@ class ControlStageTest(unittest.TestCase):
         events = []
         hosts = []
         commands = []
+        launches = []
 
         class Process:
             def __init__(self, host, label):
                 self.host = host
                 self.label = label
                 self.console = SimpleNamespace(name=label)
+                self.pgid = 4000 + len(events)
+                self.remote_pid = f"{host.root}/logs/{label}.pid"
+                self.stopped = False
 
             def stop(self):
+                if self.stopped:
+                    return
+                self.stopped = True
                 events.append(("stop", self.host.label + ":" + self.label))
 
         class Host:
@@ -1380,6 +1549,7 @@ class ControlStageTest(unittest.TestCase):
 
             def launch_process(self, label, _script, *_args):
                 events.append(("launch", self.label + ":" + label))
+                launches.append((self.label, label, _script))
                 return Process(self, label)
 
         def make_host(*host_args):
@@ -1397,11 +1567,20 @@ class ControlStageTest(unittest.TestCase):
 
         listen = ("/ip4/127.0.0.1/tcp/41001" if mode == "ssh"
                   else "/ip4/0.0.0.0/udp/41001/quic-v1")
-        startup = [
-            {"node_id": self.peers["coordinator"], "listen_addresses": [listen]},
-            {"node_id": self.peers["node-a"], "grpc_address": "127.0.0.1:42001"},
-            {"node_id": self.peers["node-b"], "grpc_address": "127.0.0.1:42002"},
-        ]
+        def startup(console, _timeout):
+            if console.name.startswith("coordinator"):
+                return {"node_id": self.peers["coordinator"], "listen_addresses": [listen]}
+            if console.name.startswith("node-a-sidecar"):
+                return {"node_id": self.peers["node-a"], "grpc_address": "127.0.0.1:42001"}
+            return {"node_id": self.peers["node-b"], "grpc_address": "127.0.0.1:42002"}
+
+        def gameplay_boundary(*_args, **kwargs):
+            summary = {"full_marker": True}
+            if restart is not None:
+                _replacement, evidence = kwargs["restart_control"](restart)
+                summary.update({"restart_kind": restart, "process_restart": evidence})
+            return summary
+
         session = SimpleNamespace(use_password=False)
         with mock.patch.object(RUNNER, "create_ssh_session", return_value=session), \
                 mock.patch.object(RUNNER, "SshHost", side_effect=make_host), \
@@ -1410,17 +1589,19 @@ class ControlStageTest(unittest.TestCase):
                                   side_effect=lambda _binary, key: self.peers[Path(key).stem]), \
                 mock.patch.object(RUNNER, "choose_control_port", return_value=41001), \
                 mock.patch.object(RUNNER, "read_remote_startup", side_effect=startup), \
+                mock.patch.object(RUNNER, "package_fault_proxy", return_value=None) as packager, \
                 mock.patch.object(RUNNER, "prepare_local_forward", return_value="true"), \
                 mock.patch.object(RUNNER, "wait_remote_tcp"), \
                 mock.patch.object(RUNNER.MIGRATION, "validate_fixture") as fixture, \
                 mock.patch.object(RUNNER.GAMEPLAY, "gradle_prefix",
                                   return_value=["gradle"]) as gradle, \
                 mock.patch.object(RUNNER, "_run_gameplay",
-                                  return_value={"full_marker": True}) as gameplay:
+                                  side_effect=gameplay_boundary) as gameplay:
             summary = RUNNER.run(args, run_root)
         return SimpleNamespace(summary=summary, events=events, hosts=hosts,
-                               commands=commands, gameplay=gameplay, fixture=fixture,
-                               gradle=gradle, run_root=run_root)
+                               commands=commands, launches=launches, gameplay=gameplay,
+                               fixture=fixture, gradle=gradle, packager=packager,
+                               run_root=run_root)
 
     def test_control_stops_after_valid_sidecars_and_cleans_before_summary(self):
         for mode in ("quic-v1", "ssh"):
@@ -1473,9 +1654,43 @@ class ControlStageTest(unittest.TestCase):
                 self.assertTrue(result.summary["world_setup_performed"])
                 self.assertTrue(result.summary["real_client_started"])
         source = (SCRIPT_DIR / "test_real_player_multimachine.py").read_text()
-        self.assertIn("recovery=args.fault_after_transfer_sent", source)
+        self.assertIn("recovery=(args.fault_after_transfer_sent", source)
+        self.assertIn("or control_restart_kind(args) is not None", source)
         self.assertIn("restart_target=restart_target if args.fault_after_transfer_sent else None",
                       source)
+
+    def test_real_control_restart_callbacks_preserve_contract_and_cleanup(self):
+        for kind in RUNNER.RESTART_AFTER_TRANSFER_SENT:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                result = self.execute(temporary, control=False, restart=kind)
+                result.packager.assert_called_once()
+                self.assertEqual(result.summary["stage"], "control_process_restart")
+                self.assertEqual(result.summary["scope"],
+                                 "real-player-multimachine-control-process-restart")
+                evidence = result.summary["process_restart"]
+                self.assertTrue(evidence["actual_process_restart"])
+                self.assertFalse(evidence["synthetic_response_loss"])
+                self.assertFalse(evidence["target_jvm_restarted"])
+                self.assertTrue(evidence["original"]["stopped"])
+                self.assertEqual(evidence["disposable_root"], MARKER)
+                self.assertNotEqual(evidence["original"]["pgid"],
+                                    evidence["replacement"]["pgid"])
+                restart_launches = [item for item in result.launches if "restart-1" in item[1]]
+                self.assertEqual(len(restart_launches), 1)
+                script = restart_launches[0][2]
+                self.assertIn(MARKER, script)
+                if kind == "coordinator":
+                    self.assertIn("/ip4/0.0.0.0/udp/41001/quic-v1", script)
+                    self.assertEqual(evidence["listen"], "/ip4/0.0.0.0/udp/41001/quic-v1")
+                else:
+                    self.assertIn("--node-id node-b", script)
+                    self.assertIn("--grpc 127.0.0.1:42002", script)
+                    self.assertEqual(evidence["grpc"], "127.0.0.1:42002")
+                stop_positions = [index for index, item in enumerate(result.events)
+                                  if item[0] == "stop"]
+                remove_positions = [index for index, item in enumerate(result.events)
+                                    if item[0] == "remove"]
+                self.assertLess(max(stop_positions), min(remove_positions))
 
 
 class RunnerCliAndEvidenceTest(unittest.TestCase):
@@ -1895,6 +2110,30 @@ class RpcFaultCliTest(unittest.TestCase):
                           "--fault-window", "mark-before-persistence")
             with self.assertRaisesRegex(MIGRATION.MigrationError, "cannot be combined"):
                 RUNNER.validate_args(control, RUNNER.build_parser())
+
+
+class ControlRestartCliTest(unittest.TestCase):
+    def test_choices_and_fault_mutual_exclusion(self):
+        cli = RunnerCliAndEvidenceTest().cli
+        for kind in RUNNER.RESTART_AFTER_TRANSFER_SENT:
+            args = cli(None, "--restart-after-transfer-sent", kind)
+            self.assertEqual(RUNNER.control_restart_kind(args), kind)
+        for option in (("--fault-after-transfer-sent",),
+                       ("--fault-window", "mark-before-persistence")):
+            with self.subTest(option=option), mock.patch("sys.stderr", new=io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                RUNNER.build_parser().parse_args([
+                    "--vps-ssh-host", "vps.example.test", "--vps-domain", "vps.overlay.test",
+                    "--node-a-ssh-host", "a.example.test", "--node-b-ssh-host", "b.example.test",
+                    "--node-a-domain", "a.overlay.test", "--node-b-domain", "b.overlay.test",
+                    "--node-ssh-user", "operator", "--restart-after-transfer-sent", "coordinator",
+                    *option])
+
+    def test_control_only_restart_is_rejected_before_game_validation(self):
+        args = RunnerCliAndEvidenceTest().cli(
+            None, "--stop-after-control-sidecars", "--restart-after-transfer-sent", "sidecar-b")
+        with self.assertRaisesRegex(MIGRATION.MigrationError, "cannot be combined"):
+            RUNNER.validate_args(args, RUNNER.build_parser())
 
 
 if __name__ == "__main__":
