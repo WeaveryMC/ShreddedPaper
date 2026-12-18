@@ -457,6 +457,9 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         plan["final_play_time_growth"] = after_stop - plan["source_initial_play_time"]
         require(plan["final_play_time_growth"] > 0, f"{plan['name']}: no play_time growth across soak")
         plan["timeline"] = [record.kind for record in plan["events"]]
+        plan["event_records"] = [{"kind": record.kind, "side": record.side, "fields": record.fields}
+                                   for record in plan["events"]]
+        del plan["events"]
         del plan["client"]
     return {
         "validated": True, "players": plans, "cycles": args.cycles,
