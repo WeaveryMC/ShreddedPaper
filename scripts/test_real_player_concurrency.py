@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import time
@@ -656,7 +657,16 @@ def main(argv=None):
     validate_concurrency_args(args, parser)
     with tempfile.TemporaryDirectory(prefix="loom-concurrency-") as directory:
         root = Path(directory)
-        summary = run(args, root)
+        try:
+            summary = run(args, root)
+        except Exception:
+            logs = root / "logs"
+            if logs.is_dir():
+                failure_logs = Path("/tmp/loom-concurrency-failure-logs")
+                if failure_logs.exists():
+                    shutil.rmtree(failure_logs)
+                shutil.copytree(logs, failure_logs)
+            raise
     RUNNER.finalize_summary(summary, root)
     if args.summary_json is not None:
         RUNNER.write_summary_json(summary, args.summary_json)
