@@ -389,27 +389,31 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
             wait_server_event(source, source_node, plan["uuid"], "migration_transfer_sent",
                               GAMEPLAY.SERVER_READY_TIMEOUT, commit_offset, plan["events"])
             crash_record = None
-            if args.soak_crash_b and odd and plan["index"] == 0:
+            if args.soak_crash_b and plan["crash_participant"]:
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_REQUEST_TOKEN, "transfer_request", plan["events"])
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_HOLD_TOKEN, "transfer_hold", plan["events"])
                 wait_server_event(source, source_node, plan["uuid"], "migration_source_released",
                                   GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, commit_offset, plan["events"])
                 wait_player_log(source, source_node, plan, "player_left", plan["events"])
-                b_before = servers["b"].log.read_bytes()[cycle_b_log_offset:].decode(errors="replace")
-                require_soak_crash_window(plan, cycle, b_before)
-                before = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], SOURCE_NODE, TARGET_NODE, identity, "COMMITTED")
-                original_pgid = servers["b"].pgid
-                RUNNER.crash_remote_process(servers["b"])
-                servers["b"] = restart_b(args, root, node_b, register, epochs)
-                target = servers["b"]
-                admit_offset = 0
-                after = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], SOURCE_NODE, TARGET_NODE, identity, "COMMITTED")
-                require(before == after, "coordinator snapshot changed across B JVM crash")
-                command_player(servers["b"], TARGET_NODE, prepare, plan["uuid"], "migration_target_ready", plan["events"])
-                plan["client"].send_line("resume-transfer")
-                wait_client(plan["client"], plan, cycle, RUNNER.LOGIN_CONNECT_TOKEN, "login_connect", plan["events"], expected_intent="login")
-                crash_record = {"cycle": cycle, "player": plan["uuid"], "original_pgid": original_pgid,
-                                "replacement_pgid": servers["b"].pgid, "before": before, "after": after}
+                if odd:
+                    b_before = servers["b"].log.read_bytes()[cycle_b_log_offset:].decode(errors="replace")
+                    require_soak_crash_window(plan, cycle, b_before)
+                    before = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], SOURCE_NODE, TARGET_NODE, identity, "COMMITTED")
+                    original_pgid = servers["b"].pgid
+                    RUNNER.crash_remote_process(servers["b"])
+                    servers["b"] = restart_b(args, root, node_b, register, epochs)
+                    target = servers["b"]
+                    admit_offset = 0
+                    after = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], SOURCE_NODE, TARGET_NODE, identity, "COMMITTED")
+                    require(before == after, "coordinator snapshot changed across B JVM crash")
+                    command_player(servers["b"], TARGET_NODE, prepare, plan["uuid"], "migration_target_ready", plan["events"])
+                    plan["client"].send_line("resume-transfer")
+                    wait_client(plan["client"], plan, cycle, RUNNER.LOGIN_CONNECT_TOKEN, "login_connect", plan["events"], expected_intent="login")
+                    crash_record = {"cycle": cycle, "player": plan["uuid"], "original_pgid": original_pgid,
+                                    "replacement_pgid": servers["b"].pgid, "before": before, "after": after}
+                else:
+                    plan["client"].send_line("resume-transfer")
+                    wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_CONNECT_TOKEN, "transfer_connect", plan["events"], expected_intent="transfer")
             else:
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_REQUEST_TOKEN, "transfer_request", plan["events"])
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_CONNECT_TOKEN, "transfer_connect", plan["events"], expected_intent="transfer")
