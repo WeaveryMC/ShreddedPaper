@@ -204,6 +204,10 @@ def with_retries(operation, attempts=3):
     raise last
 
 
+def save_server(server):
+    return with_retries(lambda: GAMEPLAY.ordinary_save(server))
+
+
 def wait_player_snapshot(host, server_directory, uuid, workspace):
     return with_retries(lambda: RUNNER.wait_remote_player_snapshot(host, server_directory, uuid, workspace))
 
@@ -309,7 +313,7 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
             context["source_host"], context["source_directory"], plan["uuid"],
             workspace / f"p{plan['index']}-c{cycle}-final")
         require(current["source_final"] == current["sealed_snapshot"], f"{plan['name']} cycle {cycle}: source files changed")
-    GAMEPLAY.ordinary_save(target)
+    save_server(target)
     for plan in plans:
         current = plan["_cycle"]
         target_key = "second_target" if odd else "first_target"
@@ -380,7 +384,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                 for key in ("first_target", "second_target"):
                     x, y, z = plan[key]
                     setup.command(f"setblock {x} {y - 1} {z} stone")
-            GAMEPLAY.ordinary_save(setup)
+            save_server(setup)
         finally:
             RUNNER.stop_remote_server(setup)
         print(f"setup {short.upper()} completed and stopped normally", flush=True)
@@ -440,7 +444,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
 
     require(len({plan["uuid"] for plan in plans}) == len(plans), "duplicate player UUIDs")
     time.sleep(5)
-    GAMEPLAY.ordinary_save(servers["a"])
+    save_server(servers["a"])
     workspace = root / "audits"
     for plan in plans:
         initial = audit(gradle, node_a, f"{node_a.root}/server", plan, "first_target",
@@ -541,7 +545,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
             source_final = wait_player_snapshot(
                 source_host, source_directory, plan["uuid"], workspace / f"p{plan['index']}-c{cycle}-final")
             require(source_final == sealed_snapshot, f"{plan['name']} cycle {cycle}: source files changed")
-            GAMEPLAY.ordinary_save(target)
+            save_server(target)
             target_key = "second_target" if odd else "first_target"
             online = audit(gradle, target_host, target_directory, plan, target_key,
                            workspace / f"p{plan['index']}-c{cycle}-online",
