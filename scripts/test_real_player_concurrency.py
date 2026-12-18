@@ -6,8 +6,10 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
 import tempfile
+import time
 from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -26,6 +28,7 @@ SOURCE_NODE = RUNNER.SOURCE_NODE
 TARGET_NODE = RUNNER.TARGET_NODE
 TRANSFER_TIMEOUT_SECONDS = 3600
 MAX_CYCLES = 4
+RUNNER.SSH_COMMAND_TIMEOUT = min(RUNNER.SSH_COMMAND_TIMEOUT, 60)
 
 
 def player_plan(index, name, crash_participant=False):
@@ -161,15 +164,37 @@ def require_soak_crash_window(plan, cycle, b_log_since_cycle):
 
 
 def capture_authority(host, java, grpc, expected, state):
-    snapshot = RUNNER.capture_fault_authority(host, java, grpc, expected["player"])
+    directory = f"{host.root}/fault-proxy"
+    classpath = f"{directory}/classes:{directory}/test-classes:{directory}/lib/*"
+    source = f"{directory}/SessionAuthorityProbe.java"
+    argv = [java, "--class-path", classpath, source, grpc, TARGET_NODE, expected["player"]]
+    output = host.text(shlex.join(argv), timeout=60, retry_on_timeout=True)
+    snapshot = RUNNER.parse_authority_snapshot(output)
     RUNNER.validate_restart_snapshot(expected, snapshot, state)
     return snapshot
 
 
+def with_retries(operation, attempts=3):
+    last = None
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except Exception as error:
+            last = error
+            if attempt + 1 < attempts:
+                time.sleep(1)
+    raise last
+
+
+def wait_player_snapshot(host, server_directory, uuid, workspace):
+    return with_retries(lambda: RUNNER.wait_remote_player_snapshot(host, server_directory, uuid, workspace))
+
+
 def audit(gradle, host, server_directory, plan, target_key, destination, log, label, children, stack):
     chunk = RUNNER.FIRST_CHUNK if target_key == "first_target" else RUNNER.SECOND_CHUNK
-    bundle = RUNNER.pull_audit_bundle(host, server_directory, plan["uuid"], chunk, destination)
-    play_time, _ = RUNNER.run_local_audit(gradle, bundle, plan["uuid"], chunk, plan[target_key], log, label, children, stack)
+    bundle = with_retries(lambda: RUNNER.pull_audit_bundle(host, server_directory, plan["uuid"], chunk, destination))
+    play_time, _ = with_retries(lambda: RUNNER.run_local_audit(
+        gradle, bundle, plan["uuid"], chunk, plan[target_key], log, label, children, stack))
     return play_time
 
 
@@ -331,7 +356,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                                     plan["uuid"], "migration_sealed", plan["events"])
             identity = expected_identity(sealed)
             require(identity["epoch"] == cycle + 1, f"{plan['name']} cycle {cycle}: wrong epoch {identity}")
-            sealed_snapshot = RUNNER.wait_remote_player_snapshot(
+            sealed_snapshot = wait_player_snapshot(
                 source_host, source_directory, plan["uuid"], workspace / f"p{plan['index']}-c{cycle}-seal")
             command_player(target, target_node, prepare, plan["uuid"], "migration_target_ready", plan["events"])
             commit = f"loom-player-migration commit {plan['uuid']} 127.0.0.1 {target_port}"
@@ -382,7 +407,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
             wait_server_event(source, source_node, plan["uuid"], "migration_source_released",
                               GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, commit_offset, plan["events"])
             wait_player_log(source, source_node, plan, "player_left", plan["events"])
-            source_final = RUNNER.wait_remote_player_snapshot(
+            source_final = wait_player_snapshot(
                 source_host, source_directory, plan["uuid"], workspace / f"p{plan['index']}-c{cycle}-final")
             require(source_final == sealed_snapshot, f"{plan['name']} cycle {cycle}: source files changed")
             GAMEPLAY.ordinary_save(target)

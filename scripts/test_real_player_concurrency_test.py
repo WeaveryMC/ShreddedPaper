@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("test_real_player_concurrency.py")
 SPEC = importlib.util.spec_from_file_location("concurrency_under_test", SCRIPT)
@@ -92,6 +93,31 @@ class ConcurrencyPlanTest(unittest.TestCase):
         self.assertEqual(parser("C", line).kind, "transfer_request")
         with self.assertRaises(Exception):
             parser("C", line.replace("session=1", "session=3"))
+
+    def test_authority_probe_uses_bounded_retry_and_validates_identity(self):
+        host = mock.Mock()
+        host.root = "/tmp/loom-multimachine.Test"
+        host.text.return_value = "LOOM_AUTHORITY_SNAPSHOT node=node-b player=x epoch=2 owner=node-b state=COMMITTED source=node-a target=node-b transferId=t checksum=c snapshotSize=10 transferSent=true restoreRequired=true snapshotBytes=10"
+        expected = {"player": "333126e9-7d55-3df5-bdc9-317937ed5bb8", "transferId": "0123456789abcdef0123456789abcdef", "epoch": 2, "checksum": "a" * 64}
+        with mock.patch.object(MODULE.RUNNER, "parse_authority_snapshot", return_value={"state": "COMMITTED"}) as parse, mock.patch.object(MODULE.RUNNER, "validate_restart_snapshot") as validate:
+            result = MODULE.capture_authority(host, "/opt/jdk/bin/java", "127.0.0.1:40001", expected, "COMMITTED")
+        self.assertEqual(result, {"state": "COMMITTED"})
+        self.assertEqual(host.text.call_args.kwargs["timeout"], 60)
+        self.assertTrue(host.text.call_args.kwargs["retry_on_timeout"])
+        validate.assert_called_once_with(expected, {"state": "COMMITTED"}, "COMMITTED")
+
+    def test_retries_are_bounded_and_preserve_result(self):
+        calls = []
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise RuntimeError("transient")
+            return "ok"
+        with mock.patch.object(MODULE.time, "sleep"):
+            self.assertEqual(MODULE.with_retries(flaky), "ok")
+            self.assertEqual(len(calls), 3)
+            with self.assertRaisesRegex(RuntimeError, "transient"):
+                MODULE.with_retries(lambda: (_ for _ in ()).throw(RuntimeError("transient")), attempts=2)
 
     def test_server_event_is_filtered_by_uuid_and_kind(self):
         uuid = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
