@@ -93,7 +93,7 @@ def player_event_parser(uuid, expected_kind):
 
 
 def wait_server_event(server, side, uuid, kind, seconds, offset, events):
-    parser = RUNNER.parse_fault_recovery_event if kind == "recovery_admitted" else player_event_parser(uuid, kind)
+    parser = RUNNER.parse_recovery_server_event if kind == "recovery_admitted" else player_event_parser(uuid, kind)
     record = RUNNER.remote_event(server, side, parser, kind, seconds, offset, events)
     return record
 
