@@ -230,6 +230,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         plan["play_time_history"] = []
 
     fault_package = RUNNER.package_fault_proxy(args, root, staging / "fault-proxy")
+    node_a.push_tree(fault_package, f"{node_a.root}/fault-proxy")
     node_b.push_tree(fault_package, f"{node_b.root}/fault-proxy")
     if args.vanilla_jar is not None:
         cache_stage = staging / "cache"
