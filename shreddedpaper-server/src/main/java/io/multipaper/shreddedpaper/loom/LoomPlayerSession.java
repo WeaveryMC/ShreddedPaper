@@ -7,6 +7,7 @@ import io.grpc.StatusRuntimeException;
 import io.multipaper.shreddedpaper.ShreddedPaper;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
+import io.multipaper.shreddedpaper.threading.ShreddedPaperRegionScheduler;
 import mc.weavery.loom.region.PlayerSessionClient;
 import mc.weavery.loom.region.PlayerSessionView;
 import mc.weavery.loom.region.PrepareJoinResult;
@@ -427,7 +428,7 @@ public final class LoomPlayerSession implements AutoCloseable {
     private static Captured captureOnRegionThread(MinecraftServer server, ServerPlayer player) {
         CompletableFuture<Captured> captured = new CompletableFuture<>();
         try {
-            ShreddedPaper.ensureSync(player, () -> {
+            ShreddedPaperRegionScheduler.schedule(player.level(), RegionPos.forChunk(player.chunkPosition()), () -> {
                 try {
                     if (requireOnline(server, player.getUUID()) != player) {
                         throw new IllegalStateException("source player left before capture");
