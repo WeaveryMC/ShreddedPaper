@@ -100,7 +100,7 @@ class ConcurrencyPlanTest(unittest.TestCase):
         host.text.return_value = "LOOM_AUTHORITY_SNAPSHOT node=node-b player=x epoch=2 owner=node-b state=COMMITTED source=node-a target=node-b transferId=t checksum=c snapshotSize=10 transferSent=true restoreRequired=true snapshotBytes=10"
         expected = {"player": "333126e9-7d55-3df5-bdc9-317937ed5bb8", "transferId": "0123456789abcdef0123456789abcdef", "epoch": 2, "checksum": "a" * 64}
         with mock.patch.object(MODULE.RUNNER, "parse_authority_snapshot", return_value={"state": "COMMITTED"}) as parse, mock.patch.object(MODULE.RUNNER, "validate_restart_snapshot") as validate:
-            result = MODULE.capture_authority(host, "/opt/jdk/bin/java", "127.0.0.1:40001", expected, "COMMITTED")
+            result = MODULE.capture_authority(host, "/opt/jdk/bin/java", "127.0.0.1:40001", "node-a", expected, "COMMITTED")
         self.assertEqual(result, {"state": "COMMITTED"})
         self.assertEqual(host.text.call_args.kwargs["timeout"], 60)
         self.assertTrue(host.text.call_args.kwargs["retry_on_timeout"])
