@@ -76,6 +76,12 @@ class ConcurrencyPlanTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(Exception):
                 parser("C", bad)
 
+    def test_initial_placement_without_uuid_is_allowed(self):
+        plan = MODULE.player_plan(0, "LoomSoakA")
+        parser = MODULE.client_parser(plan, 0, "client_placed", "LOOM_REAL_PLAYER PLACED")
+        record = parser("C", "LOOM_REAL_PLAYER PLACED name=LoomSoakA x=12808 y=101 z=12804")
+        self.assertEqual(record.kind, "client_placed")
+
     def test_server_event_is_filtered_by_uuid_and_kind(self):
         uuid = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
         parser = MODULE.player_event_parser(uuid, "migration_sealed")

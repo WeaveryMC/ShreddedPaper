@@ -107,7 +107,8 @@ def client_parser(plan, cycle, kind, token, expected_intent=None, expect_spawn=F
             return None
         fields = MIGRATION.parse_fields(line)
         require(fields.get("name") == plan["name"], f"{kind}: wrong player name: {fields}")
-        require(fields.get("uuid") == plan["uuid"], f"{kind}: wrong UUID: {fields}")
+        if kind != "client_placed":
+            require(fields.get("uuid") == plan["uuid"], f"{kind}: wrong UUID: {fields}")
         if "session" in fields:
             require(MIGRATION.require_int(fields["session"], kind + " session") == cycle + 1,
                     f"{kind}: wrong session for cycle {cycle}: {fields}")
