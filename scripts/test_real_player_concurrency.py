@@ -110,7 +110,8 @@ def client_parser(plan, cycle, kind, token, expected_intent=None, expect_spawn=F
         if kind != "client_placed":
             require(fields.get("uuid") == plan["uuid"], f"{kind}: wrong UUID: {fields}")
         if "session" in fields:
-            require(MIGRATION.require_int(fields["session"], kind + " session") == cycle + 1,
+            expected_session = 1 if kind in ("transfer_request", "transfer_hold") else cycle + 1
+            require(MIGRATION.require_int(fields["session"], kind + " session") == expected_session,
                     f"{kind}: wrong session for cycle {cycle}: {fields}")
         if "cycle" in fields:
             require(fields["cycle"] == str(cycle), f"{kind}: wrong cycle: {fields}")
