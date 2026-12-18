@@ -156,7 +156,7 @@ def ssh_retry_delay(attempt):
     return min(attempt, 2)
 TRANSIENT_SSH_RE = re.compile(
     r"banner exchange|connection timed out|connection refused|connection reset|"
-    r"broken pipe|connection closed|no route to host|kex_exchange_identification|"
+    r"broken pipe|connection closed|lost connection|stdio forwarding failed|no route to host|kex_exchange_identification|"
     r"operation timed out", re.IGNORECASE)
 DEPLOY_TIMEOUT = 1800
 LOG_POLL_SECONDS = 0.3
