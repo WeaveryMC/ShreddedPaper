@@ -83,6 +83,16 @@ class ConcurrencyPlanTest(unittest.TestCase):
         record = parser("C", "LOOM_REAL_PLAYER PLACED name=LoomSoakA x=12808 y=101 z=12804")
         self.assertEqual(record.kind, "client_placed")
 
+    def test_transfer_request_keeps_source_session_one(self):
+        plan = MODULE.player_plan(0, "LoomSoakA")
+        plan["uuid"] = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
+        parser = MODULE.client_parser(plan, 2, "transfer_request", "LOOM_REAL_PLAYER TRANSFER_REQUEST")
+        line = ("LOOM_REAL_PLAYER TRANSFER_REQUEST name=LoomSoakA uuid=" + plan["uuid"]
+                + " session=1 host=127.0.0.1 port=25565")
+        self.assertEqual(parser("C", line).kind, "transfer_request")
+        with self.assertRaises(Exception):
+            parser("C", line.replace("session=1", "session=3"))
+
     def test_server_event_is_filtered_by_uuid_and_kind(self):
         uuid = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
         parser = MODULE.player_event_parser(uuid, "migration_sealed")
