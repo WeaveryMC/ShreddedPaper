@@ -98,11 +98,60 @@ def restart_summary(kind="coordinator"):
     summary["cleanup"].update(restart_original_group_stopped=True, restart_replacement_group_stopped=True)
     return summary
 
+def concurrency_summary():
+    players = []
+    for index, uuid in enumerate((PLAYER, "0f8fad5b-d9cb-469f-a165-70867728950e")):
+        history = [100, 200 + index * 10, 300 + index * 10]
+        cycles = []
+        for number in (1, 2):
+            target = "node-b" if number == 1 else "node-a"
+            source = "node-a" if number == 1 else "node-b"
+            transfer = f"{index + 1:02d}{number:02d}" + "ab" * 14
+            active = authority_snapshot("ACTIVE", True, False)
+            active.update(player=uuid, transferId=transfer, epoch=number + 1, node=target, owner=target, source=source, target=target)
+            crash = None
+            if index == 0 and number == 1:
+                before = authority_snapshot("COMMITTED", True, True)
+                crash = {"original_pgid": 4100, "replacement_pgid": 4200, "before": before, "after": copy.deepcopy(before)}
+            cycles.append({"cycle": number, "direction": "A->B" if number == 1 else "B->A", "player": uuid, "epoch": number + 1, "transferId": transfer, "checksum": HASH_A, "sealed_snapshot": {"player_data": HASH_A, "stats": HASH_B, "advancements": HASH_C}, "source_final": {"player_data": HASH_A, "stats": HASH_B, "advancements": HASH_C}, "active": active, "online_play_time": history[number], "crash": crash})
+        players.append({"index": index, "name": f"LoomSoak{index}", "uuid": uuid, "crash_participant": index == 0, "second_target": [13320 + index * 2, 101, 12804], "play_time_history": history, "after_stop_play_time": history[-1] + 20, "final_play_time_growth": history[-1] + 20 - history[0], "cycle_evidence": cycles, "timeline": ["client_placed", "migration_sealed", "transfer_connect", "client_disconnected"], "event_records": []})
+    return {"schema_version": 1, "status": "PASS", "stage": "concurrency_soak", "scope": "real-player-multimachine-concurrency-soak", "control_mode": "ssh", "control_port": 20001, "artifacts": copy.deepcopy(ARTIFACTS), "minecraft_started": True, "world_setup_performed": True, "real_client_started": True, "cycles": 2, "soak_crash_b": True, "players": players, "play_time": {"players": {player["uuid"]: {"after_stop": player["after_stop_play_time"], "growth": player["final_play_time_growth"]} for player in players}}, "cleanup": {"remote_roots_removed": True, "process_groups_stopped": True}}
+
 class EvidenceTest(unittest.TestCase):
     def write_summary(self, directory, summary):
         path = Path(directory) / "summary.json"
         path.write_text(RENDER.canonical_json(summary), encoding="utf-8")
         return path
+    def test_concurrency_evidence_renders_and_checks_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            RENDER.write_rendered(concurrency_summary(), output)
+            text = (output / "evidence.md").read_text()
+            self.assertIn("Concurrent players and alternating migration", text)
+            self.assertIn("B crashed before any B admission", text)
+            self.assertIn("play_time grows every cycle", text)
+    def test_concurrency_rejects_snapshot_mixing_and_play_time_regression(self):
+        summary = concurrency_summary()
+        summary["players"][0]["cycle_evidence"][0]["source_final"]["player_data"] = HASH_B
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
+        summary = concurrency_summary()
+        summary["players"][0]["play_time_history"][2] = 100
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
+    def test_concurrency_rejects_wrong_crash_window_and_duplicate_targets(self):
+        summary = concurrency_summary()
+        summary["players"][1]["cycle_evidence"][0]["crash"] = summary["players"][0]["cycle_evidence"][0]["crash"]
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
+        summary = concurrency_summary()
+        summary["players"][1]["second_target"] = summary["players"][0]["second_target"]
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
+        summary = concurrency_summary()
+        summary["players"][0]["cycle_evidence"][0]["crash"] = None
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(summary)
     def test_control_probe_renders_json_and_bilingual_markdown(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "out"
