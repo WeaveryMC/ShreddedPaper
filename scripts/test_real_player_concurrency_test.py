@@ -84,15 +84,15 @@ class ConcurrencyPlanTest(unittest.TestCase):
         record = parser("C", "LOOM_REAL_PLAYER PLACED name=LoomSoakA x=12808 y=101 z=12804")
         self.assertEqual(record.kind, "client_placed")
 
-    def test_transfer_request_keeps_source_session_one(self):
+    def test_transfer_request_uses_current_source_session(self):
         plan = MODULE.player_plan(0, "LoomSoakA")
         plan["uuid"] = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
         parser = MODULE.client_parser(plan, 2, "transfer_request", "LOOM_REAL_PLAYER TRANSFER_REQUEST")
         line = ("LOOM_REAL_PLAYER TRANSFER_REQUEST name=LoomSoakA uuid=" + plan["uuid"]
-                + " session=1 host=127.0.0.1 port=25565")
+                + " session=2 host=127.0.0.1 port=25565")
         self.assertEqual(parser("C", line).kind, "transfer_request")
         with self.assertRaises(Exception):
-            parser("C", line.replace("session=1", "session=3"))
+            parser("C", line.replace("session=2", "session=1"))
 
     def test_authority_probe_uses_bounded_retry_and_validates_identity(self):
         host = mock.Mock()
