@@ -325,6 +325,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         print(f"{plan['name']} READY uuid={plan['uuid']}", flush=True)
 
     require(len({plan["uuid"] for plan in plans}) == len(plans), "duplicate player UUIDs")
+    time.sleep(5)
     GAMEPLAY.ordinary_save(servers["a"])
     workspace = root / "audits"
     for plan in plans:
