@@ -231,6 +231,102 @@ def restart_b(args, root, host, register_process, epochs):
     return process
 
 
+def simultaneous_command_plan(plan, cycle, target_node, target_port):
+    spawn = cycle_spawn(plan, cycle)
+    return {
+        "start": f"loom-player-migration start {plan['name']} {target_node}",
+        "prepare": (f"loom-player-migration prepare-target {plan['uuid']} "
+                    f"{spawn[0]:.1f} {spawn[1]:.1f} {spawn[2]:.1f} "
+                    f"{MIGRATION.TRANSFER_YAW:.1f} {MIGRATION.TRANSFER_PITCH:.1f}"),
+        "commit": f"loom-player-migration commit {plan['uuid']} 127.0.0.1 {target_port}",
+    }
+
+
+def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, children, stack):
+    source = context["source"]
+    target = context["target"]
+    source_node = context["source_node"]
+    target_node = context["target_node"]
+    odd = cycle % 2 == 1
+    for plan in plans:
+        commands = simultaneous_command_plan(plan, cycle, target_node, context["target_port"])
+        plan["_cycle"] = {
+            "spawn": cycle_spawn(plan, cycle),
+            "prepare": commands["prepare"],
+            "commit": commands["commit"],
+            "admit_offset": RUNNER.remote_offset(target),
+            "commit_offset": RUNNER.remote_offset(source),
+        }
+    for plan in plans:
+        source.command(simultaneous_command_plan(plan, cycle, target_node, context["target_port"])["start"])
+    for plan in plans:
+        current = plan["_cycle"]
+        sealed = wait_server_event(source, source_node, plan["uuid"], "migration_sealed",
+                                   GAMEPLAY.SERVER_READY_TIMEOUT, current["commit_offset"], plan["events"])
+        current["identity"] = expected_identity(sealed)
+        require(current["identity"]["epoch"] == cycle + 1, f"{plan['name']} cycle {cycle}: wrong epoch")
+        current["sealed_snapshot"] = wait_player_snapshot(
+            context["source_host"], context["source_directory"], plan["uuid"],
+            workspace / f"p{plan['index']}-c{cycle}-seal")
+    for plan in plans:
+        target.command(plan["_cycle"]["prepare"])
+    for plan in plans:
+        wait_server_event(target, target_node, plan["uuid"], "migration_target_ready",
+                          GAMEPLAY.SERVER_READY_TIMEOUT, plan["_cycle"]["admit_offset"], plan["events"])
+    for plan in plans:
+        source.command(plan["_cycle"]["commit"])
+    for plan in plans:
+        current = plan["_cycle"]
+        wait_server_event(source, source_node, plan["uuid"], "migration_committed",
+                          GAMEPLAY.SERVER_READY_TIMEOUT, current["commit_offset"], plan["events"])
+        wait_server_event(source, source_node, plan["uuid"], "migration_transfer_sent",
+                          GAMEPLAY.SERVER_READY_TIMEOUT, current["commit_offset"], plan["events"])
+    for plan in plans:
+        wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_REQUEST_TOKEN, "transfer_request", plan["events"])
+    for plan in plans:
+        wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_CONNECT_TOKEN, "transfer_connect", plan["events"], expected_intent="transfer")
+    for plan in plans:
+        current = plan["_cycle"]
+        wait_server_event(target, target_node, plan["uuid"], "migration_admitted",
+                          GAMEPLAY.SERVER_READY_TIMEOUT, current["admit_offset"], plan["events"])
+    for plan in plans:
+        current = plan["_cycle"]
+        current["active"] = capture_authority(context["target_host"], args.node_java,
+                                               context["grpc_addresses"][target_node], source_node, target_node,
+                                               current["identity"], "ACTIVE")
+        wait_player_log(target, target_node, plan, "player_joined", plan["events"], current["admit_offset"])
+        wait_client(plan["client"], plan, cycle, RUNNER.RECONNECTED_TOKEN, "client_reconnected", plan["events"])
+        wait_client(plan["client"], plan, cycle, RUNNER.TRANSFERRED_READY_TOKEN, "transferred_ready", plan["events"], expect_spawn=True)
+        if cycle == 1:
+            wait_client(plan["client"], plan, cycle, RUNNER.TRANSFERRED_PLACED_TOKEN, "transferred_placed", plan["events"])
+        else:
+            require(sum(record.kind == "transferred_placed" for record in plan["events"]) == 1,
+                    "placement replay after cycle 1")
+        wait_server_event(source, source_node, plan["uuid"], "migration_source_released",
+                          GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, current["commit_offset"], plan["events"])
+        wait_player_log(source, source_node, plan, "player_left", plan["events"])
+        current["source_final"] = wait_player_snapshot(
+            context["source_host"], context["source_directory"], plan["uuid"],
+            workspace / f"p{plan['index']}-c{cycle}-final")
+        require(current["source_final"] == current["sealed_snapshot"], f"{plan['name']} cycle {cycle}: source files changed")
+    GAMEPLAY.ordinary_save(target)
+    for plan in plans:
+        current = plan["_cycle"]
+        target_key = "second_target" if odd else "first_target"
+        online = audit(gradle, context["target_host"], context["target_directory"], plan, target_key,
+                       workspace / f"p{plan['index']}-c{cycle}-online",
+                       context["root"] / "logs" / f"audit-p{plan['index']}-c{cycle}-online.log",
+                       f"{plan['name']} cycle {cycle} online audit", children, stack)
+        require(online > plan["play_time_history"][-1], f"{plan['name']} cycle {cycle}: play_time did not grow")
+        plan["play_time_history"].append(online)
+        record = dict(current["identity"])
+        record.update(cycle=cycle, direction=context["direction"], sealed_snapshot=current["sealed_snapshot"],
+                      source_final=current["source_final"], active=current["active"], online_play_time=online, crash=None)
+        plan["cycle_evidence"].append(record)
+        print(f"{plan['name']} simultaneous cycle {cycle} {context['direction']} completed play_time={online}", flush=True)
+        del plan["_cycle"]
+
+
 def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                          remote_processes, events, hosts, vps, node_a, node_b,
                          staging, session, grpc_addresses, control_port, authority,
@@ -366,6 +462,14 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         target_directory = f"{target_host.root}/server"
         target_port = local_b if odd else local_a
         cycle_b_log_offset = RUNNER.remote_offset(servers["b"])
+        if args.simultaneous:
+            context = {"source": source, "target": target, "source_host": source_host,
+                       "target_host": target_host, "source_node": source_node, "target_node": target_node,
+                       "source_directory": source_directory, "target_directory": target_directory,
+                       "target_port": target_port, "direction": direction, "root": root,
+                       "grpc_addresses": grpc_addresses}
+            run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, children, stack)
+            continue
         for plan in plans:
             spawn = cycle_spawn(plan, cycle)
             prepare = (f"loom-player-migration prepare-target {plan['uuid']} "
@@ -485,7 +589,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         del plan["client"]
     return {
         "validated": True, "players": plans, "cycles": args.cycles,
-        "soak_crash_b": args.soak_crash_b, "control_port": control_port,
+        "simultaneous": args.simultaneous, "soak_crash_b": args.soak_crash_b, "control_port": control_port,
         "authority": authority, "local_a": local_a, "local_b": local_b,
         "play_time": {"players": {plan["uuid"]: {"source": plan["source_initial_play_time"],
                        "online": plan["play_time_history"][-1], "after_stop": plan["after_stop_play_time"],
@@ -509,6 +613,8 @@ def validate_concurrency_args(args, parser):
     require(1 <= args.cycles <= MAX_CYCLES, "--cycles must be 1..4")
     require(args.fault_window is None and args.restart_after_transfer_sent is None,
             "concurrency runner has its own crash/cycle options")
+    require(not (args.simultaneous and args.soak_crash_b),
+            "--simultaneous currently excludes the sequential B-crash soak window")
     require(not args.fault_after_transfer_sent, "use --soak-crash-b for the soak crash window")
     RUNNER.validate_args(args, parser)
     names = [f"LoomSoak{letter}" for letter in "ABCD"[:args.players]]
@@ -519,7 +625,7 @@ def validate_concurrency_args(args, parser):
 def print_summary(summary):
     encoded = RUNNER.encode_summary_json(summary)
     print("PASS: real multi-player concurrent migration and soak acceptance", flush=True)
-    print(f"  players={len(summary['players'])} cycles={summary['cycles']} soak_crash_b={summary['soak_crash_b']}", flush=True)
+    print(f"  players={len(summary['players'])} cycles={summary['cycles']} simultaneous={summary.get('simultaneous', False)} soak_crash_b={summary['soak_crash_b']}", flush=True)
     for plan in summary["players"]:
         print(f"  {plan['name']} uuid={plan['uuid']} growth={plan['final_play_time_growth']} "
               f"after_stop={plan['after_stop_play_time']}", flush=True)
@@ -536,6 +642,8 @@ def main(argv=None):
     parser = RUNNER.build_parser()
     parser.add_argument("--players", type=int, default=2)
     parser.add_argument("--cycles", type=int, default=2)
+    parser.add_argument("--simultaneous", action="store_true",
+                        help="start, prepare and commit all players before waiting for each barrier")
     parser.add_argument("--soak-crash-b", action="store_true",
                         help="one verified B-JVM crash per odd A->B cycle before any B admission")
     args = parser.parse_args(argv)
