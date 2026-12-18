@@ -111,7 +111,6 @@ public final class LoomRealPlayerClient {
 
     private EventLoopGroupHolder eventLoopGroupHolder;
     private volatile Session session;
-    private volatile int expectedTransferDisconnectSession = -1;
     private RegistryAccess sharedRegistryAccess;
     private Map<ResourceKey<? extends Registry<?>>, List<net.minecraft.core.RegistrySynchronization.PackedRegistryEntry>> sharedRegistryEntries = Map.of();
     private Map<ResourceKey<? extends Registry<?>>, TagNetworkSerialization.NetworkPayload> sharedRegistryTags = Map.of();
@@ -151,7 +150,7 @@ public final class LoomRealPlayerClient {
         InetSocketAddress socketAddress = new InetSocketAddress(address, this.options.port());
         this.eventLoopGroupHolder = EventLoopGroupHolder.remote(socketAddress, false);
         Session initial = this.openSession(1, SessionPlan.initial(this.options), this.options.host(), this.options.port(),
-                socketAddress, false, null);
+                socketAddress, 0, false, null);
         this.performSession(initial, null);
         if (this.options.transfer() == null) {
             this.awaitStdinAndDisconnect();
@@ -161,8 +160,8 @@ public final class LoomRealPlayerClient {
     }
 
     private Session openSession(int id, SessionPlan plan, String host, int port, InetSocketAddress address,
-                                boolean transfer, Long deadline) throws Exception {
-        Session created = new Session(id, plan, host, port, address);
+                                int cycle, boolean transfer, Long deadline) throws Exception {
+        Session created = new Session(id, plan, host, port, address, cycle);
         long connectTimeout = deadline == null ? 20L : this.remainingSeconds(deadline, "transfer connection");
         created.connection = this.connect(address, connectTimeout);
         created.loginListener = this.proxy(ClientLoginPacketListener.class, ConnectionProtocol.LOGIN, created);
@@ -188,7 +187,9 @@ public final class LoomRealPlayerClient {
 
     private void performSession(Session current, Long deadline) throws Exception {
         this.await(current, current.playLogin, deadline, CONNECT_TIMEOUT_SECONDS, "PLAY login");
-        if (current.id > 1) {
+        TransferOptions transfer = this.options.transfer();
+        boolean cycleLogging = current.id > 1 && transfer != null && transfer.cycleMode();
+        if (current.id > 1 && !cycleLogging) {
             this.print("LOOM_REAL_PLAYER RECONNECTED name=" + this.options.name() + " uuid=" + this.uuid
                     + " session=" + current.id);
         }
@@ -205,8 +206,14 @@ public final class LoomRealPlayerClient {
             this.print("LOOM_REAL_PLAYER READY name=" + this.options.name() + " uuid=" + this.uuid);
         } else {
             this.throwIfJoinFailed(current);
+            String cycle = cycleLogging ? " cycle=" + current.cycle : "";
+            if (cycleLogging) {
+                this.print("LOOM_REAL_PLAYER RECONNECTED name=" + this.options.name() + " uuid=" + this.uuid
+                        + " session=" + current.id + cycle + " x=" + spawn.position().x + " y=" + spawn.position().y
+                        + " z=" + spawn.position().z);
+            }
             this.print("LOOM_REAL_PLAYER TRANSFERRED_READY name=" + this.options.name() + " uuid=" + this.uuid
-                    + " session=" + current.id + " x=" + spawn.position().x + " y=" + spawn.position().y
+                    + " session=" + current.id + cycle + " x=" + spawn.position().x + " y=" + spawn.position().y
                     + " z=" + spawn.position().z);
         }
         if (!current.plan.place()) {
@@ -332,7 +339,7 @@ public final class LoomRealPlayerClient {
                     this.reconnectAfterRecovery();
                     continue;
                 }
-                if (this.options.transfer().requireTransfer() && this.session.id == 1) {
+                if (this.options.transfer().requireTransfer() && !this.requiredTransfersComplete(current)) {
                     throw new IOException("stdin disconnect requested before required transfer completed");
                 }
                 this.disconnectCurrent();
@@ -348,10 +355,11 @@ public final class LoomRealPlayerClient {
                 throw new IOException("unexpected client event " + event);
             }
             if (!current.joinFailed && !current.connection.isConnected()
-                    && current.id != this.expectedTransferDisconnectSession) {
+                    && !this.isExpectedTransferDisconnect(current)) {
                 throw new IOException("connection closed before stdin disconnect request");
             }
-            if (this.options.transfer().requireTransfer() && current.id == 1 && System.nanoTime() >= requiredDeadline) {
+            if (this.options.transfer().requireTransfer() && !this.requiredTransfersComplete(current)
+                    && System.nanoTime() >= requiredDeadline) {
                 throw new IOException("timed out after " + this.options.transfer().timeoutSeconds()
                         + "s waiting for required transfer and PLAY reconnection");
             }
@@ -360,26 +368,37 @@ public final class LoomRealPlayerClient {
 
     private void followTransfer(TransferRequest request, long deadline) throws Exception {
         Session previous = this.session;
-        if (previous.id != 1 || this.expectedTransferDisconnectSession != previous.id) {
+        TransferOptions transfer = this.options.transfer();
+        boolean validCycle = transfer.cycleMode()
+                ? request.cycle() == previous.cycle + 1 && request.cycle() <= transfer.transferCycles()
+                : previous.id == 1 && request.cycle() == 1;
+        if (request.sourceSession() != previous.id || !this.isExpectedTransferDisconnect(previous) || !validCycle) {
             throw new IOException("unexpected transfer request for session " + previous.id);
         }
         if (previous.connection.isConnected()) {
             previous.connection.disconnect(Component.literal("Loom real player following server transfer"));
         }
-        TransferOptions transfer = this.options.transfer();
         if (transfer.pauseBeforeTransfer()) {
             this.print("LOOM_REAL_PLAYER TRANSFER_HOLD name=" + this.options.name() + " uuid=" + this.uuid
                     + " session=" + previous.id + " host=" + request.host() + " port=" + request.port());
             this.awaitTransferResume(deadline);
         }
-        SessionPlan plan = SessionPlan.afterTransfer(this.options, transfer);
-        Session transferred = this.openSession(2, plan, request.host(), request.port(), request.address(),
-                !transfer.recoveryLogin(), deadline);
+        SessionPlan plan = SessionPlan.afterTransfer(this.options, transfer, request.cycle());
+        Session transferred = this.openSession(previous.id + 1, plan, request.host(), request.port(), request.address(),
+                request.cycle(), transfer.transferIntent(request.cycle()), deadline);
         try {
             this.performSession(transferred, deadline);
         } catch (JoinFailureException ignored) {
             this.awaitJoinRetry(transferred, deadline);
         }
+        if (transfer.cycleMode()) {
+            this.transferRequested.set(false);
+        }
+    }
+
+    private boolean requiredTransfersComplete(Session current) {
+        TransferOptions transfer = this.options.transfer();
+        return transfer.cycleMode() ? current.cycle >= transfer.transferCycles() : current.id > 1;
     }
 
     private void awaitJoinRetry(Session previous, long deadline) throws Exception {
@@ -446,7 +465,7 @@ public final class LoomRealPlayerClient {
         }
         SessionPlan plan = recovery.plan(previous);
         Session retried = this.openSession(3, plan, previous.host, previous.port, previous.address,
-                recovery.transferIntent(), deadline);
+                previous.cycle, recovery.transferIntent(), deadline);
         this.print("LOOM_REAL_PLAYER JOIN_RETRY_CONNECT name=" + this.options.name() + " uuid=" + this.uuid
                 + " session=" + retried.id + " host=" + retried.host + " port=" + retried.port
                 + " retry=" + recovery.retry + " restore=" + recovery.restore + " replay=none");
@@ -473,11 +492,12 @@ public final class LoomRealPlayerClient {
         if (!transfer.recoveryLogin() || previous.id != 2 || !previous.connection.isConnected()) {
             throw new IOException("ordinary post-JoinComplete reconnect is only valid after recovery on session 2");
         }
-        this.expectedTransferDisconnectSession = previous.id;
+        previous.expectedTransferDisconnect = true;
         previous.connection.disconnect(Component.literal("Loom real player post-JoinComplete reconnect"));
-        SessionPlan plan = SessionPlan.afterRecoveryReconnect(transfer, previous.target);
+        SessionPlan plan = SessionPlan.afterRecoveryReconnect(transfer, previous);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CONNECT_TIMEOUT_SECONDS);
-        Session reconnected = this.openSession(3, plan, previous.host, previous.port, previous.address, false, deadline);
+        Session reconnected = this.openSession(3, plan, previous.host, previous.port, previous.address,
+                previous.cycle, false, deadline);
         this.performSession(reconnected, deadline);
     }
 
@@ -725,17 +745,22 @@ public final class LoomRealPlayerClient {
     }
 
     private void requestTransfer(Session current, ClientboundTransferPacket packet) throws IOException {
-        if (this.options.transfer() == null) {
+        TransferOptions transfer = this.options.transfer();
+        if (transfer == null) {
             throw new IOException("server requested a transfer but no transfer-following option was supplied");
+        }
+        if (transfer.cycleMode() && current.cycle >= transfer.transferCycles()) {
+            throw new IOException("server requested more than the configured " + transfer.transferCycles()
+                    + " transfer cycles");
         }
         InetSocketAddress address = loopbackAddress(packet.host(), packet.port());
         if (!this.transferRequested.compareAndSet(false, true)) {
             throw new IOException("server requested more than one transfer in the same process");
         }
-        this.expectedTransferDisconnectSession = current.id;
+        current.expectedTransferDisconnect = true;
         this.print("LOOM_REAL_PLAYER TRANSFER_REQUEST name=" + this.options.name() + " uuid=" + this.uuid
                 + " session=" + current.id + " host=" + packet.host() + " port=" + packet.port());
-        this.events.offer(new TransferRequest(packet.host(), packet.port(), address));
+        this.events.offer(new TransferRequest(packet.host(), packet.port(), address, current.id, current.cycle + 1));
     }
 
     private static InetSocketAddress loopbackAddress(String host, int port) throws IOException {
@@ -753,7 +778,7 @@ public final class LoomRealPlayerClient {
     }
 
     private boolean isExpectedTransferDisconnect(Session current) {
-        return current.id == this.expectedTransferDisconnectSession;
+        return current.expectedTransferDisconnect;
     }
 
     private boolean markJoinFailure(Session current) {
@@ -949,7 +974,8 @@ public final class LoomRealPlayerClient {
                         + " [--place-after-transfer X Y Z] [--expect-transfer-pos X Y Z]"
                         + " [--transfer-timeout SECONDS] [--require-transfer]"
                         + " [--pause-before-transfer] [--recovery-login]"
-                        + " [--join-failure-recovery transfer|login]");
+                        + " [--join-failure-recovery transfer|login]"
+                        + " [--transfer-cycles N --cycle-spawn X Y Z ...] [--soak-crash-b]");
             }
             String name = args[2];
             if (name.isEmpty() || name.length() > 16 || !name.chars().allMatch(c ->
@@ -983,6 +1009,10 @@ public final class LoomRealPlayerClient {
             boolean requireTransfer = false;
             boolean pauseBeforeTransfer = false;
             boolean recoveryLogin = false;
+            boolean soakCrashB = false;
+            boolean explicitTransferPosition = false;
+            Integer transferCycles = null;
+            List<CycleSpawn> cycleSpawns = new ArrayList<>();
             JoinFailureRecovery joinFailureRecovery = null;
             int index = 9;
             while (index < args.length) {
@@ -1003,6 +1033,7 @@ public final class LoomRealPlayerClient {
                         transferX = Double.parseDouble(args[index++]);
                         transferY = Double.parseDouble(args[index++]);
                         transferZ = Double.parseDouble(args[index++]);
+                        explicitTransferPosition = true;
                     }
                     case "--transfer-timeout" -> {
                         if (index >= args.length) {
@@ -1013,6 +1044,23 @@ public final class LoomRealPlayerClient {
                     case "--require-transfer" -> requireTransfer = true;
                     case "--pause-before-transfer" -> pauseBeforeTransfer = true;
                     case "--recovery-login" -> recoveryLogin = true;
+                    case "--soak-crash-b" -> soakCrashB = true;
+                    case "--transfer-cycles" -> {
+                        if (transferCycles != null) {
+                            throw new IllegalArgumentException("--transfer-cycles may only be supplied once");
+                        }
+                        if (index >= args.length) {
+                            throw new IllegalArgumentException("--transfer-cycles requires N");
+                        }
+                        transferCycles = Integer.parseInt(args[index++]);
+                    }
+                    case "--cycle-spawn" -> {
+                        if (index + 3 > args.length) {
+                            throw new IllegalArgumentException("--cycle-spawn requires X Y Z");
+                        }
+                        cycleSpawns.add(new CycleSpawn(Double.parseDouble(args[index++]),
+                                Double.parseDouble(args[index++]), Double.parseDouble(args[index++])));
+                    }
                     case "--join-failure-recovery" -> {
                         if (index >= args.length) {
                             throw new IllegalArgumentException("--join-failure-recovery requires transfer or login");
@@ -1025,22 +1073,64 @@ public final class LoomRealPlayerClient {
             if (recoveryLogin && joinFailureRecovery != null) {
                 throw new IllegalArgumentException("--recovery-login and --join-failure-recovery are mutually exclusive");
             }
+            if (transferCycles == null && !cycleSpawns.isEmpty()) {
+                throw new IllegalArgumentException("--cycle-spawn requires --transfer-cycles N");
+            }
+            if (transferCycles != null) {
+                if (transferCycles < 1 || transferCycles > 16) {
+                    throw new IllegalArgumentException("--transfer-cycles must be within 1..16");
+                }
+                if (cycleSpawns.size() != transferCycles) {
+                    throw new IllegalArgumentException("--transfer-cycles " + transferCycles + " requires exactly "
+                            + transferCycles + " --cycle-spawn X Y Z options, got " + cycleSpawns.size());
+                }
+                if (explicitTransferPosition) {
+                    throw new IllegalArgumentException("--expect-transfer-pos cannot be combined with --transfer-cycles");
+                }
+                if (recoveryLogin && !soakCrashB) {
+                    throw new IllegalArgumentException("--recovery-login requires --soak-crash-b with --transfer-cycles");
+                }
+                if (cycleSpawns.stream().anyMatch(spawn -> !Double.isFinite(spawn.x())
+                        || !Double.isFinite(spawn.y()) || !Double.isFinite(spawn.z()))) {
+                    throw new IllegalArgumentException("--cycle-spawn requires finite X Y Z coordinates");
+                }
+            }
+            if (soakCrashB && (transferCycles == null || !recoveryLogin)) {
+                throw new IllegalArgumentException("--soak-crash-b requires --transfer-cycles N and --recovery-login");
+            }
             if (!Double.isFinite(transferX) || !Double.isFinite(transferY) || !Double.isFinite(transferZ)
                     || timeoutSeconds <= 0L || timeoutSeconds > MAX_TRANSFER_TIMEOUT_SECONDS) {
                 throw new IllegalArgumentException("invalid transfer position or timeout outside 1.."
                         + MAX_TRANSFER_TIMEOUT_SECONDS + " seconds");
             }
             return new TransferOptions(transferX, transferY, transferZ, placeX, placeY, placeZ,
-                    requireTransfer, timeoutSeconds, pauseBeforeTransfer, recoveryLogin, joinFailureRecovery);
+                    requireTransfer, timeoutSeconds, pauseBeforeTransfer, recoveryLogin, joinFailureRecovery,
+                    List.copyOf(cycleSpawns), soakCrashB);
         }
     }
 
     private record TransferOptions(double x, double y, double z, Integer placeX, Integer placeY, Integer placeZ,
                                    boolean requireTransfer, long timeoutSeconds, boolean pauseBeforeTransfer,
-                                   boolean recoveryLogin, JoinFailureRecovery joinFailureRecovery) {
+                                   boolean recoveryLogin, JoinFailureRecovery joinFailureRecovery,
+                                   List<CycleSpawn> cycleSpawns, boolean soakCrashB) {
         boolean placeAfterTransfer() {
             return this.placeX != null;
         }
+
+        boolean cycleMode() {
+            return !this.cycleSpawns.isEmpty();
+        }
+
+        int transferCycles() {
+            return this.cycleSpawns.size();
+        }
+
+        boolean transferIntent(int cycle) {
+            return !this.recoveryLogin || (this.cycleMode() && (!this.soakCrashB || cycle % 2 == 0));
+        }
+    }
+
+    private record CycleSpawn(double x, double y, double z) {
     }
 
     private enum JoinFailureRecovery {
@@ -1080,16 +1170,27 @@ public final class LoomRealPlayerClient {
         }
 
         static SessionPlan afterTransfer(Options options, TransferOptions transfer) {
+            return afterTransfer(options, transfer, 1);
+        }
+
+        static SessionPlan afterTransfer(Options options, TransferOptions transfer, int cycle) {
+            CycleSpawn spawn = transfer.cycleMode() ? transfer.cycleSpawns().get(cycle - 1)
+                    : new CycleSpawn(transfer.x(), transfer.y(), transfer.z());
             BlockPos target = transfer.placeAfterTransfer()
                     ? new BlockPos(transfer.placeX(), transfer.placeY(), transfer.placeZ())
                     : new BlockPos(options.placeX(), options.placeY(), options.placeZ());
-            return new SessionPlan(transfer.x(), transfer.y(), transfer.z(), target, transfer.placeAfterTransfer());
+            return new SessionPlan(spawn.x(), spawn.y(), spawn.z(), target,
+                    transfer.placeAfterTransfer() && cycle == 1);
         }
 
-        static SessionPlan afterRecoveryReconnect(TransferOptions transfer, BlockPos target) {
+        static SessionPlan afterRecoveryReconnect(TransferOptions transfer, Session previous) {
             double x = transfer.placeAfterTransfer() ? transfer.placeX() - 0.5D : transfer.x();
             double z = transfer.placeAfterTransfer() ? transfer.placeZ() - 0.5D : transfer.z();
-            return new SessionPlan(x, transfer.y(), z, target, false);
+            if (transfer.cycleMode()) {
+                x = transfer.placeAfterTransfer() ? x : previous.plan.x();
+                z = transfer.placeAfterTransfer() ? z : previous.plan.z();
+            }
+            return new SessionPlan(x, previous.plan.y(), z, previous.target, false);
         }
 
         static SessionPlan afterJoinFailureLogin(Session previous) {
@@ -1099,7 +1200,7 @@ public final class LoomRealPlayerClient {
         }
     }
 
-    private record TransferRequest(String host, int port, InetSocketAddress address) {
+    private record TransferRequest(String host, int port, InetSocketAddress address, int sourceSession, int cycle) {
     }
 
     private record StdinRequest(String line) {
@@ -1110,6 +1211,7 @@ public final class LoomRealPlayerClient {
 
     private static final class Session {
         private final int id;
+        private final int cycle;
         private final SessionPlan plan;
         private final BlockPos target;
         private final String host;
@@ -1126,13 +1228,19 @@ public final class LoomRealPlayerClient {
         private volatile GameType gameType;
         private volatile String lastTargetState = "no block update received";
         private volatile boolean joinFailed;
+        private volatile boolean expectedTransferDisconnect;
         private Connection connection;
         private ClientLoginPacketListener loginListener;
         private ClientConfigurationPacketListener configurationListener;
         private ClientGamePacketListener gameListener;
 
         private Session(int id, SessionPlan plan, String host, int port, InetSocketAddress address) {
+            this(id, plan, host, port, address, id > 1 ? 1 : 0);
+        }
+
+        private Session(int id, SessionPlan plan, String host, int port, InetSocketAddress address, int cycle) {
             this.id = id;
+            this.cycle = cycle;
             this.plan = plan;
             this.target = plan.target();
             this.host = host;

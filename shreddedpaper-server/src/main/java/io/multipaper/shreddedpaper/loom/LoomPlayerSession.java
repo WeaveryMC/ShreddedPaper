@@ -43,10 +43,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Blocking session RPC and file work is confined to the session executor, never a Region thread. */
 public final class LoomPlayerSession implements AutoCloseable {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final int SOURCE_REGION_X = 100;
-    private static final int SOURCE_REGION_Z = 100;
-    private static final int TARGET_REGION_X = 104;
-    private static final int TARGET_REGION_Z = 100;
+    private static final int EXPERIMENT_REGION_A = 100;
+    private static final int EXPERIMENT_REGION_B = 104;
+    private static final int EXPERIMENT_REGION_Z = 100;
     private static final ConcurrentMap<UUID, Destination> DESTINATIONS = new ConcurrentHashMap<>();
     private static final ConcurrentMap<UUID, JoinAdmission> JOINS = new ConcurrentHashMap<>();
     private static volatile LoomPlayerSession instance;
@@ -145,14 +144,8 @@ public final class LoomPlayerSession implements AutoCloseable {
         try {
             level = server.overworld();
             RegionPos center = RegionPos.forBlockPos(BlockPos.containing(x, y, z));
-            if (center.x != TARGET_REGION_X || center.z != TARGET_REGION_Z) {
-                throw new IllegalStateException("the bounded experiment requires target Region 104,100");
-            }
+            requireExperimentRegionOwnership(center, "target");
             targetRegion = new RegionId(WorldUtil.getWorldName(level), center.x, center.z);
-            LoomRegionRuntime regionRuntime = requireRegionRuntime();
-            if (!regionRuntime.owns(center)) {
-                throw new IllegalStateException("target Region 104,100 is not assigned to this node");
-            }
             target = new LoomPlayerDestination.TargetWorld(level.getWorld().getUID(), level.getWorld().getName(),
                     level.dimension().identifier().toString(), x, y, z, yaw, pitch);
         } catch (RuntimeException failure) {
@@ -468,11 +461,25 @@ public final class LoomPlayerSession implements AutoCloseable {
 
     private static RegionId requireSourcePosition(ServerPlayer player) {
         RegionPos center = RegionPos.forChunk(player.chunkPosition());
-        if (center.x != SOURCE_REGION_X || center.z != SOURCE_REGION_Z
-                || !player.level().getServer().overworld().equals(player.level())) {
-            throw new IllegalStateException("the bounded experiment requires an Overworld source Region 100,100");
+        requireExperimentRegionOwnership(center, "source");
+        if (!player.level().getServer().overworld().equals(player.level())) {
+            throw new IllegalStateException("the bounded experiment requires an Overworld source Region");
         }
         return new RegionId(WorldUtil.getWorldName(player.level()), center.x, center.z);
+    }
+
+    /** Both directions of the bounded 100,100 <-> 104,100 experiment, never an arbitrary Region. */
+    static void requireExperimentRegionOwnership(RegionPos center, String role) {
+        boolean experiment = center.z == EXPERIMENT_REGION_Z
+                && (center.x == EXPERIMENT_REGION_A || center.x == EXPERIMENT_REGION_B);
+        if (!experiment) {
+            throw new IllegalStateException("the bounded experiment requires " + role
+                    + " Region 100,100 or 104,100, got " + center.x + "," + center.z);
+        }
+        if (!requireRegionRuntime().owns(center)) {
+            throw new IllegalStateException(role + " Region " + center.x + "," + center.z
+                    + " is not assigned to this node");
+        }
     }
 
     private static ServerPlayer requireOnline(MinecraftServer server, String name) {
