@@ -132,6 +132,16 @@ class ConcurrencyPlanTest(unittest.TestCase):
             MODULE.validate_concurrency_args(args, mock.Mock())
         self.assertFalse(any(plan["crash_participant"] for plan in args.player_plans))
 
+    def test_connection_throttle_is_disabled_for_real_clients(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            properties = Path(directory) / "server.properties"
+            properties.write_text("online-mode=false\n")
+            MODULE.disable_connection_throttle(directory)
+            self.assertIn("connection-throttle=0", properties.read_text())
+            with self.assertRaises(MODULE.MigrationError):
+                MODULE.disable_connection_throttle(directory)
+
     def test_retries_are_bounded_and_preserve_result(self):
         calls = []
         def flaky():

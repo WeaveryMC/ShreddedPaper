@@ -332,6 +332,13 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
         del plan["_cycle"]
 
 
+def disable_connection_throttle(directory):
+    properties = Path(directory) / "server.properties"
+    text = properties.read_text()
+    require("connection-throttle" not in text, "connection throttle is already configured")
+    properties.write_text(text + "\nconnection-throttle=0\n")
+
+
 def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                          remote_processes, events, hosts, vps, node_a, node_b,
                          staging, session, grpc_addresses, control_port, authority,
@@ -403,6 +410,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         directory = f"{host.root}/server"
         formal_stage = staging / f"formal-{short}"
         RUNNER.render_remote_formal_server(formal_stage, node, port, grpc_addresses[node], [region_text])
+        disable_connection_throttle(formal_stage)
         host.push_tree(formal_stage, directory)
         server = host.launch_process(
             f"server-{short}",
