@@ -135,10 +135,10 @@ class ConcurrencyPlanTest(unittest.TestCase):
     def test_connection_throttle_is_disabled_for_real_clients(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
-            properties = Path(directory) / "server.properties"
-            properties.write_text("online-mode=false\n")
+            properties = Path(directory) / "spigot.yml"
+            properties.write_text("settings:\n  sample-count: 12\n")
             MODULE.disable_connection_throttle(directory)
-            self.assertIn("connection-throttle=0", properties.read_text())
+            self.assertIn("connection-throttle: 0", properties.read_text())
             with self.assertRaises(MODULE.MigrationError):
                 MODULE.disable_connection_throttle(directory)
 
