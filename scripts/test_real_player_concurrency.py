@@ -36,7 +36,7 @@ def player_plan(index, name, crash_participant=False):
     return {
         "index": index, "name": name, "uuid": None,
         "crash_participant": bool(crash_participant),
-        "source_spawn": (12806.5 + offset, 101.0, 12804.5),
+        "source_spawn": (12806.5, 101.0, 12804.5),
         "target_spawn": (13318.5 + offset, 101.0, 12804.5),
         "first_target": (12808 + offset, 101, 12804),
         "second_target": (13320 + offset, 101, 12804),
@@ -235,6 +235,11 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
             else:
                 raise MigrationError(f"setup-{short}: timed out waiting for server Done")
             GAMEPLAY.prepare_setup_world(setup, spec)
+            for plan in plans:
+                for key in ("first_target", "second_target"):
+                    x, y, z = plan[key]
+                    setup.command(f"setblock {x} {y - 1} {z} stone")
+            GAMEPLAY.ordinary_save(setup)
         finally:
             RUNNER.stop_remote_server(setup)
         print(f"setup {short.upper()} completed and stopped normally", flush=True)

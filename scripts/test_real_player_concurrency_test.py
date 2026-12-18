@@ -14,7 +14,8 @@ SPEC.loader.exec_module(MODULE)
 class ConcurrencyPlanTest(unittest.TestCase):
     def test_players_have_distinct_targets_and_offline_names(self):
         plans = [MODULE.player_plan(i, name) for i, name in enumerate(("LoomSoakA", "LoomSoakB", "LoomSoakC"))]
-        self.assertEqual(len({p["source_spawn"] for p in plans}), 3)
+        self.assertEqual(len({p["source_spawn"] for p in plans}), 1)
+        self.assertEqual(len({p["target_spawn"] for p in plans}), 3)
         self.assertEqual(len({p["second_target"] for p in plans}), 3)
         self.assertEqual(plans[1]["second_target"], (13322, 101, 12804))
         self.assertEqual(plans[2]["first_target"], (12812, 101, 12804))
@@ -46,7 +47,7 @@ class ConcurrencyPlanTest(unittest.TestCase):
         self.assertIn("--transfer-cycles 3", args)
         self.assertEqual(args.count("--cycle-spawn"), 3)
         self.assertIn("--cycle-spawn 13320.5 101 12804.5", args)
-        self.assertIn("--cycle-spawn 12808.5 101 12804.5", args)
+        self.assertIn("--cycle-spawn 12806.5 101 12804.5", args)
         self.assertNotIn("--recovery-login", args)
 
     def test_crash_participant_gets_only_explicit_recovery_flags(self):
