@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+
+SCRIPT = Path(__file__).resolve().with_name("test_real_player_concurrency.py")
+SPEC = importlib.util.spec_from_file_location("concurrency_under_test", SCRIPT)
+MODULE = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MODULE
+SPEC.loader.exec_module(MODULE)
+
+
+class ConcurrencyPlanTest(unittest.TestCase):
+    def test_players_have_distinct_targets_and_offline_names(self):
+        plans = [MODULE.player_plan(i, name) for i, name in enumerate(("LoomSoakA", "LoomSoakB", "LoomSoakC"))]
+        self.assertEqual(len({p["source_spawn"] for p in plans}), 3)
+        self.assertEqual(len({p["second_target"] for p in plans}), 3)
+        self.assertEqual(plans[1]["second_target"], (13322, 101, 12804))
+        self.assertEqual(plans[2]["first_target"], (12812, 101, 12804))
+        for bad in ("", "bad name", "x" * 17, "bad-name"):
+            with self.subTest(bad=bad), self.assertRaises(MODULE.MigrationError):
+                MODULE.player_plan(0, bad)
+
+    def test_cycles_alternate_and_spawns_match_direction(self):
+        plan = MODULE.player_plan(1, "LoomSoakB")
+        self.assertEqual([MODULE.cycle_direction(c) for c in range(1, 5)], ["A->B", "B->A", "A->B", "B->A"])
+        self.assertEqual(MODULE.cycle_spawn(plan, 1), plan["target_spawn"])
+        self.assertEqual(MODULE.cycle_spawn(plan, 2), plan["source_spawn"])
+        with self.assertRaises(MODULE.MigrationError):
+            MODULE.cycle_direction(0)
+        with self.assertRaises(MODULE.MigrationError):
+            MODULE.cycle_direction(5)
+
+    def test_single_cycle_client_preserves_legacy_args(self):
+        plan = MODULE.player_plan(0, "LoomSoakA")
+        args = MODULE.client_arguments(["gradle"], 25565, plan, 1)[-1]
+        self.assertIn("--expect-transfer-pos", args)
+        self.assertNotIn("--transfer-cycles", args)
+        self.assertNotIn("--soak-crash-b", args)
+
+    def test_multi_cycle_client_has_exact_spawns_and_no_legacy_expect(self):
+        plan = MODULE.player_plan(1, "LoomSoakB")
+        args = MODULE.client_arguments(["gradle"], 25565, plan, 3)[-1]
+        self.assertNotIn("--expect-transfer-pos", args)
+        self.assertIn("--transfer-cycles 3", args)
+        self.assertEqual(args.count("--cycle-spawn"), 3)
+        self.assertIn("--cycle-spawn 13320.5 101 12804.5", args)
+        self.assertIn("--cycle-spawn 12808.5 101 12804.5", args)
+        self.assertNotIn("--recovery-login", args)
+
+    def test_crash_participant_gets_only_explicit_recovery_flags(self):
+        normal = MODULE.client_arguments(["gradle"], 25565, MODULE.player_plan(0, "LoomSoakA"), 2)[-1]
+        self.assertNotIn("--recovery-login", normal)
+        crash = MODULE.client_arguments(["gradle"], 25565, MODULE.player_plan(0, "LoomSoakA", True), 2)[-1]
+        self.assertIn("--pause-before-transfer", crash)
+        self.assertIn("--recovery-login", crash)
+        self.assertIn("--soak-crash-b", crash)
+        self.assertEqual(crash.count("--cycle-spawn"), 2)
+
+    def test_parser_binds_uuid_session_cycle_intent_and_spawn(self):
+        plan = MODULE.player_plan(0, "LoomSoakA")
+        plan["uuid"] = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
+        parser = MODULE.client_parser(plan, 2, "transferred_ready", "LOOM_REAL_PLAYER TRANSFERRED_READY", expect_spawn=True)
+        good = ("LOOM_REAL_PLAYER TRANSFERRED_READY name=LoomSoakA uuid=" + plan["uuid"]
+                + " session=3 cycle=2 x=12806.5 y=101.0 z=12804.5")
+        record = parser("C", good)
+        self.assertEqual(record.kind, "transferred_ready")
+        self.assertEqual(record.fields["cycle"], "2")
+        for bad in (
+                good.replace("session=3", "session=2"),
+                good.replace("cycle=2", "cycle=1"),
+                good.replace("12806.5", "13318.5"),
+                good.replace(plan["uuid"], "00000000-0000-0000-0000-000000000000"),
+                good.replace("name=LoomSoakA", "name=LoomSoakB")):
+            with self.subTest(bad=bad), self.assertRaises(Exception):
+                parser("C", bad)
+
+    def test_server_event_is_filtered_by_uuid_and_kind(self):
+        uuid = "333126e9-7d55-3df5-bdc9-317937ed5bb8"
+        parser = MODULE.player_event_parser(uuid, "migration_sealed")
+        line = ("LOOM_PLAYER_MIGRATION_SEALED player=" + uuid
+                + " transferId=0123456789abcdef0123456789abcdef epoch=2 target=node-b checksum=" + "a" * 64)
+        self.assertEqual(parser("A", line).kind, "migration_sealed")
+        other = line.replace(uuid, "00000000-0000-0000-0000-000000000000")
+        self.assertIsNone(parser("A", other))
+
+    def test_crash_window_requires_first_player_odd_cycle_and_no_admission(self):
+        first = MODULE.player_plan(0, "LoomSoakA", True)
+        MODULE.require_soak_crash_window(first, 1, "no admission yet")
+        for cycle in (2, 4):
+            with self.subTest(cycle=cycle), self.assertRaises(MODULE.MigrationError):
+                MODULE.require_soak_crash_window(first, cycle, "no admission yet")
+        second = MODULE.player_plan(1, "LoomSoakB", False)
+        with self.assertRaises(MODULE.MigrationError):
+            MODULE.require_soak_crash_window(second, 1, "no admission yet")
+        for line in ("LOOM_PLAYER_MIGRATION_ADMITTED player=x", "LOOM_PLAYER_MIGRATION_RECOVERY_ADMITTED player=x"):
+            with self.subTest(line=line), self.assertRaises(MODULE.MigrationError):
+                MODULE.require_soak_crash_window(first, 1, line)
+
+    def test_cycle_direction_rejects_invalid_cycles(self):
+        for value in (-1, 0, 5, "2", 1.5):
+            with self.subTest(value=value), self.assertRaises(MODULE.MigrationError):
+                MODULE.cycle_direction(value)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
