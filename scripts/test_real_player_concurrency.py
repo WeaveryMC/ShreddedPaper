@@ -143,9 +143,9 @@ def named_player_event(name):
     return parse
 
 
-def wait_player_log(server, side, plan, kind, events):
+def wait_player_log(server, side, plan, kind, events, offset=0):
     return RUNNER.remote_event(server, side, named_player_event(plan["name"]), kind,
-                               GAMEPLAY.CLIENT_READY_TIMEOUT, 0, events)
+                               GAMEPLAY.CLIENT_READY_TIMEOUT, offset, events)
 
 
 def expected_identity(record):
@@ -359,6 +359,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
             sealed_snapshot = wait_player_snapshot(
                 source_host, source_directory, plan["uuid"], workspace / f"p{plan['index']}-c{cycle}-seal")
             command_player(target, target_node, prepare, plan["uuid"], "migration_target_ready", plan["events"])
+            admit_offset = RUNNER.remote_offset(target)
             commit = f"loom-player-migration commit {plan['uuid']} 127.0.0.1 {target_port}"
             source.sync()
             commit_offset = RUNNER.remote_offset(source)
@@ -380,6 +381,8 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                 original_pgid = servers["b"].pgid
                 RUNNER.crash_remote_process(servers["b"])
                 servers["b"] = restart_b(args, root, node_b, register, epochs)
+                target = servers["b"]
+                admit_offset = 0
                 after = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "COMMITTED")
                 require(before == after, "coordinator snapshot changed across B JVM crash")
                 command_player(servers["b"], TARGET_NODE, prepare, plan["uuid"], "migration_target_ready", plan["events"])
@@ -391,12 +394,12 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_REQUEST_TOKEN, "transfer_request", plan["events"])
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_CONNECT_TOKEN, "transfer_connect", plan["events"], expected_intent="transfer")
             admitted = wait_server_event(target, target_node, plan["uuid"], "migration_admitted",
-                                         GAMEPLAY.SERVER_READY_TIMEOUT, 0, plan["events"])
+                                         GAMEPLAY.SERVER_READY_TIMEOUT, admit_offset, plan["events"])
             active = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "ACTIVE")
             if crash_record is not None:
                 wait_server_event(target, target_node, plan["uuid"], "recovery_admitted",
-                                  GAMEPLAY.SERVER_READY_TIMEOUT, 0, plan["events"])
-            wait_player_log(target, target_node, plan, "player_joined", plan["events"])
+                                  GAMEPLAY.SERVER_READY_TIMEOUT, admit_offset, plan["events"])
+            wait_player_log(target, target_node, plan, "player_joined", plan["events"], admit_offset)
             wait_client(plan["client"], plan, cycle, RUNNER.RECONNECTED_TOKEN, "client_reconnected", plan["events"])
             wait_client(plan["client"], plan, cycle, RUNNER.TRANSFERRED_READY_TOKEN, "transferred_ready", plan["events"], expect_spawn=True)
             if cycle == 1:
