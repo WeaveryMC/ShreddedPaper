@@ -99,10 +99,19 @@ def wait_server_event(server, side, uuid, kind, seconds, offset, events):
     return record
 
 
+def command_with_unknown_outcome(server, line):
+    try:
+        server.command(line)
+    except MigrationError as error:
+        if "timed out" not in str(error):
+            raise
+        print(f"{server.label}: console command outcome unknown; waiting for durable event", flush=True)
+
+
 def command_player(server, side, command, uuid, kind, events):
     server.sync()
     offset = RUNNER.remote_offset(server)
-    server.command(command)
+    command_with_unknown_outcome(server, command)
     return wait_server_event(server, side, uuid, kind, GAMEPLAY.SERVER_READY_TIMEOUT, offset, events)
 
 
@@ -263,7 +272,7 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
             "commit_offset": RUNNER.remote_offset(source),
         }
     for plan in plans:
-        source.command(simultaneous_command_plan(plan, cycle, target_node, context["target_port"])["start"])
+        command_with_unknown_outcome(source, simultaneous_command_plan(plan, cycle, target_node, context["target_port"])["start"])
     for plan in plans:
         current = plan["_cycle"]
         sealed = wait_server_event(source, source_node, plan["uuid"], "migration_sealed",
@@ -274,12 +283,12 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
             context["source_host"], context["source_directory"], plan["uuid"],
             workspace / f"p{plan['index']}-c{cycle}-seal")
     for plan in plans:
-        target.command(plan["_cycle"]["prepare"])
+        command_with_unknown_outcome(target, plan["_cycle"]["prepare"])
     for plan in plans:
         wait_server_event(target, target_node, plan["uuid"], "migration_target_ready",
                           GAMEPLAY.SERVER_READY_TIMEOUT, plan["_cycle"]["admit_offset"], plan["events"])
     for plan in plans:
-        source.command(plan["_cycle"]["commit"])
+        command_with_unknown_outcome(source, plan["_cycle"]["commit"])
     for plan in plans:
         current = plan["_cycle"]
         wait_server_event(source, source_node, plan["uuid"], "migration_committed",
@@ -504,7 +513,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
             commit = f"loom-player-migration commit {plan['uuid']} 127.0.0.1 {target_port}"
             source.sync()
             commit_offset = RUNNER.remote_offset(source)
-            source.command(commit)
+            command_with_unknown_outcome(source, commit)
             wait_server_event(source, source_node, plan["uuid"], "migration_committed",
                               GAMEPLAY.SERVER_READY_TIMEOUT, commit_offset, plan["events"])
             wait_server_event(source, source_node, plan["uuid"], "migration_transfer_sent",
