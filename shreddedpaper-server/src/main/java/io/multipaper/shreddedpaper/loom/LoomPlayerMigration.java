@@ -13,9 +13,11 @@ import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -23,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class LoomPlayerMigration {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final Map<UUID, LocalTransfer> TRANSFERS = new ConcurrentHashMap<>();
-    private static final Map<RegionId, UUID> QUIESCED_REGIONS = new ConcurrentHashMap<>();
+    private static final Map<RegionId, Set<UUID>> QUIESCED_REGIONS = new ConcurrentHashMap<>();
 
     private LoomPlayerMigration() {
     }
@@ -35,16 +37,14 @@ public final class LoomPlayerMigration {
         if (TRANSFERS.containsKey(playerId)) {
             throw new IllegalStateException("player already has a migration barrier: " + playerId);
         }
-        UUID occupant = QUIESCED_REGIONS.putIfAbsent(sourceRegion, playerId);
-        if (occupant != null) {
-            throw new IllegalStateException("Region already has a migration barrier for player " + occupant);
-        }
+        QUIESCED_REGIONS.computeIfAbsent(sourceRegion, ignored -> new HashSet<>()).add(playerId);
         TRANSFERS.put(playerId, new LocalTransfer(playerId, sourceRegion, State.SEALING, null));
     }
 
     public static boolean isRegionQuiesced(String world, RegionPos center) {
         Objects.requireNonNull(center, "center");
-        return QUIESCED_REGIONS.containsKey(new RegionId(world, center.x, center.z));
+        Set<UUID> occupants = QUIESCED_REGIONS.get(new RegionId(world, center.x, center.z));
+        return occupants != null && !occupants.isEmpty();
     }
 
     public static boolean isPlayerQuiesced(UUID playerId) {
@@ -108,7 +108,7 @@ public final class LoomPlayerMigration {
         if (current == null || current.state() != State.TRANSFER_SENT) {
             throw new IllegalStateException("source tick can resume only after transfer was sent: " + playerId);
         }
-        QUIESCED_REGIONS.remove(current.sourceRegion(), playerId);
+        unquiesce(playerId, current.sourceRegion());
     }
 
     static boolean isSealed(UUID playerId) {
@@ -143,12 +143,22 @@ public final class LoomPlayerMigration {
         if (removed == null) {
             return Optional.empty();
         }
-        QUIESCED_REGIONS.remove(removed.sourceRegion(), playerId);
+        unquiesce(playerId, removed.sourceRegion());
         if (removed.state() == State.TRANSFER_SENT && removed.transferId() != null) {
             LOGGER.info("LOOM_PLAYER_MIGRATION_SOURCE_RELEASED player={} transferId={} region={},{}",
                     playerId, removed.transferId(), removed.sourceRegion().x(), removed.sourceRegion().z());
         }
         return Optional.of(removed.sourceRegion());
+    }
+
+    private static synchronized void unquiesce(UUID playerId, RegionId sourceRegion) {
+        Set<UUID> occupants = QUIESCED_REGIONS.get(sourceRegion);
+        if (occupants != null) {
+            occupants.remove(playerId);
+            if (occupants.isEmpty()) {
+                QUIESCED_REGIONS.remove(sourceRegion, occupants);
+            }
+        }
     }
 
     static void clearForTests() {
