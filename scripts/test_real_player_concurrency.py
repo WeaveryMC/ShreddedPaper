@@ -343,14 +343,15 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
 
 
 def disable_connection_throttle(directory):
-    properties = Path(directory) / "spigot.yml"
-    text = properties.read_text() if properties.exists() else ""
-    require("connection-throttle" not in text, "connection throttle is already configured")
-    if "settings:" in text:
-        text = text.replace("settings:\n", "settings:\n  connection-throttle: 0\n", 1)
-    else:
-        text += "\nsettings:\n  connection-throttle: 0\n"
-    properties.write_text(text)
+    for name in ("bukkit.yml", "spigot.yml"):
+        properties = Path(directory) / name
+        text = properties.read_text() if properties.exists() else ""
+        require("connection-throttle" not in text, "connection throttle is already configured")
+        if "settings:" in text:
+            text = text.replace("settings:\n", "settings:\n  connection-throttle: 0\n", 1)
+        else:
+            text += "\nsettings:\n  connection-throttle: 0\n"
+        properties.write_text(text)
 
 
 def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,

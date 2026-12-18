@@ -139,6 +139,7 @@ class ConcurrencyPlanTest(unittest.TestCase):
             properties.write_text("settings:\n  sample-count: 12\n")
             MODULE.disable_connection_throttle(directory)
             self.assertIn("connection-throttle: 0", properties.read_text())
+            self.assertIn("connection-throttle: 0", (Path(directory) / "bukkit.yml").read_text())
             with self.assertRaises(MODULE.MigrationError):
                 MODULE.disable_connection_throttle(directory)
         with tempfile.TemporaryDirectory() as directory:
