@@ -141,6 +141,9 @@ class ConcurrencyPlanTest(unittest.TestCase):
             self.assertIn("connection-throttle: 0", properties.read_text())
             with self.assertRaises(MODULE.MigrationError):
                 MODULE.disable_connection_throttle(directory)
+        with tempfile.TemporaryDirectory() as directory:
+            MODULE.disable_connection_throttle(directory)
+            self.assertIn("connection-throttle: 0", (Path(directory) / "spigot.yml").read_text())
 
     def test_retries_are_bounded_and_preserve_result(self):
         calls = []

@@ -334,7 +334,7 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
 
 def disable_connection_throttle(directory):
     properties = Path(directory) / "spigot.yml"
-    text = properties.read_text()
+    text = properties.read_text() if properties.exists() else ""
     require("connection-throttle" not in text, "connection throttle is already configured")
     if "settings:" in text:
         text = text.replace("settings:\n", "settings:\n  connection-throttle: 0\n", 1)
