@@ -160,7 +160,7 @@ def require_soak_crash_window(plan, cycle, b_log_since_cycle):
             "B admitted a player before the soak crash")
 
 
-def authority(host, java, grpc, expected, state):
+def capture_authority(host, java, grpc, expected, state):
     snapshot = RUNNER.capture_fault_authority(host, java, grpc, expected["player"])
     RUNNER.validate_restart_snapshot(expected, snapshot, state)
     return snapshot
@@ -351,11 +351,11 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                 wait_player_log(source, source_node, plan, "player_left", plan["events"])
                 b_before = servers["b"].log.read_bytes()[cycle_b_log_offset:].decode(errors="replace")
                 require_soak_crash_window(plan, cycle, b_before)
-                before = authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "COMMITTED")
+                before = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "COMMITTED")
                 original_pgid = servers["b"].pgid
                 RUNNER.crash_remote_process(servers["b"])
                 servers["b"] = restart_b(args, root, node_b, register, epochs)
-                after = authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "COMMITTED")
+                after = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "COMMITTED")
                 require(before == after, "coordinator snapshot changed across B JVM crash")
                 command_player(servers["b"], TARGET_NODE, prepare, plan["uuid"], "migration_target_ready", plan["events"])
                 plan["client"].send_line("resume-transfer")
@@ -367,7 +367,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_CONNECT_TOKEN, "transfer_connect", plan["events"], expected_intent="transfer")
             admitted = wait_server_event(target, target_node, plan["uuid"], "migration_admitted",
                                          GAMEPLAY.SERVER_READY_TIMEOUT, 0, plan["events"])
-            active = authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "ACTIVE")
+            active = capture_authority(node_b, args.node_java, grpc_addresses[TARGET_NODE], identity, "ACTIVE")
             if crash_record is not None:
                 wait_server_event(target, target_node, plan["uuid"], "recovery_admitted",
                                   GAMEPLAY.SERVER_READY_TIMEOUT, 0, plan["events"])
