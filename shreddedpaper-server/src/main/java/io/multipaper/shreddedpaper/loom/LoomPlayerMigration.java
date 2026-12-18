@@ -44,7 +44,15 @@ public final class LoomPlayerMigration {
     public static boolean isRegionQuiesced(String world, RegionPos center) {
         Objects.requireNonNull(center, "center");
         Set<UUID> occupants = QUIESCED_REGIONS.get(new RegionId(world, center.x, center.z));
-        return occupants != null && !occupants.isEmpty();
+        if (occupants == null || occupants.isEmpty()) {
+            return false;
+        }
+        // A queued capture must still run while another player is SEALING. Freeze the Region only
+        // after every occupant has captured and sealed its player files.
+        return occupants.stream().allMatch(playerId -> {
+            LocalTransfer transfer = TRANSFERS.get(playerId);
+            return transfer != null && transfer.state() != State.SEALING;
+        });
     }
 
     public static boolean isPlayerQuiesced(UUID playerId) {
