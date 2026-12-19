@@ -21,17 +21,25 @@ import net.minecraft.server.level.ServerLevel;
 import org.slf4j.Logger;
 
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -47,7 +55,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class LoomWorldStoreOnline {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final Object[] LOCKS = new Object[256];
+    private static final ExecutorService RESTORE_READ_EXECUTOR = Executors.newFixedThreadPool(8, runnable -> {
+        Thread thread = new Thread(runnable, "loom-worldstore-restore-read");
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final Map<ChunkKey, Long> HEADS = new ConcurrentHashMap<>();
+    private static final Map<ChunkKey, byte[]> DIGESTS = new ConcurrentHashMap<>();
     private static final Map<ChunkKey, Boolean> UNCONFIRMED = new ConcurrentHashMap<>();
     private static final AtomicBoolean ENABLED = new AtomicBoolean();
     private static final AtomicBoolean RESTORING = new AtomicBoolean();
@@ -69,6 +83,7 @@ public final class LoomWorldStoreOnline {
         Set<RegionPos> centers = validateConfig(config);
         configuredCenters = centers;
         HEADS.clear();
+        DIGESTS.clear();
         UNCONFIRMED.clear();
         ENABLED.set(false);
         long deadline = System.nanoTime()
@@ -160,6 +175,7 @@ public final class LoomWorldStoreOnline {
                 Duration.ofMillis(config.leaseDurationMillis), rpcTimeout);
              WorldStoreClient journal = new WorldStoreClient(config.sidecarAddress, config.nodeId, rpcTimeout)) {
             Lease lease = acquireLease(control, id, config, deadlineNanos);
+            lease = ensureFreshStartupLease(control, id, lease, config, deadlineNanos);
             LoomRegionRuntime runtime = LoomRegionRuntime.get();
             if (runtime == null) {
                 throw new IllegalStateException("online WorldStore startup requires the Loom Region runtime");
@@ -186,40 +202,68 @@ public final class LoomWorldStoreOnline {
                 ChunkKey key = new ChunkKey(WorldUtil.getWorldName(level), head.chunkX(), head.chunkZ(), head.type());
                 storedHeads.put(key, head.sequence());
             }
-            List<PendingRestore> pending = new ArrayList<>();
+            List<PendingRestore> pending = Collections.synchronizedList(new ArrayList<>());
             String world = WorldUtil.getWorldName(level);
-            int checked = 0;
+            List<Callable<Void>> reads = new ArrayList<>();
             for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
+                final int chunkX = x;
                 for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
+                    final int chunkZ = z;
                     for (WorldStoreClient.ChunkType type : WorldStoreClient.ChunkType.values()) {
-                        if ((checked++ & 15) == 0) {
-                            renewLease(control, id, epoch, config);
-                        }
-                        ChunkKey key = new ChunkKey(world, x, z, type);
-                        Long sequence = storedHeads.get(key);
-                        MoonriseRegionFileIO.RegionFileType fileType = fileType(type);
-                        CompoundTag local = readLocal(level, x, z, fileType);
-                        if (sequence == null) {
-                            if (local != null) {
-                                throw new IllegalStateException("local " + fileType + " data is missing from WorldStore at "
-                                        + x + "," + z);
+                        final WorldStoreClient.ChunkType chunkType = type;
+                        reads.add(() -> {
+                            ChunkKey key = new ChunkKey(world, chunkX, chunkZ, chunkType);
+                            Long sequence = storedHeads.get(key);
+                            MoonriseRegionFileIO.RegionFileType fileType = fileType(chunkType);
+                            CompoundTag local = readLocal(level, chunkX, chunkZ, fileType);
+                            if (sequence == null) {
+                                if (local != null) {
+                                    throw new IllegalStateException("local " + fileType
+                                            + " data is missing from WorldStore at " + chunkX + "," + chunkZ);
+                                }
+                                return null;
                             }
-                            continue;
-                        }
-                        WorldStoreClient.StoredChunk stored = journal.readChunk(id, x, z, type, epoch);
-                        if (stored.sequence() != sequence) {
-                            throw new IllegalStateException("WorldStore chunk head changed during startup restore at "
-                                    + x + "," + z + " type=" + type);
-                        }
-                        CompoundTag payload = fileType == MoonriseRegionFileIO.RegionFileType.CHUNK_DATA
-                                ? LoomWorldStoreCodec.decodePayload(stored.payload(), x, z)
-                                : LoomWorldStoreCodec.decodeComponentPayload(stored.payload());
-                        if (local == null || !local.equals(payload)) {
-                            pending.add(new PendingRestore(x, z, fileType, payload));
-                        }
+                            WorldStoreClient.StoredChunk stored = journal.readChunk(id, chunkX, chunkZ, chunkType, epoch);
+                            if (stored.sequence() != sequence) {
+                                throw new IllegalStateException("WorldStore chunk head changed during startup restore at "
+                                        + chunkX + "," + chunkZ + " type=" + chunkType);
+                            }
+                            byte[] storedPayload = stored.payload();
+                            DIGESTS.put(key, digest(storedPayload));
+                            CompoundTag payload = fileType == MoonriseRegionFileIO.RegionFileType.CHUNK_DATA
+                                    ? LoomWorldStoreCodec.decodePayload(storedPayload, chunkX, chunkZ)
+                                    : LoomWorldStoreCodec.decodeComponentPayload(storedPayload);
+                            if (local == null || !local.equals(payload)) {
+                                pending.add(new PendingRestore(chunkX, chunkZ, fileType, payload));
+                            }
+                            return null;
+                        });
                     }
                 }
             }
+            renewLease(control, id, epoch, config);
+            List<Future<Void>> results;
+            try {
+                results = RESTORE_READ_EXECUTOR.invokeAll(reads);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("online WorldStore startup restore interrupted", interrupted);
+            }
+            for (Future<Void> result : results) {
+                try {
+                    result.get();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("online WorldStore startup restore interrupted", interrupted);
+                } catch (ExecutionException failed) {
+                    Throwable cause = failed.getCause();
+                    if (cause instanceof RuntimeException runtimeFailure) {
+                        throw runtimeFailure;
+                    }
+                    throw new IllegalStateException("online WorldStore startup restore failed", cause);
+                }
+            }
+            renewLease(control, id, epoch, config);
             if (!pending.isEmpty()) {
                 if (loaded) {
                     throw new IllegalStateException("online WorldStore startup cannot rewrite a loaded Region "
@@ -250,8 +294,41 @@ public final class LoomWorldStoreOnline {
             }
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORED world={} region={},{} heads={} rewritten={}",
                     world, id.x(), id.z(), storedHeads.size(), pending.size());
-        } catch (IOException exception) {
-            throw new IllegalStateException("online WorldStore startup restore failed", exception);
+        }
+    }
+
+    private static byte[] digest(byte[] payload) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(payload);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is unavailable", exception);
+        }
+    }
+
+    private static Lease ensureFreshStartupLease(RegionControlClient control, RegionId id, Lease lease,
+                                                 ShreddedPaperConfiguration.Loom config, long deadlineNanos) {
+        long minimumRemaining = Math.max(1000L, config.leaseDurationMillis / 2L);
+        while (true) {
+            requireBudget(deadlineNanos);
+            if (lease.expiresAt().isAfter(Instant.now().plusMillis(minimumRemaining))) {
+                return lease;
+            }
+            try {
+                Lease renewed = control.renew(id, lease.epoch());
+                if (renewed.epoch() == lease.epoch() && renewed.owner().equals(config.nodeId)
+                        && renewed.state() == Lease.State.LEADER
+                        && renewed.expiresAt().isAfter(Instant.now())) {
+                    return renewed;
+                }
+            } catch (StatusRuntimeException exception) {
+                Status.Code code = exception.getStatus().getCode();
+                if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED
+                        && code != Status.Code.FAILED_PRECONDITION && code != Status.Code.ABORTED) {
+                    throw exception;
+                }
+            }
+            // The old lease expired (or cannot be renewed); acquire a fresh lease/epoch instead.
+            lease = acquireLease(control, id, config, deadlineNanos);
         }
     }
 
@@ -365,6 +442,14 @@ public final class LoomWorldStoreOnline {
         RegionId regionId = new RegionId(world, region.x, region.z);
         try {
         byte[] payload = LoomWorldStoreCodec.encode(data);
+        byte[] payloadDigest = digest(payload);
+        byte[] knownDigest = DIGESTS.get(key);
+        if (knownDigest != null && Arrays.equals(knownDigest, payloadDigest)) {
+            // The journal already holds this exact payload; unchanged shutdown/auto-save writes
+            // do not need a new network round trip or head version.
+            UNCONFIRMED.remove(key);
+            return;
+        }
         WorldStoreClient client = client(config);
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
@@ -377,6 +462,7 @@ public final class LoomWorldStoreOnline {
                         throw new IOException("WorldStore returned a non-advancing sequence " + sequence);
                     }
                     HEADS.put(key, sequence);
+                    DIGESTS.put(key, payloadDigest);
                     UNCONFIRMED.remove(key);
                     LOGGER.info("LOOM_WORLDSTORE_ONLINE_COMMITTED world={} region={},{} chunk={},{} type={} epoch={} sequence={}",
                             world, region.x, region.z, chunkX, chunkZ, type, epoch, sequence);
@@ -388,6 +474,7 @@ public final class LoomWorldStoreOnline {
                             WorldStoreClient.StoredChunk stored = client.readChunk(regionId, chunkX, chunkZ, type, epoch);
                             if (Arrays.equals(stored.payload(), payload)) {
                                 HEADS.put(key, stored.sequence());
+                                DIGESTS.put(key, payloadDigest);
                                 UNCONFIRMED.remove(key);
                                 return;
                             }
