@@ -11,7 +11,13 @@ import sys
 import tempfile
 
 CONTROL_STAGES = {"control-sidecars", "control-lease-probe"}
-FULL_SCOPES = {"migration_acceptance": "real-player-multimachine-migration", "target_jvm_recovery": "real-player-multimachine-target-jvm-recovery"}
+FULL_SCOPES = {"migration_acceptance": "real-player-multimachine-migration", "target_jvm_recovery": "real-player-multimachine-target-jvm-recovery", "rpc_fault_window": "real-player-multimachine-rpc-fault-window"}
+FAULT_WINDOWS = {
+    "mark-before-persistence": ("MarkTransferSent", "before-persistence", "node-a"),
+    "mark-after-response-loss": ("MarkTransferSent", "after-response-loss", "node-a"),
+    "join-before-persistence": ("JoinComplete", "before-persistence", "node-b"),
+    "join-after-response-loss": ("JoinComplete", "after-response-loss", "node-b"),
+}
 BINARY_NAMES = {"loom-coordinator", "loom-sidecar", "loom-transport"}
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HEX32_RE = re.compile(r"[0-9a-f]{32}")
@@ -84,8 +90,11 @@ def validate_artifacts(artifacts):
         require(isinstance(record.get("sha256"), str) and HEX64_RE.fullmatch(record["sha256"]), f"artifact {name} has invalid SHA-256")
         require(type(record.get("size")) is int and record["size"] > 0, f"artifact {name} has invalid size")
 
-def validate_cleanup(cleanup):
-    require(isinstance(cleanup, dict) and set(cleanup) == {"remote_roots_removed", "process_groups_stopped"}, "cleanup has invalid fields")
+def validate_cleanup(cleanup, stage):
+    allowed = {"remote_roots_removed", "process_groups_stopped"}
+    if stage == "rpc_fault_window":
+        allowed.add("fault_proxy_group_stopped")
+    require(isinstance(cleanup, dict) and set(cleanup) == allowed, "cleanup has invalid fields")
     require(all(type(value) is bool for value in cleanup.values()), "cleanup flags must be boolean")
 
 def validate_lease_probe(summary):
@@ -110,7 +119,7 @@ def validate_lease_probe(summary):
     require(isinstance(rejection, dict) and rejection.get("status") == "not_run", "release_reject_check must be not_run")
     require(isinstance(rejection.get("reason"), str) and rejection["reason"], "release_reject_check requires a reason")
 
-def validate_full(summary):
+def validate_full(summary, allow_fault=False):
     require(summary.get("minecraft_started") is True, "full evidence must start Minecraft")
     require(summary.get("world_setup_performed") is True, "full evidence must perform world setup")
     require(summary.get("real_client_started") is True, "full evidence must start a real client")
@@ -122,7 +131,7 @@ def validate_full(summary):
     require(type(summary.get("epoch")) is int and summary["epoch"] > 0, "invalid epoch")
     timeline = summary["timeline"]
     require(isinstance(timeline, list) and timeline and all(isinstance(item, str) and item for item in timeline), "timeline must be a non-empty string list")
-    require(not {"migration_failed", "client_error"}.intersection(timeline), "timeline contains a failure event")
+    require(allow_fault or not {"migration_failed", "client_error"}.intersection(timeline), "timeline contains a failure event")
     require(isinstance(summary["source_snapshot"], dict) and isinstance(summary["source_final"], dict), "source snapshots must be objects")
     for snapshot in (summary["source_snapshot"], summary["source_final"]):
         for name, digest in snapshot.items():
@@ -141,9 +150,50 @@ def validate_full(summary):
         require(timeline.count("login_connect") == 2, "target recovery needs two LOGIN events")
         require(timeline.count("transferred_ready") == 2, "target recovery needs two transferred-ready events")
         require("transfer_connect" not in timeline, "target recovery must not use TRANSFER intent")
-    else:
+    elif summary["stage"] == "migration_acceptance":
         require("recovery_admitted" not in timeline, "normal migration must not contain recovery evidence")
         require("transfer_connect" in timeline, "normal migration requires TRANSFER intent")
+
+def validate_fault(summary):
+    name = summary.get("fault_window")
+    require(name in FAULT_WINDOWS, f"unknown RPC fault window: {name!r}")
+    rpc, mode, node = FAULT_WINDOWS[name]
+    proxy = summary.get("fault_proxy")
+    require(isinstance(proxy, dict) and set(proxy) == {"node", "address", "rpc", "mode", "injected_count"}, "invalid fault_proxy fields")
+    require(proxy["node"] == node and proxy["rpc"] == rpc and proxy["mode"] == mode and proxy["injected_count"] == 1, "fault proxy identity or count mismatch")
+    loopback_address(proxy["address"])
+    addresses = summary.get("jvm_grpc")
+    require(isinstance(addresses, dict) and set(addresses) == {"node-a", "node-b"}, "jvm_grpc must contain both nodes")
+    for address in addresses.values():
+        loopback_address(address)
+    require(addresses[node] == proxy["address"], "selected JVM is not routed through the injected proxy")
+    require(summary.get("process_crash_validated", False) is False, "RPC fault evidence must not claim process-crash validation")
+    timeline = summary["timeline"]
+    require(timeline.count("fault_proxy_injected") == 1 and "recovery_admitted" not in timeline and "client_error" not in timeline, "invalid RPC fault timeline")
+    if rpc == "MarkTransferSent":
+        require(timeline.count("migration_failed") == 1 and "migration_admit_failed" not in timeline, "Mark fault has wrong failure records")
+        require("join_retry_wait" not in timeline and "join_retry_connect" not in timeline, "Mark fault used a join retry")
+    else:
+        require(timeline.count("migration_admit_failed") == 1 and "migration_failed" not in timeline, "Join fault has wrong failure records")
+        require(timeline.count("join_retry_wait") == 1 and timeline.count("join_retry_connect") == 1, "Join fault requires one controlled retry")
+        if name == "join-before-persistence":
+            require(timeline.count("transfer_connect") == 2 and "login_connect" not in timeline, "pre-ACTIVE retry must use TRANSFER")
+        else:
+            require(timeline.count("login_connect") == 1 and "transferred_placed" not in timeline, "post-ACTIVE LOGIN must not replay placement")
+    evidence = summary.get("authority_evidence")
+    require(isinstance(evidence, dict) and set(evidence) == {"after_failure", "after_retry"}, "authority_evidence requires before/after records")
+    failure_state = "ACTIVE" if name == "join-after-response-loss" else "COMMITTED"
+    retry_state = "COMMITTED" if rpc == "MarkTransferSent" else "ACTIVE"
+    failure_sent = rpc == "JoinComplete" or mode == "after-response-loss"
+    for phase, state, sent, restore in (("after_failure", failure_state, failure_sent, failure_state != "ACTIVE"), ("after_retry", retry_state, True, rpc == "MarkTransferSent")):
+        record = evidence[phase]
+        fields = {"checksum", "epoch", "node", "owner", "player", "restoreRequired", "snapshotBytes", "snapshotSize", "source", "state", "target", "transferId", "transferSent"}
+        require(isinstance(record, dict) and set(record) == fields, f"{phase}: invalid authority fields")
+        require(record["player"] == summary["player"] and record["transferId"] == summary["transfer_id"] and record["checksum"] == summary["checksum"] and record["epoch"] == summary["epoch"], f"{phase}: transfer identity mismatch")
+        require(record["node"] == "node-b" and record["owner"] == "node-b" and record["source"] == "node-a" and record["target"] == "node-b", f"{phase}: authority owner/source/target mismatch")
+        require(record["state"] == state and record["transferSent"] is sent and record["restoreRequired"] is restore, f"{phase}: wrong authority state or restore flag")
+        require(type(record["snapshotSize"]) is int and record["snapshotSize"] > 0, f"{phase}: invalid snapshotSize")
+        require(record["snapshotBytes"] == (record["snapshotSize"] if restore else 0), f"{phase}: snapshot bytes contradict restore flag")
 
 def validate_summary(summary):
     reject_secrets(summary)
@@ -167,14 +217,19 @@ def validate_summary(summary):
             require(node in {"node-a", "node-b"}, f"unexpected sidecar node: {node}")
             loopback_address(address)
     cleanup = summary.get("cleanup")
-    validate_cleanup(cleanup)
+    validate_cleanup(cleanup, stage)
     if status == "PASS":
         require(cleanup["remote_roots_removed"] and cleanup["process_groups_stopped"], "PASS requires verified cleanup")
+        if stage == "rpc_fault_window":
+            require(cleanup["fault_proxy_group_stopped"], "RPC fault PASS requires proxy cleanup")
     if stage in CONTROL_STAGES:
         require(summary.get("minecraft_started") is False, "control evidence must not start Minecraft")
         require(summary.get("world_setup_performed") is False, "control evidence must not perform world setup")
         require(summary.get("real_client_started") is False, "control evidence must not start a real client")
         validate_lease_probe(summary)
+    elif stage == "rpc_fault_window":
+        validate_full(summary, allow_fault=True)
+        validate_fault(summary)
     else:
         validate_full(summary)
     if "error" in summary:
@@ -192,6 +247,11 @@ def render_markdown(summary, chinese=False):
         lines = ["# Multi-machine evidence", "", f"- Status: `{summary['status']}`", f"- Stage: `{stage}`", f"- Scope: `{summary['scope']}`", f"- Control mode: `{summary['control_mode']}`", ""]
     cleanup = summary["cleanup"]
     lines += (["## 清理", "", f"- 远端目录删除并核实：`{cleanup['remote_roots_removed']}`", f"- 进程组停止：`{cleanup['process_groups_stopped']}`", ""] if chinese else ["## Cleanup", "", f"- Remote roots removed and absent: `{cleanup['remote_roots_removed']}`", f"- Process groups stopped: `{cleanup['process_groups_stopped']}`", ""])
+    if stage == "rpc_fault_window":
+        proxy = summary["fault_proxy"]
+        before = summary["authority_evidence"]["after_failure"]
+        after = summary["authority_evidence"]["after_retry"]
+        lines += (["## RPC 故障窗口", "", f"- 窗口：`{summary['fault_window']}`", f"- RPC：`{proxy['rpc']}`", f"- 模式：`{proxy['mode']}`", f"- 注入次数：`{proxy['injected_count']}`", f"- 代理进程组停止：`{cleanup['fault_proxy_group_stopped']}`", f"- 故障后：`{before['state']}` / transferSent=`{before['transferSent']}` / restoreRequired=`{before['restoreRequired']}`", f"- 重试后：`{after['state']}` / transferSent=`{after['transferSent']}` / restoreRequired=`{after['restoreRequired']}`", "- 这是实际 RPC 故障注入证据，不是进程崩溃验证。", ""] if chinese else ["## RPC fault window", "", f"- Window: `{summary['fault_window']}`", f"- RPC: `{proxy['rpc']}`", f"- Mode: `{proxy['mode']}`", f"- Injections: `{proxy['injected_count']}`", f"- Proxy process group stopped: `{cleanup['fault_proxy_group_stopped']}`", f"- After failure: `{before['state']}` / transferSent=`{before['transferSent']}` / restoreRequired=`{before['restoreRequired']}`", f"- After retry: `{after['state']}` / transferSent=`{after['transferSent']}` / restoreRequired=`{after['restoreRequired']}`", "- This is real RPC fault-injection evidence, not process-crash validation.", ""])
     if stage in CONTROL_STAGES:
         probe = summary["lease_probe"]
         lines += ([f"- lease probe：`{probe['status']}`", f"- 拒绝 RPC 检查：`{probe.get('release_reject_check', {}).get('status', 'not_run')}`", "- 本阶段不执行世界 setup、Minecraft JVM 或真实客户端。", ""] if chinese else [f"- Lease probe: `{probe['status']}`", f"- Rejection RPC check: `{probe.get('release_reject_check', {}).get('status', 'not_run')}`", "- No world setup, Minecraft JVM, or real client was performed.", ""])

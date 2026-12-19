@@ -147,6 +147,21 @@ class TokenParsingTest(unittest.TestCase):
         failed = f"LOOM_PLAYER_MIGRATION_FAILED player={PLAYER_UUID} reason=checksum"
         self.assertEqual(RUNNER.parse_server_event("A", failed).kind, "migration_failed")
 
+    def test_explicitly_awaited_failure_is_not_a_generic_handoff_error(self):
+        line = "LOOM_PLAYER_MIGRATION_FAILED operation=commit error=injected"
+        class Child:
+            log = Path("server-a.log")
+            def lines(self, _seconds, _offset):
+                yield line
+        events = []
+        record = RUNNER.wait_event(Child(), "A", RUNNER.parse_server_event,
+                                   "migration_failed", 1, 0, events)
+        self.assertEqual(record.kind, "migration_failed")
+        self.assertEqual(len(events), 1)
+        with self.assertRaises(RUNNER.MigrationError):
+            RUNNER.wait_event(Child(), "A", RUNNER.parse_server_event,
+                              "migration_committed", 1, 0, [])
+
     def test_malformed_server_tokens(self):
         base = f"player={PLAYER_UUID} transferId={TRANSFER_ID} epoch=2 target=node-b checksum={CHECKSUM}"
         cases = (
