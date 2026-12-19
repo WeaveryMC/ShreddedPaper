@@ -39,6 +39,8 @@ class LoomPlayerMigrationTest {
         LoomPlayerMigration.quiesce(PLAYER, REGION);
         assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
         assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        LoomPlayerMigration.markSealed(PLAYER);
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
         assertFalse(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(101, 100)));
         assertTrue(LoomPlayerMigration.shouldDropGameplayPacket(PLAYER,
                 new ServerboundMovePlayerPacket.PosRot(1.0, 2.0, 3.0, 0.0f, 0.0f, true, false)));
@@ -62,12 +64,25 @@ class LoomPlayerMigrationTest {
     }
 
     @Test
-    void onePlayerCannotFreezeTwoRegionsAndOneRegionCannotFreezeTwoPlayers() {
+    void onePlayerCannotFreezeTwoRegionsButARegionCanShareAPlayerBarrier() {
         LoomPlayerMigration.quiesce(PLAYER, REGION);
         assertThrows(IllegalStateException.class, () -> LoomPlayerMigration.quiesce(PLAYER,
                 new RegionId(REGION.world(), 104, 100)));
-        assertThrows(IllegalStateException.class, () -> LoomPlayerMigration.quiesce(OTHER_PLAYER, REGION));
-        assertFalse(LoomPlayerMigration.isPlayerQuiesced(OTHER_PLAYER));
+        LoomPlayerMigration.quiesce(OTHER_PLAYER, REGION);
+        assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
+        assertTrue(LoomPlayerMigration.isPlayerQuiesced(OTHER_PLAYER));
+        LoomPlayerMigration.markSealed(PLAYER, "457ef83128fc4c9c8defa24b23324ad2");
+        LoomPlayerMigration.markTargetReady(PLAYER);
+        LoomPlayerMigration.markCommitted(PLAYER);
+        LoomPlayerMigration.markTransferSent(PLAYER);
+        LoomPlayerMigration.resumeSourceTickForTransfer(PLAYER);
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        LoomPlayerMigration.markSealed(OTHER_PLAYER);
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        LoomPlayerMigration.releaseSourcePlayer(PLAYER);
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        LoomPlayerMigration.releaseSourcePlayer(OTHER_PLAYER);
+        assertFalse(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
     }
 
     @Test

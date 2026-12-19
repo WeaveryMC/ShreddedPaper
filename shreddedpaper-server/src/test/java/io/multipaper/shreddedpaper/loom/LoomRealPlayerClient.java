@@ -317,6 +317,7 @@ public final class LoomRealPlayerClient {
     private void awaitTransferAndStdin() throws Exception {
         this.startStdinReader();
         long requiredDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(this.options.transfer().timeoutSeconds());
+        long nextHeartbeat = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (true) {
             this.throwIfFailed();
             Session current = this.session;
@@ -326,6 +327,14 @@ public final class LoomRealPlayerClient {
             if (current.joinFailed) {
                 this.awaitJoinRetry(current, requiredDeadline);
                 continue;
+            }
+            if (current.connection.isConnected() && current.playLogin.getCount() == 0L
+                    && !current.expectedTransferDisconnect && current.gameType != null) {
+                long now = System.nanoTime();
+                if (now >= nextHeartbeat) {
+                    current.connection.send(ServerboundClientTickEndPacket.INSTANCE);
+                    nextHeartbeat = now + TimeUnit.SECONDS.toNanos(5);
+                }
             }
             Object event = this.events.poll(250L, TimeUnit.MILLISECONDS);
             if (event instanceof StdinRequest) {

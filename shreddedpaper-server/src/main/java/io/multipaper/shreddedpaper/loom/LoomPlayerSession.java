@@ -7,6 +7,7 @@ import io.grpc.StatusRuntimeException;
 import io.multipaper.shreddedpaper.ShreddedPaper;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
+import io.multipaper.shreddedpaper.threading.ShreddedPaperRegionScheduler;
 import mc.weavery.loom.region.PlayerSessionClient;
 import mc.weavery.loom.region.PlayerSessionView;
 import mc.weavery.loom.region.PrepareJoinResult;
@@ -159,7 +160,7 @@ public final class LoomPlayerSession implements AutoCloseable {
                     metadata.sessionEpoch(), metadata.snapshotChecksum(), true);
             require(join.restoreRequired(), "an already ACTIVE target has no prepare-target snapshot");
             Destination previous = DESTINATIONS.get(playerId);
-            Destination destination = restoreDestination(metadata, join, target, previous);
+            Destination destination = destinationFor(metadata, join, target, previous);
             destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
                     advancementsFile(server, playerId));
             DESTINATIONS.put(playerId, destination);
@@ -193,19 +194,20 @@ public final class LoomPlayerSession implements AutoCloseable {
                             || metadata.state() == PlayerSessionView.State.COMMITTED
                             || metadata.state() == PlayerSessionView.State.ACTIVE),
                     "source commit requires TARGET_READY or an idempotent COMMITTED/ACTIVE retry");
+            boolean localSent = LoomPlayerMigration.isTransferSent(playerId);
             if (metadata.state() == PlayerSessionView.State.ACTIVE) {
-                require(metadata.transferSent() && metadata.ownerNodeId().equals(metadata.targetNodeId())
+                require((metadata.transferSent() || localSent) && metadata.ownerNodeId().equals(metadata.targetNodeId())
                                 && !metadata.targetNodeId().isEmpty()
                                 && !metadata.targetNodeId().equals(session.nodeId)
                                 && !metadata.transferId().isEmpty() && metadata.sessionEpoch() > 1
                                 && metadata.transferSourceEpoch() == metadata.sessionEpoch() - 1
                                 && metadata.snapshotChecksum().matches("[0-9a-f]{64}") && metadata.snapshotSize() > 0,
-                        "source ACTIVE retry requires a complete transferred tombstone with transferSent=true");
+                        "source ACTIVE retry requires a complete transferred tombstone with transferSent=true or a local TRANSFER_SENT barrier");
             }
-            ServerPlayer player = requireOnline(server, playerId);
             if (!LoomPlayerMigration.isPlayerQuiesced(playerId)) {
                 throw new IllegalStateException("source migration barrier is missing; commit is fail-closed");
             }
+            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
             if (LoomPlayerMigration.isSealed(playerId)) {
                 LoomPlayerMigration.markTargetReady(playerId);
             }
@@ -221,15 +223,22 @@ public final class LoomPlayerSession implements AutoCloseable {
             }
             String committedRecord = "LOOM_PLAYER_MIGRATION_COMMITTED player=" + playerId
                     + " transferId=" + metadata.transferId() + " epoch=" + metadata.sessionEpoch();
+            boolean delivered = committed.transferSent() || metadata.transferSent() || localSent;
             if (!committed.transferSent()) {
-                if (!LoomPlayerMigration.isTransferSent(playerId)) {
-                    if (!player.connection.connection.isConnected()) {
-                        throw new IllegalStateException("source player disconnected before transfer");
+                if (!localSent) {
+                    if (player != null && player.connection.connection.isConnected()) {
+                        // Connection.send is thread-safe. Scheduling this on the quiesced player scheduler
+                        // would never run. Mark locally immediately after queuing so a failed Mark RPC retry
+                        // cannot enqueue a second transfer. The Region remains frozen until durable success.
+                        player.connection.send(new ClientboundTransferPacket(host, port));
+                        delivered = true;
+                    } else {
+                        // Source player left before delivery. Mark the authority as sent so the target
+                        // can restore the retained snapshot on an ordinary login, then release the
+                        // local barrier below so deferred source cleanup can run.
+                        LOGGER.warn("LOOM_PLAYER_MIGRATION_TRANSFER_RECOVERY player={} transferId={} epoch={} undelivered=true",
+                                playerId, metadata.transferId(), metadata.sessionEpoch());
                     }
-                    // Connection.send is thread-safe. Scheduling this on the quiesced player scheduler
-                    // would never run. Mark locally immediately after queuing so a failed Mark RPC retry
-                    // cannot enqueue a second transfer. The Region remains frozen until durable success.
-                    player.connection.send(new ClientboundTransferPacket(host, port));
                     LoomPlayerMigration.markTransferSent(playerId);
                 }
                 PlayerSessionView marked = session.rpc.markTransferSent(playerId, metadata.transferId(),
@@ -242,8 +251,13 @@ public final class LoomPlayerSession implements AutoCloseable {
                 LoomPlayerMigration.markTransferSent(playerId);
             }
             LoomPlayerMigration.resumeSourceTickForTransfer(playerId);
-            return List.of(committedRecord, "LOOM_PLAYER_MIGRATION_TRANSFER_SENT player=" + playerId
-                    + " transferId=" + metadata.transferId() + " host=" + host + " port=" + port);
+            String sendRecord = delivered
+                    ? "LOOM_PLAYER_MIGRATION_TRANSFER_SENT player=" + playerId
+                            + " transferId=" + metadata.transferId() + " host=" + host + " port=" + port
+                    : "LOOM_PLAYER_MIGRATION_TRANSFER_RECOVERED player=" + playerId
+                            + " transferId=" + metadata.transferId() + " epoch=" + metadata.sessionEpoch()
+                            + " undelivered=true";
+            return List.of(committedRecord, sendRecord);
         });
     }
 
@@ -378,6 +392,24 @@ public final class LoomPlayerSession implements AutoCloseable {
         return context;
     }
 
+    /**
+     * Replaces a completed transfer's cached destination when a later migration
+     * returns to this node; the same transfer must keep its immutable payload.
+     */
+    static Destination destinationFor(PlayerSessionView metadata, PrepareJoinResult join,
+                                     LoomPlayerDestination.TargetWorld target, Destination previous) throws IOException {
+        if (previous != null && !sameTransferIdentity(previous.session(), metadata)) {
+            previous = null;
+        }
+        return restoreDestination(metadata, join, target, previous);
+    }
+
+    private static boolean sameTransferIdentity(PlayerSessionView left, PlayerSessionView right) {
+        return left.playerUuid().equals(right.playerUuid())
+                && left.transferId().equals(right.transferId())
+                && left.sessionEpoch() == right.sessionEpoch();
+    }
+
     /** Rebuilds restart-lost destination state only from the same immutable authority snapshot. */
     static Destination restoreDestination(PlayerSessionView metadata, PrepareJoinResult join,
                                           LoomPlayerDestination.TargetWorld target, Destination previous) throws IOException {
@@ -426,21 +458,35 @@ public final class LoomPlayerSession implements AutoCloseable {
 
     private static Captured captureOnRegionThread(MinecraftServer server, ServerPlayer player) {
         CompletableFuture<Captured> captured = new CompletableFuture<>();
+        RegionPos requestedRegion = RegionPos.forChunk(player.chunkPosition());
         try {
-            ShreddedPaper.ensureSync(player, () -> {
+            ShreddedPaperRegionScheduler.schedule(player.level(), requestedRegion, () -> {
+                boolean quiesced = false;
                 try {
                     if (requireOnline(server, player.getUUID()) != player) {
                         throw new IllegalStateException("source player left before capture");
                     }
+                    if (!RegionPos.forChunk(player.chunkPosition()).equals(requestedRegion)) {
+                        throw new IllegalStateException("source player changed Region before capture");
+                    }
                     RegionId sourceRegion = requireSourcePosition(player);
                     requireSourceCaptureSupported(player);
                     LoomPlayerMigration.quiesce(player.getUUID(), sourceRegion);
+                    quiesced = true;
                     LoomPlayerSnapshot snapshot = LoomPlayerSnapshot.capture(player,
                             playerDataFile(server, player.getUUID()), statsFile(server, player.getUUID()),
                             advancementsFile(server, player.getUUID()));
                     captured.complete(new Captured(snapshot));
                 } catch (Throwable failure) {
-                    // Once frozen, every failure deliberately remains fail-closed on A.
+                    // The authority is still ACTIVE before Begin; release a barrier that never
+                    // reached Begin so a failed capture cannot freeze the Region forever.
+                    if (quiesced) {
+                        try {
+                            LoomPlayerMigration.releaseSourcePlayer(player.getUUID());
+                        } catch (Throwable cleanupFailure) {
+                            failure.addSuppressed(cleanupFailure);
+                        }
+                    }
                     captured.completeExceptionally(failure);
                 }
             });

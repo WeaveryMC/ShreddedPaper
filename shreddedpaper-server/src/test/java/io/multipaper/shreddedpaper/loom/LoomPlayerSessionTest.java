@@ -54,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -323,6 +324,31 @@ final class LoomPlayerSessionTest {
     }
 
     @Test
+    void aLaterTransferToTheSameTargetReplacesThePreviousDestination() throws Exception {
+        byte[] snapshot = sourceSnapshot().encode();
+        PlayerSessionView firstMetadata = transferred(PlayerSessionView.State.COMMITTED, true, snapshot);
+        PrepareJoinResult firstJoin = new PrepareJoinResult(firstMetadata, true, snapshot);
+        LoomPlayerSession.Destination previous = LoomPlayerSession.restoreDestination(
+                firstMetadata, firstJoin, target(), null);
+
+        PlayerSessionView nextMetadata = new PlayerSessionView(1, PLAYER, 4, "node-b",
+                PlayerSessionView.State.TARGET_READY, "node-a", "node-b",
+                "fedcba9876543210fedcba9876543210", 3, firstMetadata.snapshotChecksum(), snapshot.length, false);
+        PrepareJoinResult nextJoin = new PrepareJoinResult(nextMetadata, true, snapshot);
+        LoomPlayerDestination.TargetWorld nextTarget = new LoomPlayerDestination.TargetWorld(TARGET_WORLD,
+                "region_104_100", "minecraft:overworld", 1665.5, 70.0, 1600.5, 45.0F, -10.0F);
+        LoomPlayerSession.Destination fresh = LoomPlayerSession.destinationFor(
+                nextMetadata, nextJoin, nextTarget, previous);
+        assertNotSame(previous, fresh);
+        assertEquals(nextMetadata.transferId(), fresh.session().transferId());
+        assertEquals(nextTarget, fresh.target());
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> LoomPlayerSession.destinationFor(firstMetadata, firstJoin, nextTarget, previous));
+        assertTrue(failure.getMessage().contains("cannot change"));
+    }
+
+    @Test
     void prepareJoinCannotSubstituteAnotherTransferIdentity() throws Exception {
         byte[] snapshot = sourceSnapshot().encode();
         PlayerSessionView metadata = transferred(PlayerSessionView.State.COMMITTED, true, snapshot);
@@ -578,6 +604,44 @@ final class LoomPlayerSessionTest {
     }
 
     @Test
+    void localTransferSentAllowsActiveUnsentAuthorityRetry() throws Exception {
+        FakeRpc rpc = new FakeRpc();
+        rpc.queryResponse = transferred(PlayerSessionView.State.ACTIVE, false);
+        rpc.commitResponse = transferred(PlayerSessionView.State.ACTIVE, false);
+        rpc.markResponse = transferred(PlayerSessionView.State.ACTIVE, true);
+        install(rpc, "node-a");
+        quiesceReady();
+        LoomPlayerMigration.markCommitted(PLAYER);
+        LoomPlayerMigration.markTransferSent(PLAYER);
+        LoomPlayerSession.commit(sourceServer(rpc), PLAYER, "127.0.0.1", 25565).join();
+        assertEquals(0, rpc.packets.get());
+        assertEquals(1, rpc.marks.get());
+        assertEquals(List.of("mark"), rpc.events);
+        assertTrue(LoomPlayerMigration.isTransferSent(PLAYER));
+        assertFalse(LoomPlayerMigration.isRegionQuiesced(SOURCE_REGION.world(), new RegionPos(100, 100)));
+    }
+
+    @Test
+    void sourceDisconnectAfterCommitRecoversWithoutTransferPacket() throws Exception {
+        FakeRpc rpc = new FakeRpc();
+        rpc.queryResponse = transferred(PlayerSessionView.State.TARGET_READY);
+        rpc.commitResponse = transferred(PlayerSessionView.State.COMMITTED);
+        rpc.markResponse = transferred(PlayerSessionView.State.COMMITTED, true);
+        install(rpc, "node-a");
+        quiesceReady();
+        MinecraftServer server = sourceServer(rpc);
+        rpc.commitSideEffect = () -> when(rpc.connection.isConnected()).thenReturn(false);
+        List<String> messages = LoomPlayerSession.commit(server, PLAYER, "127.0.0.1", 25565).join();
+        assertEquals(0, rpc.packets.get());
+        assertEquals(1, rpc.marks.get());
+        assertTrue(messages.get(1).contains("TRANSFER_RECOVERED"));
+        assertTrue(messages.get(1).contains("undelivered=true"));
+        assertTrue(LoomPlayerMigration.isTransferSent(PLAYER));
+        assertFalse(LoomPlayerMigration.isRegionQuiesced(SOURCE_REGION.world(), new RegionPos(100, 100)));
+        assertEquals(List.of("mark"), rpc.events);
+    }
+
+    @Test
     void pendingJoinIsPollableAndSameUuidCannotStartASecondRestore() throws Exception {
         FakeRpc rpc = new FakeRpc();
         rpc.queryResponse = pristine("node-b");
@@ -639,6 +703,7 @@ final class LoomPlayerSessionTest {
         ServerPlayer player = mock(ServerPlayer.class);
         ServerGamePacketListenerImpl listener = mock(ServerGamePacketListenerImpl.class);
         Connection connection = mock(Connection.class);
+        rpc.connection = connection;
         when(server.getPlayerList()).thenReturn(players);
         when(players.getPlayer(PLAYER)).thenReturn(player);
         when(connection.isConnected()).thenReturn(true);
@@ -764,6 +829,7 @@ final class LoomPlayerSessionTest {
         private final AtomicInteger joinCompletes = new AtomicInteger();
         private final AtomicInteger packets = new AtomicInteger();
         private final AtomicInteger closes = new AtomicInteger();
+        private volatile Connection connection;
         private final List<Boolean> prepareIntents = Collections.synchronizedList(new ArrayList<>());
         private final List<String> events = Collections.synchronizedList(new ArrayList<>());
         private final List<String> disconnectReasons = Collections.synchronizedList(new ArrayList<>());
@@ -776,6 +842,7 @@ final class LoomPlayerSessionTest {
         private volatile RuntimeException markFailure;
         private volatile RuntimeException joinFailure;
         private volatile Runnable markSideEffect;
+        private volatile Runnable commitSideEffect;
         private volatile Runnable joinSideEffect;
         private volatile CountDownLatch joinSuccess;
         private volatile UUID lastPreparePlayer;
@@ -839,6 +906,7 @@ final class LoomPlayerSessionTest {
             throw new AssertionError("unexpected targetReady");
         }
         @Override public PlayerSessionView commit(UUID id, String transferId, long epoch, String checksum) {
+            if (this.commitSideEffect != null) this.commitSideEffect.run();
             return this.commitResponse;
         }
         @Override public PlayerSessionView markTransferSent(UUID id, String transferId, long epoch, String checksum) {

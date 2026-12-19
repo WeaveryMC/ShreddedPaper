@@ -278,6 +278,9 @@ def validate_concurrency(summary):
     require(type(cycles) is int and 1 <= cycles <= 4, "concurrency cycles must be 1..4")
     soak = summary.get("soak_crash_b")
     require(type(soak) is bool, "soak_crash_b must be boolean")
+    require(type(summary.get("simultaneous", False)) is bool, "simultaneous must be boolean")
+    require(not (summary.get("simultaneous", False) and soak),
+            "simultaneous evidence must not claim the sequential B-crash window")
     players = summary.get("players")
     require(isinstance(players, list) and 2 <= len(players) <= 4, "concurrency requires 2..4 players")
     require(len({player.get("uuid") for player in players}) == len(players), "duplicate concurrency player UUID")
@@ -428,7 +431,7 @@ def render_markdown(summary, chinese=False):
         endpoint = f"listen=`{process['listen']}`" if "listen" in process else f"grpc=`{process['grpc']}`"
         lines += (["## 控制进程重启", "", f"- 组件：`{summary['restart_kind']}`", f"- 原 PGID：`{process['original']['pgid']}`（已停止），新 PGID：`{process['replacement']['pgid']}`", f"- 一次性目录：`{process['disposable_root']}`", f"- 身份：`{process['identity']}`", f"- {endpoint}", f"- 原进程组停止：`{cleanup['restart_original_group_stopped']}`，新进程组停止：`{cleanup['restart_replacement_group_stopped']}`", f"- 重启前：`{before['state']}` / restoreRequired=`{before['restoreRequired']}`", f"- 重启后：`{after['state']}` / restoreRequired=`{after['restoreRequired']}`", f"- ACTIVE 重连：`{active['state']}` / restoreRequired=`{active['restoreRequired']}`", "- 这是操作员辅助的进程重启证据，不是自动 HA、源端接管或 B JVM 崩溃恢复。", ""] if chinese else ["## Control process restart", "", f"- Component: `{summary['restart_kind']}`", f"- Original PGID: `{process['original']['pgid']}` (stopped), replacement PGID: `{process['replacement']['pgid']}`", f"- Disposable root: `{process['disposable_root']}`", f"- Identity: `{process['identity']}`", f"- {endpoint}", f"- Original group stopped: `{cleanup['restart_original_group_stopped']}`, replacement group stopped: `{cleanup['restart_replacement_group_stopped']}`", f"- Before restart: `{before['state']}` / restoreRequired=`{before['restoreRequired']}`", f"- After restart: `{after['state']}` / restoreRequired=`{after['restoreRequired']}`", f"- ACTIVE reconnect: `{active['state']}` / restoreRequired=`{active['restoreRequired']}`", "- This is operator-assisted process-restart evidence, not automatic HA, source takeover, or B-JVM crash recovery.", ""])
     if stage == "concurrency_soak":
-        lines += (["## 多玩家并发与反复迁移", "", f"- 玩家数：`{len(summary['players'])}`，循环数：`{summary['cycles']}`，B 崩溃 soak：`{summary['soak_crash_b']}`", ""] if chinese else ["## Concurrent players and alternating migration", "", f"- Players: `{len(summary['players'])}`, cycles: `{summary['cycles']}`, B-crash soak: `{summary['soak_crash_b']}`", ""])
+        lines += (["## 多玩家并发与反复迁移", "", f"- 玩家数：`{len(summary['players'])}`，循环数：`{summary['cycles']}`，同时 transfer：`{summary.get('simultaneous', False)}`，B 崩溃 soak：`{summary['soak_crash_b']}`", ""] if chinese else ["## Concurrent players and alternating migration", "", f"- Players: `{len(summary['players'])}`, cycles: `{summary['cycles']}`, simultaneous transfer: `{summary.get('simultaneous', False)}`, B-crash soak: `{summary['soak_crash_b']}`", ""])
         for player in summary["players"]:
             lines.append(f"- {player['name']} `{player['uuid']}`: growth `{player['final_play_time_growth']}`, after-stop `{player['after_stop_play_time']}`")
             for cycle in player["cycle_evidence"]:
