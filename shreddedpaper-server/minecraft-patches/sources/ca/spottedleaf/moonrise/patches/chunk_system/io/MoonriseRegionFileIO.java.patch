@@ -20,7 +20,7 @@
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1307,20 +_,66 @@
+@@ -1307,20 +_,71 @@
  
              boolean failedWrite = false;
  
@@ -46,6 +46,11 @@
 +                    // ShreddedPaper - require a durable receipt for the explicitly armed chunk probe
 +                    if (this.regionDataController.type == RegionFileType.CHUNK_DATA && writeData != null) {
 +                        LoomWorldStoreProbe.commitAtBoundary(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch, writeData.input());
++                    }
++                    // ShreddedPaper - online WorldStore write-through for CHUNK, ENTITY and POI payloads
++                    if (writeData != null) {
++                        io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.commitAtBoundary(this.world, this.chunkX, this.chunkZ,
++                                this.regionDataController.type, inProgressWrite.loomEpoch, writeData.input());
 +                    }
 +                    this.regionDataController.finishWrite(this.chunkX, this.chunkZ, writeData);
 +                    // Paper start - flush regionfiles on save

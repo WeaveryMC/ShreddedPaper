@@ -29,6 +29,30 @@ final class LoomWorldStoreCodec {
     }
 
     static CompoundTag decode(byte[] payload, int chunkX, int chunkZ) throws IOException {
+        CompoundTag chunk = decodePayload(payload, chunkX, chunkZ);
+        String marker = chunk.getStringOr(LoomWorldStoreProbe.MARKER_TAG, "");
+        final UUID operationId;
+        try {
+            operationId = UUID.fromString(marker);
+        } catch (IllegalArgumentException exception) {
+            throw new IOException("WorldStore chunk is missing its unique probe marker", exception);
+        }
+        if (operationId.getMostSignificantBits() == 0L && operationId.getLeastSignificantBits() == 0L) {
+            throw new IOException("WorldStore chunk has a zero probe marker");
+        }
+        return chunk;
+    }
+
+    /** Decodes an entity or POI payload without chunk-coordinate/version assumptions. */
+    static CompoundTag decodeComponentPayload(byte[] payload) throws IOException {
+        if (payload == null || payload.length == 0 || payload.length > MAX_PAYLOAD_BYTES) {
+            throw new IOException("Invalid WorldStore chunk payload size");
+        }
+        return NbtIo.readCompressed(new ByteArrayInputStream(payload), NbtAccounter.create(MAX_UNCOMPRESSED_BYTES));
+    }
+
+    /** Decodes a chunk payload without requiring the probe-only marker. */
+    static CompoundTag decodePayload(byte[] payload, int chunkX, int chunkZ) throws IOException {
         if (payload == null || payload.length == 0 || payload.length > MAX_PAYLOAD_BYTES) {
             throw new IOException("Invalid WorldStore chunk payload size");
         }
@@ -42,16 +66,6 @@ final class LoomWorldStoreCodec {
         }
         if (!SerializableChunkData.getChunkCoordinate(chunk).equals(new net.minecraft.world.level.ChunkPos(chunkX, chunkZ))) {
             throw new IOException("WorldStore chunk NBT coordinates do not match the requested chunk");
-        }
-        String marker = chunk.getStringOr(LoomWorldStoreProbe.MARKER_TAG, "");
-        final UUID operationId;
-        try {
-            operationId = UUID.fromString(marker);
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("WorldStore chunk is missing its unique probe marker", exception);
-        }
-        if (operationId.getMostSignificantBits() == 0L && operationId.getLeastSignificantBits() == 0L) {
-            throw new IOException("WorldStore chunk has a zero probe marker");
         }
         return chunk;
     }

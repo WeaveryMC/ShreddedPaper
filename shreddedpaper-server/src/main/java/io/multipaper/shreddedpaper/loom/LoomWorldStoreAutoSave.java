@@ -49,6 +49,11 @@ public final class LoomWorldStoreAutoSave implements AutoCloseable {
         if (instance != null) {
             throw new IllegalStateException("Loom Region auto-save is already initialized");
         }
+        if (config.worldStoreEnabled) {
+            // Online saves are committed per chunk by LoomWorldStoreOnline; full-Region snapshots
+            // remain the isolated probe's mechanism.
+            return;
+        }
         Set<RegionPos> centers = configuredRegions(config);
         if (centers.isEmpty()) {
             return;
