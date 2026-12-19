@@ -26,6 +26,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -70,8 +71,11 @@ public final class LoomWorldStoreOnline {
                 + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
         RegionId current = null;
         try {
+            // A center tick can mutate any chunk in its 3x3 footprint. Restore and track every
+            // footprint Region so the journal covers boundary writes as well as the center itself.
+            Set<RegionPos> targetsCenters = footprintCenters(centers);
             Map<RegionId, ServerLevel> targets = LoomWorldStoreAutoSave.resolveTargets(
-                    server.getAllLevels(), centers, "online WorldStore startup");
+                    server.getAllLevels(), targetsCenters, "online WorldStore startup");
             for (var entry : targets.entrySet()) {
                 current = entry.getKey();
                 requireBudget(deadline);
@@ -91,6 +95,18 @@ public final class LoomWorldStoreOnline {
             }
             throw failure;
         }
+    }
+
+    private static Set<RegionPos> footprintCenters(Set<RegionPos> centers) {
+        Set<RegionPos> expanded = new LinkedHashSet<>();
+        for (RegionPos center : centers) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    expanded.add(new RegionPos(Math.addExact(center.x, dx), Math.addExact(center.z, dz)));
+                }
+            }
+        }
+        return Set.copyOf(expanded);
     }
 
     private static Set<RegionPos> validateConfig(ShreddedPaperConfiguration.Loom config) {

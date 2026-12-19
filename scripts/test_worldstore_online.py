@@ -17,6 +17,7 @@ REGION = "100,100"
 REGION_FILE = "r.25.25.mca"
 COMMITTED = re.compile(r"LOOM_WORLDSTORE_ONLINE_COMMITTED\s+(.*)")
 RESTORED = re.compile(r"LOOM_WORLDSTORE_ONLINE_RESTORED\s+(.*)")
+REGION_RESTORED = re.compile(r"LOOM_WORLDSTORE_ONLINE_RESTORED world=minecraft:overworld region=" + re.escape(REGION) + r" (.*)")
 READY = re.compile(r"LOOM_WORLDSTORE_ONLINE_READY\s+(.*)")
 
 
@@ -152,6 +153,9 @@ def run(args, root, children):
         server = launch(command, "minecraft-first.log", cwd=directory, console=True)
         server.wait_line(re.compile(r"Done \("), 300)
         ready = server.wait_line(READY, 60)
+        ready_fields = dict(item.split("=", 1) for item in ready.group(1).split() if "=" in item)
+        if int(ready_fields.get("targets", "0")) != 27:
+            raise RuntimeError(f"expected 3 dimensions x 9 footprint targets, got: {ready.group(0)}")
         print(f"READY {ready.group(1)}", flush=True)
 
         before = server.log.stat().st_size
@@ -178,9 +182,9 @@ def run(args, root, children):
         reused = launch(command, "minecraft-reuse.log", cwd=directory, console=True)
         reused.wait_line(re.compile(r"Done \("), 300)
         reused.wait_line(READY, 60)
-        restored = reused.wait_line(RESTORED, 120)
+        restored = reused.wait_line(REGION_RESTORED, 120)
         fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
-        if fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION or int(fields.get("rewritten", "-1")) != 0 or int(fields.get("heads", "0")) < 2:
+        if int(fields.get("rewritten", "-1")) != 0 or int(fields.get("heads", "0")) < 2:
             raise RuntimeError(f"unexpected local-reuse record: {restored.group(0)}")
         print(f"reused {fields}", flush=True)
         reused.command("forceload add 12800 12800")
@@ -199,10 +203,9 @@ def run(args, root, children):
         second = launch(command, "minecraft-second.log", cwd=directory, console=True)
         second.wait_line(re.compile(r"Done \("), 300)
         second.wait_line(READY, 60)
-        restored = second.wait_line(RESTORED, 120)
+        restored = second.wait_line(REGION_RESTORED, 120)
         fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
-        if (fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION
-                or int(fields.get("rewritten", "0")) != int(fields.get("heads", "-1")) or int(fields.get("heads", "0")) < 2):
+        if (int(fields.get("rewritten", "0")) != int(fields.get("heads", "-1")) or int(fields.get("heads", "0")) < 2):
             raise RuntimeError(f"unexpected startup restore record: {restored.group(0)}")
         recreated = list((directory / "world").rglob(REGION_FILE))
         if len(recreated) < 2 or not any("poi" in path.parts for path in recreated):
