@@ -350,6 +350,22 @@ public final class LoomRegionRuntime implements AutoCloseable {
     }
 
     /**
+     * Adopts a lease already granted during online WorldStore startup so the same
+     * LeaseCoordinator renews it before the first tick or shutdown save.
+     */
+    public synchronized void adoptStartupLease(RegionId region, Lease lease) {
+        if (this.closed) {
+            throw new IllegalStateException("Loom Region runtime is closed");
+        }
+        if (region == null || lease == null || lease.epoch() <= 0L
+                || !this.nodeId.equals(lease.owner()) || lease.state() != Lease.State.LEADER
+                || !lease.expiresAt().isAfter(java.time.Instant.now())) {
+            throw new IllegalArgumentException("startup lease is not a current leader lease for this node");
+        }
+        this.leases.update(region, lease);
+    }
+
+    /**
      * Typed per-Region ownership failure. The tick path isolates exactly this exception and
      * never routes it into {@code moonrise$setChunkSystemCrash}; any other tick body exception
      * still crashes the chunk system.
