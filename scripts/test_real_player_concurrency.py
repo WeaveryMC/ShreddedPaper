@@ -320,7 +320,7 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
                     "placement replay after cycle 1")
         wait_server_event(source, source_node, plan["uuid"], "migration_source_released",
                           GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, current["commit_offset"], plan["events"])
-        wait_player_log(source, source_node, plan, "player_left", plan["events"])
+        wait_player_log(source, source_node, plan, "player_left", plan["events"], current["commit_offset"])
         current["source_final"] = wait_player_snapshot(
             context["source_host"], context["source_directory"], plan["uuid"],
             workspace / f"p{plan['index']}-c{cycle}-final")
@@ -562,7 +562,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                 wait_client(plan["client"], plan, cycle, RUNNER.TRANSFER_HOLD_TOKEN, "transfer_hold", plan["events"])
                 wait_server_event(source, source_node, plan["uuid"], "migration_source_released",
                                   GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, commit_offset, plan["events"])
-                wait_player_log(source, source_node, plan, "player_left", plan["events"])
+                wait_player_log(source, source_node, plan, "player_left", plan["events"], commit_offset)
                 if odd:
                     b_before = servers["b"].log.read_bytes()[cycle_b_log_offset:].decode(errors="replace")
                     require_soak_crash_window(plan, cycle, b_before)
@@ -601,7 +601,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                         "placement replay after cycle 1")
             wait_server_event(source, source_node, plan["uuid"], "migration_source_released",
                               GAMEPLAY.CLIENT_DISCONNECT_TIMEOUT, commit_offset, plan["events"])
-            wait_player_log(source, source_node, plan, "player_left", plan["events"])
+            wait_player_log(source, source_node, plan, "player_left", plan["events"], commit_offset)
             source_final = wait_player_snapshot(
                 source_host, source_directory, plan["uuid"], workspace / f"p{plan['index']}-c{cycle}-final")
             require(source_final == sealed_snapshot, f"{plan['name']} cycle {cycle}: source files changed")
@@ -628,10 +628,11 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
     final_host = node_b if final_odd else node_a
     final_directory = f"{final_host.root}/server"
     for plan in plans:
+        offset = RUNNER.remote_offset(final_server)
         plan["client"].send_line("")
         wait_client(plan["client"], plan, args.cycles, MIGRATION.CLIENT_DISCONNECTED_TOKEN,
                     "client_disconnected", plan["events"])
-        wait_player_log(final_server, TARGET_NODE if final_odd else SOURCE_NODE, plan, "player_left", plan["events"])
+        wait_player_log(final_server, TARGET_NODE if final_odd else SOURCE_NODE, plan, "player_left", plan["events"], offset)
     RUNNER.stop_remote_server(final_server)
     other_server = servers["a"] if final_odd else servers["b"]
     other_host = node_a if final_odd else node_b
