@@ -847,6 +847,15 @@ class SshShortTimeoutRetryTest(unittest.TestCase):
         self.assertEqual([RUNNER.ssh_retry_delay(value) for value in (1, 2, 3, 100)], [1, 2, 2, 2])
         self.assertEqual(RUNNER.SSH_MAX_ATTEMPTS, 6)
 
+    def test_console_timeout_is_not_retried_or_replayed(self):
+        with mock.patch.object(RUNNER.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("ssh", 60)) as run:
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            with self.assertRaises(MIGRATION.MigrationError):
+                host.run("printf x > fifo", timeout=60, retry_quick_timeout=False)
+        self.assertEqual(run.call_count, 1)
+
     def test_short_ssh_timeout_is_retried_with_a_bounded_attempt_count(self):
         failures = [subprocess.TimeoutExpired("ssh", 60), subprocess.TimeoutExpired("ssh", 60)]
         with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \

@@ -1134,8 +1134,10 @@ class SshHost:
     def build_argv(self, command):
         return build_ssh_argv(self.session, self, command)
 
-    def run(self, script, timeout=SSH_COMMAND_TIMEOUT, check=True, retry_on_timeout=False):
-        completed = self._run_bytes(script, timeout, retry_on_timeout=retry_on_timeout)
+    def run(self, script, timeout=SSH_COMMAND_TIMEOUT, check=True, retry_on_timeout=False,
+            retry_quick_timeout=True):
+        completed = self._run_bytes(script, timeout, retry_on_timeout=retry_on_timeout,
+                                    retry_quick_timeout=retry_quick_timeout)
         stdout = completed.stdout.decode("utf-8", "replace")
         stderr = completed.stderr.decode("utf-8", "replace")
         if check and completed.returncode != 0:
@@ -1148,14 +1150,15 @@ class SshHost:
     def text(self, script, timeout=SSH_COMMAND_TIMEOUT, retry_on_timeout=False):
         return self.run(script, timeout=timeout, retry_on_timeout=retry_on_timeout).stdout
 
-    def _run_bytes(self, script, timeout, retry_on_timeout=False):
+    def _run_bytes(self, script, timeout, retry_on_timeout=False, retry_quick_timeout=True):
         argv = self.build_argv(script)
         for attempt in range(1, SSH_MAX_ATTEMPTS + 1):
             try:
                 completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, timeout=timeout)
             except subprocess.TimeoutExpired as exception:
-                if attempt == SSH_MAX_ATTEMPTS or (timeout > SSH_QUICK_TIMEOUT and not retry_on_timeout):
+                retry = (timeout > SSH_QUICK_TIMEOUT and retry_on_timeout) or (timeout <= SSH_QUICK_TIMEOUT and retry_quick_timeout)
+                if attempt == SSH_MAX_ATTEMPTS or not retry:
                     first_line = script.splitlines()[0] if script.splitlines() else script
                     raise MigrationError(
                         f"{self.label}: SSH command timed out after {timeout}s: "
@@ -1692,7 +1695,7 @@ class RemoteConsole(RemoteLog):
         require(isinstance(line, str) and "\n" not in line and "\r" not in line,
                 f"{self.name}: console command must be one line")
         script = f"printf '%s\\n' {shlex.quote(line)} > {shlex.quote(self.fifo_path)}\n"
-        self.host.run(script, timeout=SSH_QUICK_TIMEOUT)
+        self.host.run(script, timeout=SSH_QUICK_TIMEOUT, retry_quick_timeout=False)
 
 
 class RemoteProcess:
