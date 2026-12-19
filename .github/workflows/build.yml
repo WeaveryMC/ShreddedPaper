@@ -34,6 +34,12 @@ jobs:
         run: python3 -I scripts/test_real_player_acceptance_test.py
       - name: Test player migration acceptance harness
         run: python3 -I scripts/test_real_player_migration_test.py
+      - name: Test multi-machine tooling and evidence harnesses
+        run: |
+          python3 -I scripts/preflight_real_multimachine_test.py
+          python3 -I scripts/render_multimachine_evidence_test.py
+          python3 -I scripts/test_real_player_concurrency_test.py
+          python3 -I scripts/test_real_player_multimachine_test.py
       - name: Build
         id: package
         if: ${{ always() && steps.apply.outcome == 'success' }}
