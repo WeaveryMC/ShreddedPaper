@@ -140,8 +140,10 @@ class ConcurrencyPlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             properties = Path(directory) / "spigot.yml"
             properties.write_text("settings:\n  sample-count: 12\n")
+            (Path(directory) / "server.properties").write_text("max-players=2\n")
             MODULE.configure_test_server(directory)
             spigot = properties.read_text()
+            self.assertIn("max-players=8", (Path(directory) / "server.properties").read_text())
             self.assertIn("connection-throttle: 0", spigot)
             self.assertIn("timeout-time: 300", spigot)
             self.assertIn("connection-throttle: 0", (Path(directory) / "bukkit.yml").read_text())

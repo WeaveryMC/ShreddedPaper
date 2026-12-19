@@ -357,6 +357,11 @@ def configure_test_server(directory):
         else:
             text += "\nsettings:\n" + block
         properties.write_text(text)
+    properties = Path(directory) / "server.properties"
+    if properties.exists():
+        text = properties.read_text()
+        require("max-players=2\n" in text, "test server max-players is not the default")
+        properties.write_text(text.replace("max-players=2\n", "max-players=8\n"))
 
 
 CONCURRENCY_SERVER_JVM = ("-Ddisable.watchdog=true",)
