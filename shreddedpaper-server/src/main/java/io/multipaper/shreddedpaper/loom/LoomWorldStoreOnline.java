@@ -51,6 +51,7 @@ public final class LoomWorldStoreOnline {
     private static final AtomicBoolean ENABLED = new AtomicBoolean();
     private static final AtomicBoolean RESTORING = new AtomicBoolean();
     private static volatile Set<RegionPos> configuredCenters = Set.of();
+    private static volatile WorldStoreClient sharedClient;
 
     static {
         for (int i = 0; i < LOCKS.length; i++) {
@@ -63,6 +64,7 @@ public final class LoomWorldStoreOnline {
 
     /** Runs after levels load and before gameplay admission; validates fresh/restorable Regions. */
     static void startAfterLevels(MinecraftServer server, ShreddedPaperConfiguration.Loom config) {
+        closeClient();
         Set<RegionPos> centers = validateConfig(config);
         configuredCenters = centers;
         HEADS.clear();
@@ -321,12 +323,12 @@ public final class LoomWorldStoreOnline {
         RegionId regionId = new RegionId(world, region.x, region.z);
         byte[] payload = LoomWorldStoreCodec.encode(data);
         ChunkKey key = new ChunkKey(world, chunkX, chunkZ, type);
+        WorldStoreClient client = client(config);
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
             for (int attempt = 0; attempt < 4; attempt++) {
                 UUID operationId = UUID.randomUUID();
-                try (WorldStoreClient client = new WorldStoreClient(config.sidecarAddress, config.nodeId,
-                        Duration.ofMillis(config.rpcTimeoutMillis))) {
+                try {
                     long sequence = client.commitChunk(regionId, chunkX, chunkZ, type, epoch, operationId,
                             previous, payload);
                     if (sequence <= previous) {
@@ -339,9 +341,8 @@ public final class LoomWorldStoreOnline {
                 } catch (StatusRuntimeException exception) {
                     Status.Code code = exception.getStatus().getCode();
                     if (code == Status.Code.ABORTED) {
-                        try (WorldStoreClient reader = new WorldStoreClient(config.sidecarAddress, config.nodeId,
-                                Duration.ofMillis(config.rpcTimeoutMillis))) {
-                            WorldStoreClient.StoredChunk stored = reader.readChunk(regionId, chunkX, chunkZ, type, epoch);
+                        try {
+                            WorldStoreClient.StoredChunk stored = client.readChunk(regionId, chunkX, chunkZ, type, epoch);
                             if (Arrays.equals(stored.payload(), payload)) {
                                 HEADS.put(key, stored.sequence());
                                 return;
@@ -364,6 +365,37 @@ public final class LoomWorldStoreOnline {
                 }
             }
             throw new IOException("WorldStore commit did not converge after conflicts");
+        }
+    }
+
+    private static WorldStoreClient client(ShreddedPaperConfiguration.Loom config) {
+        WorldStoreClient current = sharedClient;
+        if (current != null) {
+            return current;
+        }
+        synchronized (LoomWorldStoreOnline.class) {
+            current = sharedClient;
+            if (current == null) {
+                current = new WorldStoreClient(config.sidecarAddress, config.nodeId,
+                        Duration.ofMillis(config.rpcTimeoutMillis));
+                sharedClient = current;
+            }
+            return current;
+        }
+    }
+
+    public static void close() {
+        closeClient();
+    }
+
+    private static void closeClient() {
+        WorldStoreClient current;
+        synchronized (LoomWorldStoreOnline.class) {
+            current = sharedClient;
+            sharedClient = null;
+        }
+        if (current != null) {
+            current.close();
         }
     }
 

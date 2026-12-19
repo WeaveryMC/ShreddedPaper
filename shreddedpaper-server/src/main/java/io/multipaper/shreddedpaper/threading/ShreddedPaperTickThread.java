@@ -113,6 +113,15 @@ public class ShreddedPaperTickThread extends TickThread {
             }
         }
         try {
+            io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.close();
+        } catch (Throwable throwable) {
+            if (failure == null) {
+                failure = throwable;
+            } else {
+                failure.addSuppressed(throwable);
+            }
+        }
+        try {
             io.multipaper.shreddedpaper.loom.LoomMigrationProbe.close();
         } catch (Throwable throwable) {
             if (failure == null) {
