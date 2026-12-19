@@ -73,7 +73,7 @@ def run(args, root, children):
         (directory / "shreddedpaper.yml").write_text(
             "loom:\n  enabled: true\n  world-store-enabled: true\n  owned-regions:\n    - '0,0'\n"
             f"  node-id: 'node-a'\n  sidecar-address: '{grpc_address}'\n"
-            "  lease-duration-millis: 300000\n  rpc-timeout-millis: 30000\n")
+            "  lease-duration-millis: 30000\n  rpc-timeout-millis: 5000\n")
         cache = directory / "cache"
         cache.mkdir()
         shutil.copyfile(args.vanilla_jar, cache / "mojang_26.3.jar")
