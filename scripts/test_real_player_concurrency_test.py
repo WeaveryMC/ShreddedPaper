@@ -132,19 +132,22 @@ class ConcurrencyPlanTest(unittest.TestCase):
             MODULE.validate_concurrency_args(args, mock.Mock())
         self.assertFalse(any(plan["crash_participant"] for plan in args.player_plans))
 
-    def test_connection_throttle_is_disabled_for_real_clients(self):
+    def test_test_server_avoids_throttle_and_slow_save_watchdog(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             properties = Path(directory) / "spigot.yml"
             properties.write_text("settings:\n  sample-count: 12\n")
-            MODULE.disable_connection_throttle(directory)
-            self.assertIn("connection-throttle: 0", properties.read_text())
+            MODULE.configure_test_server(directory)
+            spigot = properties.read_text()
+            self.assertIn("connection-throttle: 0", spigot)
+            self.assertIn("timeout-time: 300", spigot)
             self.assertIn("connection-throttle: 0", (Path(directory) / "bukkit.yml").read_text())
             with self.assertRaises(MODULE.MigrationError):
-                MODULE.disable_connection_throttle(directory)
+                MODULE.configure_test_server(directory)
         with tempfile.TemporaryDirectory() as directory:
-            MODULE.disable_connection_throttle(directory)
+            MODULE.configure_test_server(directory)
             self.assertIn("connection-throttle: 0", (Path(directory) / "spigot.yml").read_text())
+            self.assertIn("timeout-time: 300", (Path(directory) / "spigot.yml").read_text())
 
     def test_retries_are_bounded_and_preserve_result(self):
         calls = []

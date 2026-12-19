@@ -513,11 +513,11 @@ def await_gameplay_startup(child, expected_region, expected_owner, seconds=SERVE
         f"timed out after {seconds}s waiting for ordered Overworld admission and Done in {child.log.name}")
 
 
-def ordinary_save(server):
+def ordinary_save(server, seconds=180):
     """Issue the ordinary save and use only its acknowledgement as a sync point."""
     offset = server.log.stat().st_size
     server.command("save-all flush")
-    match = REGION.wait_message(server, SAVED, 180, offset, tolerate_failures=True)
+    match = REGION.wait_message(server, SAVED, seconds, offset, tolerate_failures=True)
     return match.group(0)
 
 

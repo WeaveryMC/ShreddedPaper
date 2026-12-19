@@ -216,7 +216,7 @@ def with_retries(operation, attempts=3):
 
 
 def save_server(server):
-    return with_retries(lambda: GAMEPLAY.ordinary_save(server))
+    return with_retries(lambda: GAMEPLAY.ordinary_save(server, 360))
 
 
 def wait_player_snapshot(host, server_directory, uuid, workspace):
@@ -342,15 +342,19 @@ def run_simultaneous_cycle(args, cycle, plans, context, gradle, workspace, child
         del plan["_cycle"]
 
 
-def disable_connection_throttle(directory):
-    for name in ("bukkit.yml", "spigot.yml"):
+def configure_test_server(directory):
+    """Test-only: avoid throttling and let slow NAS saves finish."""
+    settings = {"bukkit.yml": {"connection-throttle": "0"}, "spigot.yml": {"connection-throttle": "0", "timeout-time": "300"}}
+    for name, values in settings.items():
         properties = Path(directory) / name
         text = properties.read_text() if properties.exists() else ""
-        require("connection-throttle" not in text, "connection throttle is already configured")
+        for key in values:
+            require(key not in text, f"{key} is already configured")
+        block = "".join(f"  {key}: {value}\n" for key, value in values.items())
         if "settings:" in text:
-            text = text.replace("settings:\n", "settings:\n  connection-throttle: 0\n", 1)
+            text = text.replace("settings:\n", "settings:\n" + block, 1)
         else:
-            text += "\nsettings:\n  connection-throttle: 0\n"
+            text += "\nsettings:\n" + block
         properties.write_text(text)
 
 
@@ -425,7 +429,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         directory = f"{host.root}/server"
         formal_stage = staging / f"formal-{short}"
         RUNNER.render_remote_formal_server(formal_stage, node, port, grpc_addresses[node], [region_text])
-        disable_connection_throttle(formal_stage)
+        configure_test_server(formal_stage)
         host.push_tree(formal_stage, directory)
         server = host.launch_process(
             f"server-{short}",
