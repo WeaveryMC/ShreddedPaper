@@ -13,7 +13,6 @@ import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -37,22 +36,17 @@ public final class LoomPlayerMigration {
         if (TRANSFERS.containsKey(playerId)) {
             throw new IllegalStateException("player already has a migration barrier: " + playerId);
         }
-        QUIESCED_REGIONS.computeIfAbsent(sourceRegion, ignored -> new HashSet<>()).add(playerId);
+        QUIESCED_REGIONS.computeIfAbsent(sourceRegion, ignored -> ConcurrentHashMap.newKeySet()).add(playerId);
         TRANSFERS.put(playerId, new LocalTransfer(playerId, sourceRegion, State.SEALING, null));
     }
 
     public static boolean isRegionQuiesced(String world, RegionPos center) {
         Objects.requireNonNull(center, "center");
         Set<UUID> occupants = QUIESCED_REGIONS.get(new RegionId(world, center.x, center.z));
-        if (occupants == null || occupants.isEmpty()) {
-            return false;
-        }
-        // A queued capture must still run while another player is SEALING. Freeze the Region only
-        // after every occupant has captured and sealed its player files.
-        return occupants.stream().allMatch(playerId -> {
-            LocalTransfer transfer = TRANSFERS.get(playerId);
-            return transfer != null && transfer.state() != State.SEALING;
-        });
+        // Freeze the whole Region as soon as any occupant has a migration barrier. Captures are
+        // scheduled directly on the Region scheduler and do not need a ticking Region, so keeping
+        // the Region frozen until every barrier is released prevents post-capture player drift.
+        return occupants != null && !occupants.isEmpty();
     }
 
     public static boolean isPlayerQuiesced(UUID playerId) {

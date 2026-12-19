@@ -38,7 +38,7 @@ class LoomPlayerMigrationTest {
     void quiescenceFreezesGameplayButNotConnectionLiveness() {
         LoomPlayerMigration.quiesce(PLAYER, REGION);
         assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
-        assertFalse(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
         LoomPlayerMigration.markSealed(PLAYER);
         assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
         assertFalse(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(101, 100)));
@@ -76,7 +76,7 @@ class LoomPlayerMigrationTest {
         LoomPlayerMigration.markCommitted(PLAYER);
         LoomPlayerMigration.markTransferSent(PLAYER);
         LoomPlayerMigration.resumeSourceTickForTransfer(PLAYER);
-        assertFalse(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
         LoomPlayerMigration.markSealed(OTHER_PLAYER);
         assertTrue(LoomPlayerMigration.isRegionQuiesced(REGION.world(), new RegionPos(100, 100)));
         LoomPlayerMigration.releaseSourcePlayer(PLAYER);
