@@ -487,6 +487,9 @@ class SshCommandTest(unittest.TestCase):
         self.assertEqual(argv[position + 1],
                          "127.0.0.1:41000:node-a.example.test:30000")
         self.assertEqual(argv[-1], "operator@node.example.test")
+        self.assertNotIn("ControlMaster=auto", argv)
+        self.assertNotIn("ControlPersist=60", argv)
+        self.assertFalse(any(item.startswith("ControlPath=") for item in argv))
 
     def test_reverse_forward_uses_only_loopback_and_secret_file_paths(self):
         with tempfile.TemporaryDirectory() as directory:

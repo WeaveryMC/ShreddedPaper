@@ -1445,6 +1445,16 @@ def build_forward_argv(session, vps, local_port, target_domain, target_port):
     argv = build_ssh_argv(session, vps, "true")
     destination = argv[-2]
     argv = argv[:-2]
+    cleaned = []
+    index = 0
+    while index < len(argv):
+        if (argv[index] == "-o" and index + 1 < len(argv)
+                and argv[index + 1].startswith(("ControlMaster=", "ControlPersist=", "ControlPath="))):
+            index += 2
+            continue
+        cleaned.append(argv[index])
+        index += 1
+    argv = cleaned
     argv.extend((
         "-N",
         "-o", "ExitOnForwardFailure=yes",
