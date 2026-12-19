@@ -160,7 +160,7 @@ public final class LoomPlayerSession implements AutoCloseable {
                     metadata.sessionEpoch(), metadata.snapshotChecksum(), true);
             require(join.restoreRequired(), "an already ACTIVE target has no prepare-target snapshot");
             Destination previous = DESTINATIONS.get(playerId);
-            Destination destination = restoreDestination(metadata, join, target, previous);
+            Destination destination = destinationFor(metadata, join, target, previous);
             destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
                     advancementsFile(server, playerId));
             DESTINATIONS.put(playerId, destination);
@@ -377,6 +377,24 @@ public final class LoomPlayerSession implements AutoCloseable {
         destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
                 advancementsFile(server, playerId));
         return context;
+    }
+
+    /**
+     * Replaces a completed transfer's cached destination when a later migration
+     * returns to this node; the same transfer must keep its immutable payload.
+     */
+    static Destination destinationFor(PlayerSessionView metadata, PrepareJoinResult join,
+                                     LoomPlayerDestination.TargetWorld target, Destination previous) throws IOException {
+        if (previous != null && !sameTransferIdentity(previous.session(), metadata)) {
+            previous = null;
+        }
+        return restoreDestination(metadata, join, target, previous);
+    }
+
+    private static boolean sameTransferIdentity(PlayerSessionView left, PlayerSessionView right) {
+        return left.playerUuid().equals(right.playerUuid())
+                && left.transferId().equals(right.transferId())
+                && left.sessionEpoch() == right.sessionEpoch();
     }
 
     /** Rebuilds restart-lost destination state only from the same immutable authority snapshot. */
