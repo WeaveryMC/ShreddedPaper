@@ -81,7 +81,7 @@ public final class LoomWorldStoreOnline {
             for (var entry : targets.entrySet()) {
                 current = entry.getKey();
                 requireBudget(deadline);
-                restoreRegion(entry.getValue(), current, config);
+                restoreRegion(entry.getValue(), current, config, deadline);
                 requireBudget(deadline);
             }
             ENABLED.set(true);
@@ -149,18 +149,15 @@ public final class LoomWorldStoreOnline {
         return centers;
     }
 
-    private static void restoreRegion(ServerLevel level, RegionId id, ShreddedPaperConfiguration.Loom config) {
+    private static void restoreRegion(ServerLevel level, RegionId id, ShreddedPaperConfiguration.Loom config,
+                                      long deadlineNanos) {
         RegionPos region = new RegionPos(id.x(), id.z());
         requireUnloaded(level, region);
         Duration rpcTimeout = Duration.ofMillis(config.rpcTimeoutMillis);
         try (RegionControlClient control = new RegionControlClient(config.sidecarAddress, config.nodeId,
                 Duration.ofMillis(config.leaseDurationMillis), rpcTimeout);
              WorldStoreClient journal = new WorldStoreClient(config.sidecarAddress, config.nodeId, rpcTimeout)) {
-            Lease lease = control.acquire(id);
-            if (lease.epoch() <= 0L || !lease.owner().equals(config.nodeId) || lease.state() != Lease.State.LEADER
-                    || !lease.expiresAt().isAfter(Instant.now())) {
-                throw new IllegalStateException("online WorldStore startup did not acquire a current leader lease");
-            }
+            Lease lease = acquireLease(control, id, config, deadlineNanos);
             long epoch = lease.epoch();
             WorldStoreClient.RegionHead regionHead = journal.readRegionHead(id, epoch);
             if (regionHead.snapshotSequence() > 0) {
@@ -244,6 +241,39 @@ public final class LoomWorldStoreOnline {
                     world, id.x(), id.z(), storedHeads.size(), pending.size());
         } catch (IOException exception) {
             throw new IllegalStateException("online WorldStore startup restore failed", exception);
+        }
+    }
+
+    private static Lease acquireLease(RegionControlClient control, RegionId id,
+                                      ShreddedPaperConfiguration.Loom config, long deadlineNanos) {
+        while (true) {
+            requireBudget(deadlineNanos);
+            try {
+                Lease lease = control.acquire(id);
+                if (lease.epoch() <= 0L || !lease.owner().equals(config.nodeId) || lease.state() != Lease.State.LEADER
+                        || !lease.expiresAt().isAfter(Instant.now())) {
+                    throw new IllegalStateException("online WorldStore startup did not acquire a current leader lease");
+                }
+                return lease;
+            } catch (StatusRuntimeException exception) {
+                Status.Code code = exception.getStatus().getCode();
+                boolean retryable = code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED
+                        || code == Status.Code.FAILED_PRECONDITION || code == Status.Code.ABORTED;
+                if (!retryable) {
+                    throw exception;
+                }
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    throw new IllegalStateException("online WorldStore startup timed out waiting for the Region lease", exception);
+                }
+                try {
+                    TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(250)));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("online WorldStore startup interrupted while waiting for the Region lease",
+                            interrupted);
+                }
+            }
         }
     }
 
