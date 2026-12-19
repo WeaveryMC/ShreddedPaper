@@ -18,8 +18,11 @@ class ConcurrencyPlanTest(unittest.TestCase):
         self.assertEqual(len({p["source_spawn"] for p in plans}), 1)
         self.assertEqual(len({p["target_spawn"] for p in plans}), 3)
         self.assertEqual(len({p["second_target"] for p in plans}), 3)
-        self.assertEqual(plans[1]["second_target"], (13322, 101, 12804))
+        self.assertEqual(plans[1]["second_target"], (13322, 101, 12806))
         self.assertEqual(plans[2]["first_target"], (12812, 101, 12804))
+        spawns = {(int(p["target_spawn"][0]), int(p["target_spawn"][2])) for p in plans}
+        targets = {(p["second_target"][0], p["second_target"][2]) for p in plans}
+        self.assertTrue(spawns.isdisjoint(targets), "a player target block must not be another player's spawn")
         for bad in ("", "bad name", "x" * 17, "bad-name"):
             with self.subTest(bad=bad), self.assertRaises(MODULE.MigrationError):
                 MODULE.player_plan(0, bad)
@@ -148,6 +151,12 @@ class ConcurrencyPlanTest(unittest.TestCase):
             MODULE.configure_test_server(directory)
             self.assertIn("connection-throttle: 0", (Path(directory) / "spigot.yml").read_text())
             self.assertIn("timeout-time: 300", (Path(directory) / "spigot.yml").read_text())
+
+    def test_concurrency_servers_disable_watchdog_for_slow_test_storage(self):
+        script = MODULE.RUNNER.server_script("/opt/java", "/run/paperclip.jar", "/srv", "/proc",
+                                             "server-a", heap="1g",
+                                             extra_jvm=MODULE.CONCURRENCY_SERVER_JVM)
+        self.assertIn("-Ddisable.watchdog=true", script)
 
     def test_retries_are_bounded_and_preserve_result(self):
         calls = []

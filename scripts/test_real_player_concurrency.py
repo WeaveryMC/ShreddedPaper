@@ -44,7 +44,7 @@ def player_plan(index, name, crash_participant=False):
         "source_spawn": (12806.5, 101.0, 12804.5),
         "target_spawn": (13318.5 + offset, 101.0, 12804.5),
         "first_target": (12808 + offset, 101, 12804),
-        "second_target": (13320 + offset, 101, 12804),
+        "second_target": (13320 + offset, 101, 12806),
     }
 
 
@@ -236,7 +236,8 @@ def restart_b(args, root, host, register_process, epochs):
         "server-b-recovery",
         RUNNER.server_script(args.node_java, f"{host.root}/paperclip.jar",
                               f"{host.root}/server", f"{host.root}/proc",
-                              "server-b-recovery", heap=args.heap),
+                              "server-b-recovery", heap=args.heap,
+                              extra_jvm=CONCURRENCY_SERVER_JVM),
         f"{host.root}/proc/server-b-recovery.log",
         f"{host.root}/proc/server-b-recovery.pid",
         f"{host.root}/proc/server-b-recovery.fifo",
@@ -358,6 +359,9 @@ def configure_test_server(directory):
         properties.write_text(text)
 
 
+CONCURRENCY_SERVER_JVM = ("-Ddisable.watchdog=true",)
+
+
 def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
                          remote_processes, events, hosts, vps, node_a, node_b,
                          staging, session, grpc_addresses, control_port, authority,
@@ -396,7 +400,8 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         setup = host.launch_process(
             f"setup-{short}",
             RUNNER.server_script(args.node_java, f"{host.root}/paperclip.jar", directory,
-                                  f"{host.root}/proc", f"setup-{short}", heap=args.heap),
+                                  f"{host.root}/proc", f"setup-{short}", heap=args.heap,
+                                  extra_jvm=CONCURRENCY_SERVER_JVM),
             f"{host.root}/proc/setup-{short}.log", f"{host.root}/proc/setup-{short}.pid",
             f"{host.root}/proc/setup-{short}.fifo", root / "logs" / f"setup-{short}.log")
         register(setup)
@@ -434,7 +439,8 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         server = host.launch_process(
             f"server-{short}",
             RUNNER.server_script(args.node_java, f"{host.root}/paperclip.jar", directory,
-                                  f"{host.root}/proc", f"server-{short}", heap=args.heap),
+                                  f"{host.root}/proc", f"server-{short}", heap=args.heap,
+                                  extra_jvm=CONCURRENCY_SERVER_JVM),
             f"{host.root}/proc/server-{short}.log", f"{host.root}/proc/server-{short}.pid",
             f"{host.root}/proc/server-{short}.fifo", root / "logs" / f"server-{short}.log")
         register(server)

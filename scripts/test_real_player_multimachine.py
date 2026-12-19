@@ -2125,12 +2125,13 @@ def capture_fault_authority(host, java, sidecar_address, player_uuid):
 
 
 def server_script(java, paperclip, server_directory, process_directory, name, heap="2g",
-                  processors=4):
+                  processors=4, extra_jvm=()):
     fifo = f"{process_directory}/{name}.fifo"
     log = f"{process_directory}/{name}.log"
     pid = f"{process_directory}/{name}.pid"
     java_argv = shlex.join([java, "-Xms256m", f"-Xmx{heap}",
                             f"-XX:ActiveProcessorCount={processors}",
+                            *extra_jvm,
                             "-jar", paperclip, "--nogui"])
     inner = "\n".join((f"echo $$ > {shlex.quote(pid)}",
                        f"( while :; do sleep 30; done ) 3>{shlex.quote(fifo)} &",
