@@ -17,6 +17,7 @@ REGION = "100,100"
 REGION_FILE = "r.25.25.mca"
 COMMITTED = re.compile(r"LOOM_WORLDSTORE_ONLINE_COMMITTED\s+(.*)")
 RESTORED = re.compile(r"LOOM_WORLDSTORE_ONLINE_RESTORED\s+(.*)")
+REGION_RESTORED = re.compile(r"LOOM_WORLDSTORE_ONLINE_RESTORED world=minecraft:overworld region=" + re.escape(REGION) + r" (.*)")
 READY = re.compile(r"LOOM_WORLDSTORE_ONLINE_READY\s+(.*)")
 
 
@@ -101,6 +102,21 @@ def wait_for_commit_types(child, types, seconds, offset):
         raise RuntimeError(f"missing online WorldStore commits: {sorted(missing)}")
 
 
+
+def wait_for_commit(child, seconds, offset, **criteria):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        for line in child.lines(max(0.1, deadline - time.monotonic()), offset):
+            match = COMMITTED.search(line)
+            if not match:
+                continue
+            fields = dict(item.split("=", 1) for item in match.group(1).split() if "=" in item)
+            if all(fields.get(key) == value for key, value in criteria.items()):
+                return fields
+        offset = child.log.stat().st_size
+    raise RuntimeError(f"timed out waiting for commit {criteria} in {child.log.name}")
+
+
 def run(args, root, children):
     go = shutil.which("go")
     if not go:
@@ -152,6 +168,9 @@ def run(args, root, children):
         server = launch(command, "minecraft-first.log", cwd=directory, console=True)
         server.wait_line(re.compile(r"Done \("), 300)
         ready = server.wait_line(READY, 60)
+        ready_fields = dict(item.split("=", 1) for item in ready.group(1).split() if "=" in item)
+        if int(ready_fields.get("targets", "0")) != 27:
+            raise RuntimeError(f"expected 3 dimensions x 9 footprint targets, got: {ready.group(0)}")
         print(f"READY {ready.group(1)}", flush=True)
 
         before = server.log.stat().st_size
@@ -178,9 +197,9 @@ def run(args, root, children):
         reused = launch(command, "minecraft-reuse.log", cwd=directory, console=True)
         reused.wait_line(re.compile(r"Done \("), 300)
         reused.wait_line(READY, 60)
-        restored = reused.wait_line(RESTORED, 120)
+        restored = reused.wait_line(REGION_RESTORED, 120)
         fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
-        if fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION or int(fields.get("rewritten", "-1")) != 0 or int(fields.get("heads", "0")) < 2:
+        if int(fields.get("rewritten", "-1")) != 0 or int(fields.get("heads", "0")) < 2:
             raise RuntimeError(f"unexpected local-reuse record: {restored.group(0)}")
         print(f"reused {fields}", flush=True)
         reused.command("forceload add 12800 12800")
@@ -199,10 +218,9 @@ def run(args, root, children):
         second = launch(command, "minecraft-second.log", cwd=directory, console=True)
         second.wait_line(re.compile(r"Done \("), 300)
         second.wait_line(READY, 60)
-        restored = second.wait_line(RESTORED, 120)
+        restored = second.wait_line(REGION_RESTORED, 120)
         fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
-        if (fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION
-                or int(fields.get("rewritten", "0")) != int(fields.get("heads", "-1")) or int(fields.get("heads", "0")) < 2):
+        if (int(fields.get("rewritten", "0")) != int(fields.get("heads", "-1")) or int(fields.get("heads", "0")) < 2):
             raise RuntimeError(f"unexpected startup restore record: {restored.group(0)}")
         recreated = list((directory / "world").rglob(REGION_FILE))
         if len(recreated) < 2 or not any("poi" in path.parts for path in recreated):
@@ -212,9 +230,36 @@ def run(args, root, children):
         time.sleep(1)
         second.command("execute in minecraft:overworld if block 12800 100 12800 stone run say ONLINE_RESTORE_STONE_OK")
         second.wait_line(re.compile(r"ONLINE_RESTORE_STONE_OK"), 60)
-        second.command("stop")
-        if second.process.wait(timeout=60) != 0:
-            raise RuntimeError("second Minecraft server did not stop cleanly")
+
+        # Commit one more block, then SIGKILL before a graceful save. The journal must survive.
+        crash_offset = second.log.stat().st_size
+        second.command("setblock 12806 100 12806 diamond_block")
+        time.sleep(0.5)
+        second.command("save-all flush")
+        crash_commit = wait_for_commit(second, 60, crash_offset, region=REGION, chunk="800,800", type="CHUNK_DATA")
+        print(f"crash-window committed {crash_commit}", flush=True)
+        second.process.kill()
+        second.process.wait(timeout=30)
+        for pattern in ("chunk_tickets.dat", "chunks.dat"):
+            for ticket_file in (directory / "world").rglob(pattern):
+                ticket_file.unlink()
+
+        crashed = launch(command, "minecraft-crash.log", cwd=directory, console=True)
+        crashed.wait_line(re.compile(r"Done \("), 300)
+        crashed.wait_line(READY, 60)
+        restored = crashed.wait_line(REGION_RESTORED, 120)
+        fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
+        if int(fields.get("heads", "0")) < 2:
+            raise RuntimeError(f"unexpected crash restart record: {restored.group(0)}")
+        print(f"crash-restored {fields}", flush=True)
+        crashed.command("forceload add 12800 12800")
+        time.sleep(1)
+        crashed.command("execute in minecraft:overworld if block 12806 100 12806 diamond_block run say ONLINE_CRASH_DIAMOND_OK")
+        crashed.wait_line(re.compile(r"ONLINE_CRASH_DIAMOND_OK"), 60)
+        crashed.command("forceload remove 12800 12800")
+        crashed.command("stop")
+        if crashed.process.wait(timeout=60) != 0:
+            raise RuntimeError("crash-restart Minecraft server did not stop cleanly")
 
 
 def main():
@@ -239,7 +284,7 @@ def main():
     if any(child.process.poll() is None for child in children):
         raise RuntimeError("a disposable process was not reaped")
     shutil.rmtree(root)
-    print("PASS: online WorldStore wrote ordinary chunk and POI payloads, reused matching local files, and restored removed files on restart")
+    print("PASS: online WorldStore wrote ordinary chunk and POI payloads, reused matching local files, restored removed files, and recovered a committed diamond block after SIGKILL")
 
 
 if __name__ == "__main__":
