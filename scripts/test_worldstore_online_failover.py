@@ -70,7 +70,7 @@ def run(args, root, children):
         sidecar_a = sidecar("node-a")
         sidecar_b = sidecar("node-b")
 
-        def make_server(worker, grpc_address, log_name, directory_name=None):
+        def make_server(worker, grpc_address, log_name, directory_name=None, restore_timeout_ms=60000):
             directory = root / (directory_name or worker)
             directory.mkdir(exist_ok=True)
             (directory / "eula.txt").write_text("eula=true\n")
@@ -80,7 +80,8 @@ def run(args, root, children):
             (directory / "shreddedpaper.yml").write_text(
                 f"loom:\n  enabled: true\n  world-store-enabled: true\n  owned-regions:\n    - '{REGION}'\n"
                 f"  node-id: '{worker}'\n  sidecar-address: '{grpc_address}'\n"
-                f"  lease-duration-millis: {LEASE_SECONDS * 1000}\n  rpc-timeout-millis: 5000\n")
+                f"  lease-duration-millis: {LEASE_SECONDS * 1000}\n  rpc-timeout-millis: 5000\n"
+                f"  world-store-auto-restore-timeout-millis: {restore_timeout_ms}\n")
             if args.vanilla_jar:
                 cache = directory / "cache"
                 cache.mkdir(exist_ok=True)
@@ -103,11 +104,7 @@ def run(args, root, children):
         a.process.kill()
         a.process.wait(timeout=30)
 
-        # Let the killed node's lease expire before the standby starts.
-        wait_until = time.monotonic() + LEASE_SECONDS + 6
-        while time.monotonic() < wait_until:
-            time.sleep(1)
-
+        # Start node-b immediately: startup must wait within its recovery budget for node-a's lease to expire.
         b = make_server("node-b", sidecar_b, "node-b-restore.log")
         b.wait_line(re.compile(r"Done \("), 300)
         b.wait_line(ONLINE.READY, 60)
@@ -122,7 +119,7 @@ def run(args, root, children):
         b.wait_line(re.compile(r"ONLINE_FAILOVER_STONE_OK"), 60)
 
         # The old owner must not start while the new owner holds the lease.
-        stale = make_server("node-a", sidecar_a, "node-a-stale.log", "node-a-stale")
+        stale = make_server("node-a", sidecar_a, "node-a-stale.log", "node-a-stale", restore_timeout_ms=10000)
         stale.process.wait(timeout=60)
         stale_text = stale.log.read_text(errors="replace")
         if "LOOM_WORLDSTORE_ONLINE_READY" in stale_text:
