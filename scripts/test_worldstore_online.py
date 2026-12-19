@@ -187,6 +187,10 @@ def run(args, root, children):
         server.command("stop")
         if server.process.wait(timeout=60) != 0:
             raise RuntimeError("first Minecraft server did not stop cleanly")
+        first_log = server.log.read_text(errors="replace")
+        if not re.search(r"LOOM_WORLDSTORE_ONLINE_COMMITTED .*\btype=ENTITY_DATA\b", first_log):
+            raise RuntimeError("first graceful shutdown did not commit any ENTITY_DATA payload")
+        print("first shutdown committed ENTITY_DATA", flush=True)
 
         local = list((directory / "world").rglob(REGION_FILE))
         if not local:
@@ -301,7 +305,7 @@ def main():
     if any(child.process.poll() is None for child in children):
         raise RuntimeError("a disposable process was not reaped")
     shutil.rmtree(root)
-    print("PASS: online WorldStore wrote/restored chunk and POI payloads, recovered a SIGKILL, and surfaced an unconfirmed save-all flush")
+    print("PASS: online WorldStore wrote/restored chunk, entity and POI payloads, recovered a SIGKILL, and surfaced an unconfirmed save-all flush")
 
 
 if __name__ == "__main__":
