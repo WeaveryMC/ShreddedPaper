@@ -367,23 +367,25 @@ def configure_test_server(directory):
 CONCURRENCY_SERVER_JVM = ("-Ddisable.watchdog=true",)
 
 
-def use_tmpfs_world(host, stack):
-    """Test-only: put node-b's world on tmpfs to avoid unrelated NAS IO stalls."""
+def use_tmpfs_server(host, stack):
+    """Test-only: put node-b's server directory on tmpfs to avoid NAS IO stalls."""
     script = ("umask 077\n"
-              f"d=$(mktemp -d /dev/shm/{RUNNER.ONE_TIME_PREFIX}-world.XXXXXX) || exit 7\n"
+              f"d=$(mktemp -d /dev/shm/{RUNNER.ONE_TIME_PREFIX}-server.XXXXXX) || exit 7\n"
               "printf '%s' \"$d\"\n")
-    world = host.text(script, timeout=RUNNER.SSH_QUICK_TIMEOUT).strip()
-    require(world.startswith(f"/dev/shm/{RUNNER.ONE_TIME_PREFIX}-world."),
-            f"{host.label}: unexpected tmpfs world path {world!r}")
+    directory = host.text(script, timeout=RUNNER.SSH_QUICK_TIMEOUT).strip()
+    require(directory.startswith(f"/dev/shm/{RUNNER.ONE_TIME_PREFIX}-server."),
+            f"{host.label}: unexpected tmpfs server path {directory!r}")
     server = host.root + "/server"
-    host.run(f"mkdir -p {shlex.quote(server)} && ln -s {shlex.quote(world)} {shlex.quote(server + '/world')}",
+    status = host.run(f"test -e {shlex.quote(server)}", timeout=RUNNER.SSH_QUICK_TIMEOUT, check=False)
+    require(status.returncode == 1, f"{host.label}: server directory already exists")
+    host.run(f"ln -s {shlex.quote(directory)} {shlex.quote(server)}",
              timeout=RUNNER.SSH_QUICK_TIMEOUT)
     def cleanup():
-        host.run(f"rm -rf {shlex.quote(world)}", timeout=RUNNER.SSH_COMMAND_TIMEOUT, check=False)
-        status = host.run(f"test -e {shlex.quote(world)}", timeout=RUNNER.SSH_QUICK_TIMEOUT, check=False)
-        require(status.returncode == 1, f"{host.label}: tmpfs world still exists: {world}")
+        host.run(f"rm -rf {shlex.quote(directory)}", timeout=RUNNER.SSH_COMMAND_TIMEOUT, check=False)
+        status = host.run(f"test -e {shlex.quote(directory)}", timeout=RUNNER.SSH_QUICK_TIMEOUT, check=False)
+        require(status.returncode == 1, f"{host.label}: tmpfs server still exists: {directory}")
     stack.callback(cleanup)
-    print(f"{host.label}: world on tmpfs {world}", flush=True)
+    print(f"{host.label}: server directory on tmpfs {directory}", flush=True)
 
 
 def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
@@ -401,7 +403,7 @@ def concurrency_gameplay(args, root, stack, gradle, children, clients, forwards,
         plan["cycle_evidence"] = []
         plan["play_time_history"] = []
 
-    use_tmpfs_world(node_b, stack)
+    use_tmpfs_server(node_b, stack)
 
     fault_package = RUNNER.package_fault_proxy(args, root, staging / "fault-proxy")
     node_a.push_tree(fault_package, f"{node_a.root}/fault-proxy")
