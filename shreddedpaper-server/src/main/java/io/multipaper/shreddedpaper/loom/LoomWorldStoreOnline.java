@@ -154,7 +154,7 @@ public final class LoomWorldStoreOnline {
     private static void restoreRegion(ServerLevel level, RegionId id, ShreddedPaperConfiguration.Loom config,
                                       long deadlineNanos) {
         RegionPos region = new RegionPos(id.x(), id.z());
-        requireUnloaded(level, region);
+        boolean loaded = hasLoadedChunks(level, region);
         Duration rpcTimeout = Duration.ofMillis(config.rpcTimeoutMillis);
         try (RegionControlClient control = new RegionControlClient(config.sidecarAddress, config.nodeId,
                 Duration.ofMillis(config.leaseDurationMillis), rpcTimeout);
@@ -216,6 +216,10 @@ public final class LoomWorldStoreOnline {
                 }
             }
             if (!pending.isEmpty()) {
+                if (loaded) {
+                    throw new IllegalStateException("online WorldStore startup cannot rewrite a loaded Region "
+                            + id.x() + "," + id.z() + "; unload it or make the local files match the journal");
+                }
                 if (!RESTORING.compareAndSet(false, true)) {
                     throw new IllegalStateException("another online WorldStore restore is active");
                 }
@@ -288,22 +292,21 @@ public final class LoomWorldStoreOnline {
         }
     }
 
-    private static void requireUnloaded(ServerLevel level, RegionPos region) {
+    private static boolean hasLoadedChunks(ServerLevel level, RegionPos region) {
         ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                 if (level.getChunkSource().getChunkAtIfCachedImmediately(x, z) != null) {
-                    throw new IllegalStateException("online WorldStore startup requires unloaded Region chunk " + x + "," + z
-                            + "; owned-regions must not include the spawn or preloaded Regions in this slice");
+                    return true;
                 }
                 NewChunkHolder holder = manager.getChunkHolder(x, z);
                 if (holder != null && (holder.getCurrentChunk() != null || holder.getEntityChunk() != null
                         || holder.getPoiChunk() != null)) {
-                    throw new IllegalStateException("online WorldStore startup requires unloaded Region chunk " + x + "," + z
-                            + "; owned-regions must not include the spawn or preloaded Regions in this slice");
+                    return true;
                 }
             }
         }
+        return false;
     }
 
     private static boolean localRegionHasData(ServerLevel level, RegionPos region) {
