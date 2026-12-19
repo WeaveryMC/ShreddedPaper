@@ -59,7 +59,8 @@ public final class LoomRegionRuntime implements AutoCloseable {
         RegionControlClient client = new RegionControlClient(config.sidecarAddress, config.nodeId,
                 Duration.ofMillis(config.leaseDurationMillis), Duration.ofMillis(config.rpcTimeoutMillis));
         LeaseTable leases = new LeaseTable(config.nodeId, Duration.ofMillis(config.tickSafetyMarginMillis));
-        LeaseCoordinator coordinator = new LeaseCoordinator(client, leases, Duration.ofMillis(config.renewalIntervalMillis));
+        LeaseCoordinator coordinator = new LeaseCoordinator(client, leases,
+                Duration.ofMillis(config.renewalIntervalMillis), Duration.ofMillis(config.renewalMarginMillis));
         instance = new LoomRegionRuntime(leases, coordinator, new TickLeaseGate(coordinator, leases,
                 Duration.ofMillis(config.acquisitionTimeoutMillis), LOGGER::warn), client, config.nodeId, ownership);
         LOGGER.warn("Loom Region tick guard is enabled for node {} using a local sidecar. "

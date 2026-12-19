@@ -110,6 +110,7 @@ TRANSFER_YAW = 90.0
 TRANSFER_PITCH = 0.0
 FIRST_TARGET = (12808, 101, 12804)
 SECOND_TARGET = (13320, 101, 12804)
+RECOVERY_RECONNECT_POS = (SECOND_TARGET[0] - 0.5, TARGET_SPAWN[1], SECOND_TARGET[2] - 0.5)
 FIRST_CHUNK = (800, 800)
 SECOND_CHUNK = (832, 800)
 EXPECTED_SESSION_EPOCH = 2
@@ -168,6 +169,8 @@ CLIENT_READY_TOKEN = "LOOM_REAL_PLAYER READY"
 CLIENT_PLACED_TOKEN = "LOOM_REAL_PLAYER PLACED"
 TRANSFER_REQUEST_TOKEN = "LOOM_REAL_PLAYER TRANSFER_REQUEST"
 TRANSFER_CONNECT_TOKEN = "LOOM_REAL_PLAYER TRANSFER_CONNECT"
+TRANSFER_HOLD_TOKEN = "LOOM_REAL_PLAYER TRANSFER_HOLD"
+LOGIN_CONNECT_TOKEN = "LOOM_REAL_PLAYER LOGIN_CONNECT"
 RECONNECTED_TOKEN = "LOOM_REAL_PLAYER RECONNECTED"
 TRANSFERRED_READY_TOKEN = "LOOM_REAL_PLAYER TRANSFERRED_READY"
 TRANSFERRED_PLACED_TOKEN = "LOOM_REAL_PLAYER TRANSFERRED_PLACED"
@@ -483,6 +486,41 @@ def parse_client_event(side, line):
     return None
 
 
+def parse_recovery_client_event(side, line):
+    """Parse the additional events used only by the crash/restart acceptance path."""
+    if TRANSFER_HOLD_TOKEN in line:
+        fields = parse_fields(line)
+        require_fields(fields, ("name", "uuid", "session", "host", "port"), TRANSFER_HOLD_TOKEN)
+        require(require_int(fields["session"], "TRANSFER_HOLD session") == 1,
+                "TRANSFER_HOLD must precede the first target connection")
+        canonical_uuid(fields["uuid"], "TRANSFER_HOLD uuid")
+        return event("transfer_hold", side, fields, line)
+    if LOGIN_CONNECT_TOKEN in line:
+        fields = parse_fields(line)
+        require_fields(fields, ("name", "uuid", "session", "host", "port", "intent"), LOGIN_CONNECT_TOKEN)
+        require(require_int(fields["session"], "LOGIN_CONNECT session") in (2, 3),
+                "LOGIN_CONNECT must be the recovery or post-JoinComplete session")
+        require(fields["intent"] == "login", "recovery connection must use ordinary LOGIN")
+        canonical_uuid(fields["uuid"], "LOGIN_CONNECT uuid")
+        return event("login_connect", side, fields, line)
+    if RECONNECTED_TOKEN in line:
+        fields = parse_fields(line)
+        require_fields(fields, ("name", "uuid", "session"), RECONNECTED_TOKEN)
+        require(require_int(fields["session"], "RECONNECTED session") in (2, 3),
+                "recovery RECONNECTED session must be 2 or 3")
+        return event("client_reconnected", side, fields, line)
+    if TRANSFERRED_READY_TOKEN in line:
+        fields = parse_fields(line)
+        require_fields(fields, ("name", "uuid", "session", "x", "y", "z"), TRANSFERRED_READY_TOKEN)
+        require(require_int(fields["session"], "TRANSFERRED_READY session") in (2, 3),
+                "recovery TRANSFERRED_READY session must be 2 or 3")
+        canonical_uuid(fields["uuid"], "TRANSFERRED_READY uuid")
+        for axis in ("x", "y", "z"):
+            require_float(fields[axis], f"TRANSFERRED_READY {axis}")
+        return event("transferred_ready", side, fields, line)
+    return parse_client_event(side, line)
+
+
 def parse_audit_event(line):
     if AUDIT_OK_TOKEN in line:
         fields = parse_fields(line)
@@ -786,6 +824,130 @@ def validate_migration_events(events, expectation):
     }
 
 
+def validate_recovery_events(events, expectation):
+    """Validate the target-JVM crash/recovery timeline without weakening normal rules."""
+    expected = (
+        "client_ready", "client_placed", "migration_sealed", "migration_target_ready",
+        "migration_committed", "migration_transfer_sent", "transfer_request", "transfer_hold",
+        "migration_source_released", "a_player_left", "migration_target_ready", "login_connect",
+        "migration_admitted", "recovery_admitted", "b_player_joined", "client_reconnected",
+        "transferred_ready", "transferred_placed", "login_connect", "client_reconnected",
+        "transferred_ready", "client_disconnected", "b_player_left",
+    )
+    ordered = list(events)
+    require(len(ordered) == len(expected),
+            f"recovery timeline has {len(ordered)} events, expected {len(expected)}")
+    for index, (record, kind) in enumerate(zip(ordered, expected)):
+        require(isinstance(record, Event) and record.kind == kind,
+                f"recovery timeline position {index} is {getattr(record, 'kind', None)!r}, expected {kind}")
+    by_kind = {}
+    for record in ordered:
+        by_kind.setdefault(record.kind, []).append(record)
+
+    sealed = by_kind["migration_sealed"][0]
+    player_uuid = canonical_uuid(sealed.fields["player"], "recovery SEALED player")
+    require(player_uuid == expectation.player_uuid, "recovery player identity changed")
+    require(sealed.fields.get("target") == expectation.target_node, "recovery target changed")
+    epoch = require_int(sealed.fields["epoch"], "recovery SEALED epoch")
+    require(epoch == expectation.epoch, "recovery session epoch changed")
+    transfer_id = require_transfer_id(sealed.fields["transferId"], "recovery SEALED transferId")
+    checksum = require_checksum(sealed.fields["checksum"], "recovery SEALED checksum")
+
+    for record in ordered:
+        if record.kind in ("migration_target_ready", "migration_committed", "migration_transfer_sent",
+                           "migration_admitted", "migration_source_released", "recovery_admitted"):
+            require(record.fields.get("transferId") == transfer_id,
+                    f"{record.kind} changed the recovery transferId")
+            if "epoch" in record.fields:
+                require(require_int(record.fields["epoch"], record.kind + " epoch") == epoch,
+                        f"{record.kind} changed the recovery epoch")
+            if "checksum" in record.fields:
+                require(record.fields["checksum"] == checksum,
+                        f"{record.kind} changed the immutable snapshot checksum")
+        if record.kind in ("migration_sealed", "migration_target_ready", "migration_committed",
+                           "migration_transfer_sent", "migration_admitted", "migration_source_released",
+                           "recovery_admitted"):
+            require(canonical_uuid(record.fields["player"], record.kind + " player") == player_uuid,
+                    f"{record.kind} player identity changed")
+
+    for record in by_kind["login_connect"]:
+        require(record.fields.get("intent") == "login", "recovery used TRANSFER intent instead of LOGIN")
+        require(record.fields.get("host") == expectation.target_host,
+                "recovery LOGIN used a different host")
+        require(require_int(record.fields["port"], "LOGIN_CONNECT port") == expectation.target_port,
+                "recovery LOGIN used a different destination port")
+    for record, session in zip(by_kind["login_connect"], (2, 3)):
+        require(require_int(record.fields["session"], "LOGIN_CONNECT session") == session,
+                f"LOGIN_CONNECT session must be {session}")
+    for record, session in zip(by_kind["client_reconnected"], (2, 3)):
+        require(require_int(record.fields["session"], "RECONNECTED session") == session,
+                f"RECONNECTED session must be {session}")
+    for record, session in zip(by_kind["transferred_ready"], (2, 3)):
+        require(require_int(record.fields["session"], "TRANSFERRED_READY session") == session,
+                f"TRANSFERRED_READY session must be {session}")
+        expected_position = expectation.target_pos if session == 2 else RECOVERY_RECONNECT_POS
+        for axis, expected_value in zip(("x", "y", "z"), expected_position):
+            require_close(require_float(record.fields[axis], "TRANSFERRED_READY " + axis),
+                          float(expected_value), "TRANSFERRED_READY " + axis)
+
+    hold = by_kind["transfer_hold"][0]
+    require(require_int(hold.fields["session"], "TRANSFER_HOLD session") == 1,
+            "TRANSFER_HOLD did not happen before the first target connection")
+    require(hold.fields.get("host") == expectation.target_host,
+            "TRANSFER_HOLD host changed")
+    require(require_int(hold.fields["port"], "TRANSFER_HOLD port") == expectation.target_port,
+            "TRANSFER_HOLD port changed")
+    request = by_kind["transfer_request"][0]
+    require(require_int(request.fields["session"], "TRANSFER_REQUEST session") == 1,
+            "TRANSFER_REQUEST did not come from session 1")
+    require(request.fields.get("host") == expectation.target_host,
+            "TRANSFER_REQUEST host changed")
+    require(require_int(request.fields["port"], "TRANSFER_REQUEST port") == expectation.target_port,
+            "TRANSFER_REQUEST port changed")
+    require(by_kind["migration_admitted"][0].fields.get("transferred", "").lower() == "true",
+            "recovery admission did not report transferred=true")
+    recovery = by_kind["recovery_admitted"][0]
+    require(recovery.fields.get("resumed") == "true", "recovery record did not resume the snapshot")
+    placed = by_kind["client_placed"][0]
+    for axis, expected_value in zip(("x", "y", "z"), expectation.first_target):
+        require_close(require_float(placed.fields[axis], "client_placed " + axis),
+                      float(expected_value), "client_placed " + axis)
+    placed_after = by_kind["transferred_placed"][0]
+    for axis, expected_value in zip(("x", "y", "z"), expectation.second_target):
+        require_close(require_float(placed_after.fields[axis], "transferred_placed " + axis),
+                      float(expected_value), "transferred_placed " + axis)
+    require(placed_after.fields.get("session") == "2",
+            "second gold block was not placed by the recovered session")
+    require(require_int(by_kind["client_disconnected"][0].fields.get("session", "1"),
+                        "recovery DISCONNECTED session") == 3,
+            "final ordinary disconnect must come from session 3")
+    for kind in ("client_ready", "client_placed", "transferred_placed"):
+        require(by_kind[kind][0].fields.get("name") == expectation.player_name,
+                f"{kind} player name changed")
+    for kind in ("b_player_joined", "b_player_left", "a_player_left"):
+        require(by_kind[kind][0].fields.get("name") == expectation.player_name,
+                f"{kind} player name changed")
+    for kind in ("client_ready", "transfer_request", "transfer_hold", "login_connect",
+                 "client_reconnected", "transferred_ready", "transferred_placed",
+                 "client_disconnected"):
+        for record in by_kind[kind]:
+            require(canonical_uuid(record.fields["uuid"], kind + " uuid") == player_uuid,
+                    f"{kind} UUID changed")
+    return {
+        "validated": True,
+        "recovery": True,
+        "player": player_uuid,
+        "transfer_id": transfer_id,
+        "checksum": checksum,
+        "epoch": epoch,
+        "source_node": expectation.source_node,
+        "target_node": expectation.target_node,
+        "target_host": expectation.target_host,
+        "target_port": expectation.target_port,
+        "timeline": [record.kind for record in ordered],
+    }
+
+
 def validate_stats(play_time_source, play_time_target_online, play_time_target_after_stop):
     """Reject a fresh-player reset and require target-side stats to keep growing."""
     values = (("source online play_time", play_time_source),
@@ -930,7 +1092,7 @@ def server_command(args):
             "-jar", str(args.paperclip), "--nogui"]
 
 
-def client_command(gradle, port):
+def client_command(gradle, port, recovery=False):
     arguments = (
         f"127.0.0.1 {port} {PLAYER_NAME} "
         f"{SOURCE_SPAWN[0]:.1f} {SOURCE_SPAWN[1]:.0f} {SOURCE_SPAWN[2]:.1f} "
@@ -938,6 +1100,8 @@ def client_command(gradle, port):
         f"--place-after-transfer {SECOND_TARGET[0]} {SECOND_TARGET[1]} {SECOND_TARGET[2]} "
         f"--expect-transfer-pos {TARGET_SPAWN[0]:.1f} {TARGET_SPAWN[1]:.0f} {TARGET_SPAWN[2]:.1f} "
         f"--transfer-timeout {TRANSFER_TIMEOUT_SECONDS} --require-transfer")
+    if recovery:
+        arguments += " --pause-before-transfer --recovery-login"
     return gradle + [
         ":shreddedpaper-server:realPlayerClient",
         *GAMEPLAY.gradle_disposable_flags(gradle),
@@ -989,13 +1153,14 @@ def wait_event(child, side, parser, expected_kind, seconds, offset, events):
         f"{GAMEPLAY.tail(GAMEPLAY.read_log_since(child, offset))}")
 
 
-def wait_client_event(client, needle, expected_kind, seconds, events):
+def wait_client_event(client, needle, expected_kind, seconds, events, parser=None):
+    parser = parse_client_event if parser is None else parser
     try:
         line = client.wait_for_text(needle, seconds)
     except RuntimeError as exception:
         raise MigrationError(
             f"{client.name}: failed while waiting for {needle}: {exception}") from exception
-    record = parse_client_event("C", line)
+    record = parser("C", line)
     if record is None or record.kind != expected_kind:
         raise MigrationError(
             f"{client.name}: {needle!r} produced unexpected record "
@@ -1043,6 +1208,16 @@ def collect_client_log_events(path):
     text = Path(path).read_text(errors="replace")
     for line in text.splitlines():
         record = parse_client_event("C", line)
+        if record is not None:
+            events.append(record)
+    return events
+
+
+def collect_recovery_client_log_events(path):
+    events = []
+    text = Path(path).read_text(errors="replace")
+    for line in text.splitlines():
+        record = parse_recovery_client_event("C", line)
         if record is not None:
             events.append(record)
     return events
