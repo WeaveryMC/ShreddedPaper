@@ -43,8 +43,11 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean worldStoreProbeEnabled = false;
         @Comment("""
                 Online shared WorldStore for ordinary chunk, entity and POI saves. Requires Loom
-                enabled, a non-empty owned-regions allowlist and a reachable sidecar. Player data,
-                level metadata, plugin state and automatic ownership handoff are not covered yet.
+                enabled, a non-empty owned-regions allowlist and a reachable sidecar. Existing
+                worlds fail closed unless local Region data matches the journal; owned Regions
+                must be unloaded at startup (do not include spawn/preloaded Regions in this slice).
+                Player data, level metadata, plugin state and automatic ownership handoff are not
+                covered yet. Do not combine with the probe auto-save/auto-restore settings.
                 """)
         public boolean worldStoreEnabled = false;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")

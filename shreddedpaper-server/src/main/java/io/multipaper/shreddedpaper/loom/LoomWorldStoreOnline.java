@@ -116,6 +116,14 @@ public final class LoomWorldStoreOnline {
         if (config.worldStoreAutoRestoreTimeoutMillis <= 0) {
             throw new IllegalArgumentException("online WorldStore startup budget must be positive");
         }
+        if (config.worldStoreAutoSaveIntervalMillis != 0
+                || config.worldStoreAutoSaveRegions != null && !config.worldStoreAutoSaveRegions.isEmpty()
+                || config.worldStoreAutoRestoreRegions != null && !config.worldStoreAutoRestoreRegions.isEmpty()) {
+            throw new IllegalArgumentException("online WorldStore does not use the probe auto-save/auto-restore settings");
+        }
+        if (config.rpcTimeoutMillis <= 0 || config.leaseDurationMillis <= 0) {
+            throw new IllegalArgumentException("online WorldStore requires positive RPC and lease durations");
+        }
         Set<RegionPos> centers = LoomWorldStoreAutoSave.parseRegions(config.ownedRegions, "loom.owned-regions");
         if (centers.isEmpty()) {
             throw new IllegalArgumentException("online WorldStore requires at least one owned Region");
@@ -158,9 +166,13 @@ public final class LoomWorldStoreOnline {
             }
             List<PendingRestore> pending = new ArrayList<>();
             String world = WorldUtil.getWorldName(level);
+            int checked = 0;
             for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
                 for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                     for (WorldStoreClient.ChunkType type : WorldStoreClient.ChunkType.values()) {
+                        if ((checked++ & 15) == 0) {
+                            renewLease(control, id, epoch, config);
+                        }
                         ChunkKey key = new ChunkKey(world, x, z, type);
                         Long sequence = storedHeads.get(key);
                         MoonriseRegionFileIO.RegionFileType fileType = fileType(type);
@@ -217,17 +229,28 @@ public final class LoomWorldStoreOnline {
         }
     }
 
+    private static void renewLease(RegionControlClient control, RegionId id, long epoch,
+                                   ShreddedPaperConfiguration.Loom config) {
+        Lease renewed = control.renew(id, epoch);
+        if (renewed.epoch() != epoch || !renewed.owner().equals(config.nodeId)
+                || renewed.state() != Lease.State.LEADER || !renewed.expiresAt().isAfter(Instant.now())) {
+            throw new IllegalStateException("online WorldStore startup lost its Region lease");
+        }
+    }
+
     private static void requireUnloaded(ServerLevel level, RegionPos region) {
         ChunkHolderManager manager = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
         for (int x = region.getLowerChunkX(); x <= region.getUpperChunkX(); x++) {
             for (int z = region.getLowerChunkZ(); z <= region.getUpperChunkZ(); z++) {
                 if (level.getChunkSource().getChunkAtIfCachedImmediately(x, z) != null) {
-                    throw new IllegalStateException("online WorldStore startup requires unloaded Region chunk " + x + "," + z);
+                    throw new IllegalStateException("online WorldStore startup requires unloaded Region chunk " + x + "," + z
+                            + "; owned-regions must not include the spawn or preloaded Regions in this slice");
                 }
                 NewChunkHolder holder = manager.getChunkHolder(x, z);
                 if (holder != null && (holder.getCurrentChunk() != null || holder.getEntityChunk() != null
                         || holder.getPoiChunk() != null)) {
-                    throw new IllegalStateException("online WorldStore startup requires unloaded Region chunk " + x + "," + z);
+                    throw new IllegalStateException("online WorldStore startup requires unloaded Region chunk " + x + "," + z
+                            + "; owned-regions must not include the spawn or preloaded Regions in this slice");
                 }
             }
         }
@@ -266,18 +289,16 @@ public final class LoomWorldStoreOnline {
             return;
         }
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
-        if (!configuredCenters.contains(region)) {
-            if (epoch > 0L) {
-                // A 3x3 tick footprint can carry a write into a neighboring Region. Failing closed
-                // here is safer than writing that Region only to local Anvil; operators must list
-                // every footprint Region in loom.owned-regions until whole-footprint handoff exists.
-                throw new IOException("online WorldStore does not cover fenced Region " + region.x + "," + region.z);
+        if (epoch <= 0L) {
+            if (configuredCenters.contains(region)) {
+                throw new IOException("online WorldStore write requires an active Region lease epoch");
             }
             return;
         }
-        if (epoch <= 0L) {
-            throw new IOException("online WorldStore write requires an active Region lease epoch");
-        }
+        // A 3x3 tick footprint can carry writes into neighboring Regions that are not listed
+        // in owned-regions. Commit every fenced write; startup restore currently restores listed
+        // centers only, so such neighbors rely on their local files plus journal conflict recovery
+        // until whole-footprint restore/handoff lands.
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         String world = WorldUtil.getWorldName(level);
         WorldStoreClient.ChunkType type = chunkType(fileType);
@@ -286,7 +307,7 @@ public final class LoomWorldStoreOnline {
         ChunkKey key = new ChunkKey(world, chunkX, chunkZ, type);
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
-            for (int attempt = 0; attempt < 8; attempt++) {
+            for (int attempt = 0; attempt < 4; attempt++) {
                 UUID operationId = UUID.randomUUID();
                 try (WorldStoreClient client = new WorldStoreClient(config.sidecarAddress, config.nodeId,
                         Duration.ofMillis(config.rpcTimeoutMillis))) {
@@ -301,7 +322,7 @@ public final class LoomWorldStoreOnline {
                     return;
                 } catch (StatusRuntimeException exception) {
                     Status.Code code = exception.getStatus().getCode();
-                    if (code == Status.Code.ABORTED || code == Status.Code.FAILED_PRECONDITION) {
+                    if (code == Status.Code.ABORTED) {
                         try (WorldStoreClient reader = new WorldStoreClient(config.sidecarAddress, config.nodeId,
                                 Duration.ofMillis(config.rpcTimeoutMillis))) {
                             WorldStoreClient.StoredChunk stored = reader.readChunk(regionId, chunkX, chunkZ, type, epoch);

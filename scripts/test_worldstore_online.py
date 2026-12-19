@@ -180,10 +180,11 @@ def run(args, root, children):
         reused.wait_line(READY, 60)
         restored = reused.wait_line(RESTORED, 120)
         fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
-        if fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION or int(fields.get("rewritten", "-1")) != 0:
+        if fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION or int(fields.get("rewritten", "-1")) != 0 or int(fields.get("heads", "0")) < 2:
             raise RuntimeError(f"unexpected local-reuse record: {restored.group(0)}")
         print(f"reused {fields}", flush=True)
         reused.command("forceload add 12800 12800")
+        time.sleep(1)
         reused.command("execute in minecraft:overworld if block 12800 100 12800 stone run say ONLINE_REUSE_STONE_OK")
         reused.wait_line(re.compile(r"ONLINE_REUSE_STONE_OK"), 60)
         reused.command("forceload remove 12800 12800")
@@ -200,10 +201,15 @@ def run(args, root, children):
         second.wait_line(READY, 60)
         restored = second.wait_line(RESTORED, 120)
         fields = dict(item.split("=", 1) for item in restored.group(1).split() if "=" in item)
-        if fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION or int(fields.get("rewritten", "0")) <= 0:
+        if (fields.get("world") != "minecraft:overworld" or fields.get("region") != REGION
+                or int(fields.get("rewritten", "0")) != int(fields.get("heads", "-1")) or int(fields.get("heads", "0")) < 2):
             raise RuntimeError(f"unexpected startup restore record: {restored.group(0)}")
-        print(f"restored {fields}", flush=True)
+        recreated = list((directory / "world").rglob(REGION_FILE))
+        if len(recreated) < 2 or not any("poi" in path.parts for path in recreated):
+            raise RuntimeError(f"rewrite did not recreate chunk and POI Region files: {recreated}")
+        print(f"restored {fields}; local files={[str(path.relative_to(directory)) for path in recreated]}", flush=True)
         second.command("forceload add 12800 12800")
+        time.sleep(1)
         second.command("execute in minecraft:overworld if block 12800 100 12800 stone run say ONLINE_RESTORE_STONE_OK")
         second.wait_line(re.compile(r"ONLINE_RESTORE_STONE_OK"), 60)
         second.command("stop")
