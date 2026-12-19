@@ -11,7 +11,8 @@ import sys
 import tempfile
 
 CONTROL_STAGES = {"control-sidecars", "control-lease-probe"}
-FULL_SCOPES = {"migration_acceptance": "real-player-multimachine-migration", "target_jvm_recovery": "real-player-multimachine-target-jvm-recovery", "rpc_fault_window": "real-player-multimachine-rpc-fault-window"}
+FULL_SCOPES = {"migration_acceptance": "real-player-multimachine-migration", "target_jvm_recovery": "real-player-multimachine-target-jvm-recovery", "rpc_fault_window": "real-player-multimachine-rpc-fault-window", "control_process_restart": "real-player-multimachine-control-process-restart"}
+RESTART_KINDS = {"coordinator", "sidecar-b"}
 FAULT_WINDOWS = {
     "mark-before-persistence": ("MarkTransferSent", "before-persistence", "node-a"),
     "mark-after-response-loss": ("MarkTransferSent", "after-response-loss", "node-a"),
@@ -94,6 +95,8 @@ def validate_cleanup(cleanup, stage):
     allowed = {"remote_roots_removed", "process_groups_stopped"}
     if stage == "rpc_fault_window":
         allowed.add("fault_proxy_group_stopped")
+    if stage == "control_process_restart":
+        allowed.update({"restart_original_group_stopped", "restart_replacement_group_stopped"})
     require(isinstance(cleanup, dict) and set(cleanup) == allowed, "cleanup has invalid fields")
     require(all(type(value) is bool for value in cleanup.values()), "cleanup flags must be boolean")
 
@@ -153,6 +156,78 @@ def validate_full(summary, allow_fault=False):
     elif summary["stage"] == "migration_acceptance":
         require("recovery_admitted" not in timeline, "normal migration must not contain recovery evidence")
         require("transfer_connect" in timeline, "normal migration requires TRANSFER intent")
+    elif summary["stage"] == "control_process_restart":
+        require(timeline.count("recovery_admitted") == 1, "control restart needs one recovery record")
+        require(timeline.count("login_connect") == 2, "control restart needs two LOGIN events")
+        require(timeline.count("transferred_ready") == 2, "control restart needs two transferred-ready events")
+        require("transfer_connect" not in timeline, "control restart must not use TRANSFER intent")
+
+def validate_restart(summary):
+    kind = summary.get("restart_kind")
+    require(kind in RESTART_KINDS, f"unknown control restart kind: {kind!r}")
+    process = summary.get("process_restart")
+    require(isinstance(process, dict), "control restart requires process_restart evidence")
+    require(process.get("restart_kind") == kind, "process_restart kind mismatch")
+    for key, wanted in (("actual_process_restart", True), ("synthetic_response_loss", False),
+                        ("target_jvm_restarted", False), ("operator_assisted", True),
+                        ("automatic_source_takeover", False), ("automatic_ha", False)):
+        require(process.get(key) is wanted, f"process_restart.{key} must be {wanted}")
+    require(summary.get("target_jvm_recovery", False) is False,
+            "control restart must not claim target-JVM recovery")
+    root = process.get("disposable_root")
+    require(isinstance(root, str) and "/loom-multimachine." in root,
+            "control restart requires a disposable root")
+    identity = process.get("identity")
+    require(isinstance(identity, str) and 20 <= len(identity) <= 100,
+            "control restart requires a stable identity")
+    if kind == "coordinator":
+        require(isinstance(process.get("listen"), str) and process["listen"], "coordinator restart requires a listen address")
+        if isinstance(summary.get("coordinator_peer"), str):
+            require(identity == summary["coordinator_peer"], "coordinator restart changed its peer identity")
+    else:
+        loopback_address(process.get("grpc"))
+    for key in ("original", "replacement"):
+        record = process.get(key)
+        require(isinstance(record, dict), f"{key} process record is required")
+        require(isinstance(record.get("label"), str) and record["label"], f"{key} label is required")
+        require(type(record.get("pgid")) is int and record["pgid"] > 1, f"{key} PGID is invalid")
+        require(isinstance(record.get("remote_pid"), str) and record["remote_pid"].startswith(root + "/"),
+                f"{key} remote_pid must stay in the disposable root")
+    require(process["original"].get("stopped") is True, "original process must be stopped")
+    require(process["original"]["pgid"] != process["replacement"]["pgid"],
+            "replacement must have a different PGID")
+    startup = process["replacement"].get("startup")
+    require(isinstance(startup, dict), "replacement startup evidence is required")
+    if kind == "coordinator":
+        require(startup.get("node_id") == identity, "restarted coordinator changed identity")
+        require(type(startup.get("control_port")) is int and startup["control_port"] == summary.get("control_port"),
+                "restarted coordinator changed its listen port")
+    else:
+        require(startup.get("node_id") == identity, "restarted sidecar changed identity")
+        require(startup.get("grpc") == process["grpc"], "restarted sidecar changed its gRPC port")
+    attempts = process.get("launch_attempts")
+    maximum = process.get("max_launch_attempts")
+    require(isinstance(attempts, list) and 1 <= len(attempts) <= 10, "invalid launch attempts")
+    require(type(maximum) is int and len(attempts) <= maximum <= 10, "invalid max launch attempts")
+    require(attempts[-1].get("status") == "ready", "last restart attempt must be ready")
+    for attempt in attempts:
+        require(type(attempt.get("pgid")) is int and attempt["pgid"] > 1, "invalid attempt PGID")
+    require(process.get("target_reprepare") == "operator-assisted-idempotent-after-committed-transfer-sent",
+            "control restart must record operator-assisted exact TargetReady")
+    evidence = process.get("authority_evidence")
+    require(isinstance(evidence, dict) and set(evidence) == {"before_restart", "after_restart", "after_active_reconnect"},
+            "restart authority_evidence requires three phases")
+    fields = {"checksum", "epoch", "node", "owner", "player", "restoreRequired", "snapshotBytes", "snapshotSize", "source", "state", "target", "transferId", "transferSent"}
+    for phase, state, restore in (("before_restart", "COMMITTED", True), ("after_restart", "COMMITTED", True), ("after_active_reconnect", "ACTIVE", False)):
+        record = evidence[phase]
+        require(isinstance(record, dict) and set(record) == fields, f"{phase}: invalid authority fields")
+        require(record["player"] == summary["player"] and record["transferId"] == summary["transfer_id"] and record["checksum"] == summary["checksum"] and record["epoch"] == summary["epoch"], f"{phase}: transfer identity mismatch")
+        require(record["node"] == "node-b" and record["owner"] == "node-b" and record["source"] == "node-a" and record["target"] == "node-b", f"{phase}: authority owner/source/target mismatch")
+        require(record["state"] == state and record["transferSent"] is True and record["restoreRequired"] is restore, f"{phase}: wrong authority state or restore flag")
+        require(type(record["snapshotSize"]) is int and record["snapshotSize"] > 0, f"{phase}: invalid snapshotSize")
+        require(record["snapshotBytes"] == (record["snapshotSize"] if restore else 0), f"{phase}: snapshot bytes contradict restore flag")
+    require(evidence["before_restart"] == evidence["after_restart"],
+            "restart changed COMMITTED authority or retained snapshot")
 
 def validate_fault(summary):
     name = summary.get("fault_window")
@@ -222,6 +297,9 @@ def validate_summary(summary):
         require(cleanup["remote_roots_removed"] and cleanup["process_groups_stopped"], "PASS requires verified cleanup")
         if stage == "rpc_fault_window":
             require(cleanup["fault_proxy_group_stopped"], "RPC fault PASS requires proxy cleanup")
+        if stage == "control_process_restart":
+            require(cleanup["restart_original_group_stopped"] and cleanup["restart_replacement_group_stopped"],
+                    "control restart PASS requires both process groups stopped")
     if stage in CONTROL_STAGES:
         require(summary.get("minecraft_started") is False, "control evidence must not start Minecraft")
         require(summary.get("world_setup_performed") is False, "control evidence must not perform world setup")
@@ -230,6 +308,9 @@ def validate_summary(summary):
     elif stage == "rpc_fault_window":
         validate_full(summary, allow_fault=True)
         validate_fault(summary)
+    elif stage == "control_process_restart":
+        validate_full(summary)
+        validate_restart(summary)
     else:
         validate_full(summary)
     if "error" in summary:
@@ -252,6 +333,13 @@ def render_markdown(summary, chinese=False):
         before = summary["authority_evidence"]["after_failure"]
         after = summary["authority_evidence"]["after_retry"]
         lines += (["## RPC 故障窗口", "", f"- 窗口：`{summary['fault_window']}`", f"- RPC：`{proxy['rpc']}`", f"- 模式：`{proxy['mode']}`", f"- 注入次数：`{proxy['injected_count']}`", f"- 代理进程组停止：`{cleanup['fault_proxy_group_stopped']}`", f"- 故障后：`{before['state']}` / transferSent=`{before['transferSent']}` / restoreRequired=`{before['restoreRequired']}`", f"- 重试后：`{after['state']}` / transferSent=`{after['transferSent']}` / restoreRequired=`{after['restoreRequired']}`", "- 这是实际 RPC 故障注入证据，不是进程崩溃验证。", ""] if chinese else ["## RPC fault window", "", f"- Window: `{summary['fault_window']}`", f"- RPC: `{proxy['rpc']}`", f"- Mode: `{proxy['mode']}`", f"- Injections: `{proxy['injected_count']}`", f"- Proxy process group stopped: `{cleanup['fault_proxy_group_stopped']}`", f"- After failure: `{before['state']}` / transferSent=`{before['transferSent']}` / restoreRequired=`{before['restoreRequired']}`", f"- After retry: `{after['state']}` / transferSent=`{after['transferSent']}` / restoreRequired=`{after['restoreRequired']}`", "- This is real RPC fault-injection evidence, not process-crash validation.", ""])
+    if stage == "control_process_restart":
+        process = summary["process_restart"]
+        before = process["authority_evidence"]["before_restart"]
+        after = process["authority_evidence"]["after_restart"]
+        active = process["authority_evidence"]["after_active_reconnect"]
+        endpoint = f"listen=`{process['listen']}`" if "listen" in process else f"grpc=`{process['grpc']}`"
+        lines += (["## 控制进程重启", "", f"- 组件：`{summary['restart_kind']}`", f"- 原 PGID：`{process['original']['pgid']}`（已停止），新 PGID：`{process['replacement']['pgid']}`", f"- 一次性目录：`{process['disposable_root']}`", f"- 身份：`{process['identity']}`", f"- {endpoint}", f"- 原进程组停止：`{cleanup['restart_original_group_stopped']}`，新进程组停止：`{cleanup['restart_replacement_group_stopped']}`", f"- 重启前：`{before['state']}` / restoreRequired=`{before['restoreRequired']}`", f"- 重启后：`{after['state']}` / restoreRequired=`{after['restoreRequired']}`", f"- ACTIVE 重连：`{active['state']}` / restoreRequired=`{active['restoreRequired']}`", "- 这是操作员辅助的进程重启证据，不是自动 HA、源端接管或 B JVM 崩溃恢复。", ""] if chinese else ["## Control process restart", "", f"- Component: `{summary['restart_kind']}`", f"- Original PGID: `{process['original']['pgid']}` (stopped), replacement PGID: `{process['replacement']['pgid']}`", f"- Disposable root: `{process['disposable_root']}`", f"- Identity: `{process['identity']}`", f"- {endpoint}", f"- Original group stopped: `{cleanup['restart_original_group_stopped']}`, replacement group stopped: `{cleanup['restart_replacement_group_stopped']}`", f"- Before restart: `{before['state']}` / restoreRequired=`{before['restoreRequired']}`", f"- After restart: `{after['state']}` / restoreRequired=`{after['restoreRequired']}`", f"- ACTIVE reconnect: `{active['state']}` / restoreRequired=`{active['restoreRequired']}`", "- This is operator-assisted process-restart evidence, not automatic HA, source takeover, or B-JVM crash recovery.", ""])
     if stage in CONTROL_STAGES:
         probe = summary["lease_probe"]
         lines += ([f"- lease probe：`{probe['status']}`", f"- 拒绝 RPC 检查：`{probe.get('release_reject_check', {}).get('status', 'not_run')}`", "- 本阶段不执行世界 setup、Minecraft JVM 或真实客户端。", ""] if chinese else [f"- Lease probe: `{probe['status']}`", f"- Rejection RPC check: `{probe.get('release_reject_check', {}).get('status', 'not_run')}`", "- No world setup, Minecraft JVM, or real client was performed.", ""])
