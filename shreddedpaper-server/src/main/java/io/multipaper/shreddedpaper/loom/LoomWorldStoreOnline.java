@@ -160,6 +160,11 @@ public final class LoomWorldStoreOnline {
                 Duration.ofMillis(config.leaseDurationMillis), rpcTimeout);
              WorldStoreClient journal = new WorldStoreClient(config.sidecarAddress, config.nodeId, rpcTimeout)) {
             Lease lease = acquireLease(control, id, config, deadlineNanos);
+            LoomRegionRuntime runtime = LoomRegionRuntime.get();
+            if (runtime == null) {
+                throw new IllegalStateException("online WorldStore startup requires the Loom Region runtime");
+            }
+            runtime.adoptStartupLease(id, lease);
             long epoch = lease.epoch();
             WorldStoreClient.RegionHead regionHead = journal.readRegionHead(id, epoch);
             if (regionHead.snapshotSequence() > 0) {
