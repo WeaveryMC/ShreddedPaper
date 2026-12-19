@@ -41,6 +41,12 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean playerMigrationEnabled = false;
         @Comment("Isolated single-chunk and full-Region WorldStore crash experiments. Never enable on an existing world.")
         public boolean worldStoreProbeEnabled = false;
+        @Comment("""
+                Online shared WorldStore for ordinary chunk, entity and POI saves. Requires Loom
+                enabled, a non-empty owned-regions allowlist and a reachable sidecar. Player data,
+                level metadata, plugin state and automatic ownership handoff are not covered yet.
+                """)
+        public boolean worldStoreEnabled = false;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")

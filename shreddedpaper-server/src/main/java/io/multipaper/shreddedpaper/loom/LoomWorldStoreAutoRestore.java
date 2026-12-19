@@ -24,6 +24,10 @@ public final class LoomWorldStoreAutoRestore {
     /** Called after initial levels are loaded, before POSTWORLD plugins, connections and ticking. */
     public static Map<RegionId, ServerLevel> startAfterLevels(MinecraftServer server,
                                                               ShreddedPaperConfiguration.Loom config) {
+        if (config.worldStoreEnabled) {
+            LoomWorldStoreOnline.startAfterLevels(server, config);
+            return Map.of();
+        }
         RegionId current = null;
         try {
             Set<RegionPos> centers = configuredRegions(config);

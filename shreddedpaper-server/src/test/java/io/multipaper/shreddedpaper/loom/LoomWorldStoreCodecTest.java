@@ -63,6 +63,20 @@ final class LoomWorldStoreCodecTest {
     }
 
     @Test
+    void onlinePayloadDecodeDoesNotRequireAProbeMarkerOrChunkCoordinates() throws Exception {
+        CompoundTag chunk = validChunk(8, -8);
+        chunk.remove(LoomWorldStoreProbe.MARKER_TAG);
+        assertEquals(chunk, LoomWorldStoreCodec.decodePayload(LoomWorldStoreCodec.encode(chunk), 8, -8));
+
+        CompoundTag component = new CompoundTag();
+        component.putString("Entities", "entity payload without chunk coordinates");
+        byte[] encoded = LoomWorldStoreCodec.encode(component);
+        assertEquals(component, LoomWorldStoreCodec.decodeComponentPayload(encoded));
+        assertThrows(IOException.class, () -> LoomWorldStoreCodec.decodeComponentPayload(new byte[0]));
+        assertThrows(IOException.class, () -> LoomWorldStoreCodec.decodePayload(encoded, 8, -8));
+    }
+
+    @Test
     void enforcesTheFourMiBCompressedPayloadLimit() {
         CompoundTag chunk = validChunk(0, 0);
         byte[] incompressible = new byte[LoomWorldStoreCodec.MAX_PAYLOAD_BYTES + 64 * 1024];
