@@ -54,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -319,6 +320,31 @@ final class LoomPlayerSessionTest {
                 "region_104_100", "minecraft:overworld", 1665.5, 70.0, 1600.5, 45.0F, -10.0F);
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> LoomPlayerSession.restoreDestination(metadata, join, changed, original));
+        assertTrue(failure.getMessage().contains("cannot change"));
+    }
+
+    @Test
+    void aLaterTransferToTheSameTargetReplacesThePreviousDestination() throws Exception {
+        byte[] snapshot = sourceSnapshot().encode();
+        PlayerSessionView firstMetadata = transferred(PlayerSessionView.State.COMMITTED, true, snapshot);
+        PrepareJoinResult firstJoin = new PrepareJoinResult(firstMetadata, true, snapshot);
+        LoomPlayerSession.Destination previous = LoomPlayerSession.restoreDestination(
+                firstMetadata, firstJoin, target(), null);
+
+        PlayerSessionView nextMetadata = new PlayerSessionView(1, PLAYER, 4, "node-b",
+                PlayerSessionView.State.TARGET_READY, "node-a", "node-b",
+                "fedcba9876543210fedcba9876543210", 3, firstMetadata.snapshotChecksum(), snapshot.length, false);
+        PrepareJoinResult nextJoin = new PrepareJoinResult(nextMetadata, true, snapshot);
+        LoomPlayerDestination.TargetWorld nextTarget = new LoomPlayerDestination.TargetWorld(TARGET_WORLD,
+                "region_104_100", "minecraft:overworld", 1665.5, 70.0, 1600.5, 45.0F, -10.0F);
+        LoomPlayerSession.Destination fresh = LoomPlayerSession.destinationFor(
+                nextMetadata, nextJoin, nextTarget, previous);
+        assertNotSame(previous, fresh);
+        assertEquals(nextMetadata.transferId(), fresh.session().transferId());
+        assertEquals(nextTarget, fresh.target());
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> LoomPlayerSession.destinationFor(firstMetadata, firstJoin, nextTarget, previous));
         assertTrue(failure.getMessage().contains("cannot change"));
     }
 

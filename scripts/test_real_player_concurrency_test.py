@@ -18,8 +18,11 @@ class ConcurrencyPlanTest(unittest.TestCase):
         self.assertEqual(len({p["source_spawn"] for p in plans}), 1)
         self.assertEqual(len({p["target_spawn"] for p in plans}), 3)
         self.assertEqual(len({p["second_target"] for p in plans}), 3)
-        self.assertEqual(plans[1]["second_target"], (13322, 101, 12804))
+        self.assertEqual(plans[1]["second_target"], (13322, 101, 12806))
         self.assertEqual(plans[2]["first_target"], (12812, 101, 12804))
+        spawns = {(int(p["target_spawn"][0]), int(p["target_spawn"][2])) for p in plans}
+        targets = {(p["second_target"][0], p["second_target"][2]) for p in plans}
+        self.assertTrue(spawns.isdisjoint(targets), "a player target block must not be another player's spawn")
         for bad in ("", "bad name", "x" * 17, "bad-name"):
             with self.subTest(bad=bad), self.assertRaises(MODULE.MigrationError):
                 MODULE.player_plan(0, bad)
@@ -105,6 +108,57 @@ class ConcurrencyPlanTest(unittest.TestCase):
         self.assertEqual(host.text.call_args.kwargs["timeout"], 60)
         self.assertTrue(host.text.call_args.kwargs["retry_on_timeout"])
         validate.assert_called_once_with(expected, {"state": "COMMITTED"}, "COMMITTED", "node-b", "node-a")
+
+    def test_simultaneous_commands_are_player_bound_and_directional(self):
+        plans = [MODULE.player_plan(0, "LoomSoakA"), MODULE.player_plan(1, "LoomSoakB")]
+        for plan in plans:
+            plan["uuid"] = "333126e9-7d55-3df5-bdc9-317937ed5bb8" if plan["index"] == 0 else "27f2178f-9358-3f98-b06b-b26ff5db3a0a"
+        first = MODULE.simultaneous_command_plan(plans[0], 1, "node-b", 25566)
+        second = MODULE.simultaneous_command_plan(plans[1], 2, "node-a", 25565)
+        self.assertEqual(first["start"], "loom-player-migration start LoomSoakA node-b")
+        self.assertIn(plans[0]["uuid"], first["prepare"])
+        self.assertIn("13318.5", first["prepare"])
+        self.assertIn("127.0.0.1 25566", first["commit"])
+        self.assertEqual(second["start"], "loom-player-migration start LoomSoakB node-a")
+        self.assertIn(plans[1]["uuid"], second["prepare"])
+        self.assertIn("12806.5", second["prepare"])
+        self.assertNotIn(plans[0]["uuid"], second["commit"])
+
+    def test_simultaneous_and_crash_modes_are_mutually_exclusive(self):
+        args = mock.Mock(players=2, cycles=2, simultaneous=True, soak_crash_b=True,
+                         fault_window=None, restart_after_transfer_sent=None, fault_after_transfer_sent=False)
+        with mock.patch.object(MODULE.RUNNER, "validate_args"):
+            with self.assertRaises(MODULE.MigrationError):
+                MODULE.validate_concurrency_args(args, mock.Mock())
+        args.soak_crash_b = False
+        with mock.patch.object(MODULE.RUNNER, "validate_args"):
+            MODULE.validate_concurrency_args(args, mock.Mock())
+        self.assertFalse(any(plan["crash_participant"] for plan in args.player_plans))
+
+    def test_test_server_avoids_throttle_and_slow_save_watchdog(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            properties = Path(directory) / "spigot.yml"
+            properties.write_text("settings:\n  sample-count: 12\n")
+            (Path(directory) / "server.properties").write_text("max-players=2\n")
+            MODULE.configure_test_server(directory)
+            spigot = properties.read_text()
+            self.assertIn("max-players=8", (Path(directory) / "server.properties").read_text())
+            self.assertIn("connection-throttle: 0", spigot)
+            self.assertIn("timeout-time: 300", spigot)
+            self.assertIn("connection-throttle: 0", (Path(directory) / "bukkit.yml").read_text())
+            with self.assertRaises(MODULE.MigrationError):
+                MODULE.configure_test_server(directory)
+        with tempfile.TemporaryDirectory() as directory:
+            MODULE.configure_test_server(directory)
+            self.assertIn("connection-throttle: 0", (Path(directory) / "spigot.yml").read_text())
+            self.assertIn("timeout-time: 300", (Path(directory) / "spigot.yml").read_text())
+
+    def test_concurrency_servers_disable_watchdog_for_slow_test_storage(self):
+        script = MODULE.RUNNER.server_script("/opt/java", "/run/paperclip.jar", "/srv", "/proc",
+                                             "server-a", heap="1g",
+                                             extra_jvm=MODULE.CONCURRENCY_SERVER_JVM)
+        self.assertIn("-Ddisable.watchdog=true", script)
 
     def test_retries_are_bounded_and_preserve_result(self):
         calls = []

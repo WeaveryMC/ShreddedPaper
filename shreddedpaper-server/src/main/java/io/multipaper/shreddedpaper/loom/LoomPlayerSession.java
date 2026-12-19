@@ -7,6 +7,7 @@ import io.grpc.StatusRuntimeException;
 import io.multipaper.shreddedpaper.ShreddedPaper;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
+import io.multipaper.shreddedpaper.threading.ShreddedPaperRegionScheduler;
 import mc.weavery.loom.region.PlayerSessionClient;
 import mc.weavery.loom.region.PlayerSessionView;
 import mc.weavery.loom.region.PrepareJoinResult;
@@ -159,7 +160,7 @@ public final class LoomPlayerSession implements AutoCloseable {
                     metadata.sessionEpoch(), metadata.snapshotChecksum(), true);
             require(join.restoreRequired(), "an already ACTIVE target has no prepare-target snapshot");
             Destination previous = DESTINATIONS.get(playerId);
-            Destination destination = restoreDestination(metadata, join, target, previous);
+            Destination destination = destinationFor(metadata, join, target, previous);
             destination.mapped().restore(playerDataFile(server, playerId), statsFile(server, playerId),
                     advancementsFile(server, playerId));
             DESTINATIONS.put(playerId, destination);
@@ -378,6 +379,24 @@ public final class LoomPlayerSession implements AutoCloseable {
         return context;
     }
 
+    /**
+     * Replaces a completed transfer's cached destination when a later migration
+     * returns to this node; the same transfer must keep its immutable payload.
+     */
+    static Destination destinationFor(PlayerSessionView metadata, PrepareJoinResult join,
+                                     LoomPlayerDestination.TargetWorld target, Destination previous) throws IOException {
+        if (previous != null && !sameTransferIdentity(previous.session(), metadata)) {
+            previous = null;
+        }
+        return restoreDestination(metadata, join, target, previous);
+    }
+
+    private static boolean sameTransferIdentity(PlayerSessionView left, PlayerSessionView right) {
+        return left.playerUuid().equals(right.playerUuid())
+                && left.transferId().equals(right.transferId())
+                && left.sessionEpoch() == right.sessionEpoch();
+    }
+
     /** Rebuilds restart-lost destination state only from the same immutable authority snapshot. */
     static Destination restoreDestination(PlayerSessionView metadata, PrepareJoinResult join,
                                           LoomPlayerDestination.TargetWorld target, Destination previous) throws IOException {
@@ -427,7 +446,7 @@ public final class LoomPlayerSession implements AutoCloseable {
     private static Captured captureOnRegionThread(MinecraftServer server, ServerPlayer player) {
         CompletableFuture<Captured> captured = new CompletableFuture<>();
         try {
-            ShreddedPaper.ensureSync(player, () -> {
+            ShreddedPaperRegionScheduler.schedule(player.level(), RegionPos.forChunk(player.chunkPosition()), () -> {
                 try {
                     if (requireOnline(server, player.getUUID()) != player) {
                         throw new IllegalStateException("source player left before capture");

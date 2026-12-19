@@ -130,6 +130,29 @@ class EvidenceTest(unittest.TestCase):
             self.assertIn("Concurrent players and alternating migration", text)
             self.assertIn("B crashed before any B admission", text)
             self.assertIn("play_time grows every cycle", text)
+    def test_concurrency_simultaneous_evidence_renders_without_claiming_crash(self):
+        summary = concurrency_summary()
+        summary["simultaneous"] = True
+        summary["soak_crash_b"] = False
+        for player in summary["players"]:
+            player["crash_participant"] = False
+            for cycle in player["cycle_evidence"]:
+                cycle["crash"] = None
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            RENDER.write_rendered(summary, output)
+            text = (output / "evidence.md").read_text()
+            self.assertIn("simultaneous transfer: `True`", text)
+            self.assertIn("B-crash soak: `False`", text)
+        combined = copy.deepcopy(summary)
+        combined["soak_crash_b"] = True
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(combined)
+        bad = copy.deepcopy(summary)
+        bad["simultaneous"] = "yes"
+        with self.assertRaises(RENDER.EvidenceError):
+            RENDER.validate_summary(bad)
+
     def test_concurrency_rejects_snapshot_mixing_and_play_time_regression(self):
         summary = concurrency_summary()
         summary["players"][0]["cycle_evidence"][0]["source_final"]["player_data"] = HASH_B

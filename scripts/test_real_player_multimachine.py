@@ -156,7 +156,7 @@ def ssh_retry_delay(attempt):
     return min(attempt, 2)
 TRANSIENT_SSH_RE = re.compile(
     r"banner exchange|connection timed out|connection refused|connection reset|"
-    r"broken pipe|connection closed|no route to host|kex_exchange_identification|"
+    r"broken pipe|connection closed|lost connection|stdio forwarding failed|no route to host|kex_exchange_identification|"
     r"operation timed out", re.IGNORECASE)
 DEPLOY_TIMEOUT = 1800
 LOG_POLL_SECONDS = 0.3
@@ -1134,8 +1134,10 @@ class SshHost:
     def build_argv(self, command):
         return build_ssh_argv(self.session, self, command)
 
-    def run(self, script, timeout=SSH_COMMAND_TIMEOUT, check=True, retry_on_timeout=False):
-        completed = self._run_bytes(script, timeout, retry_on_timeout=retry_on_timeout)
+    def run(self, script, timeout=SSH_COMMAND_TIMEOUT, check=True, retry_on_timeout=False,
+            retry_quick_timeout=True):
+        completed = self._run_bytes(script, timeout, retry_on_timeout=retry_on_timeout,
+                                    retry_quick_timeout=retry_quick_timeout)
         stdout = completed.stdout.decode("utf-8", "replace")
         stderr = completed.stderr.decode("utf-8", "replace")
         if check and completed.returncode != 0:
@@ -1148,14 +1150,15 @@ class SshHost:
     def text(self, script, timeout=SSH_COMMAND_TIMEOUT, retry_on_timeout=False):
         return self.run(script, timeout=timeout, retry_on_timeout=retry_on_timeout).stdout
 
-    def _run_bytes(self, script, timeout, retry_on_timeout=False):
+    def _run_bytes(self, script, timeout, retry_on_timeout=False, retry_quick_timeout=True):
         argv = self.build_argv(script)
         for attempt in range(1, SSH_MAX_ATTEMPTS + 1):
             try:
                 completed = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, timeout=timeout)
             except subprocess.TimeoutExpired as exception:
-                if attempt == SSH_MAX_ATTEMPTS or (timeout > SSH_QUICK_TIMEOUT and not retry_on_timeout):
+                retry = (timeout > SSH_QUICK_TIMEOUT and retry_on_timeout) or (timeout <= SSH_QUICK_TIMEOUT and retry_quick_timeout)
+                if attempt == SSH_MAX_ATTEMPTS or not retry:
                     first_line = script.splitlines()[0] if script.splitlines() else script
                     raise MigrationError(
                         f"{self.label}: SSH command timed out after {timeout}s: "
@@ -1397,7 +1400,8 @@ def build_ssh_argv(session, endpoint, command):
         "-o", "IdentityFile=/dev/null",
         "-o", "NumberOfPasswordPrompts=1",
         "-o", f"UserKnownHostsFile={session.known_hosts}",
-        "-o", "ControlMaster=no",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=60",
         "-o", f"ControlPath={session.control_path}",
         "-o", "LogLevel=ERROR",
         "-o", "BatchMode=no" if session.use_password else "BatchMode=yes",
@@ -1444,6 +1448,16 @@ def build_forward_argv(session, vps, local_port, target_domain, target_port):
     argv = build_ssh_argv(session, vps, "true")
     destination = argv[-2]
     argv = argv[:-2]
+    cleaned = []
+    index = 0
+    while index < len(argv):
+        if (argv[index] == "-o" and index + 1 < len(argv)
+                and argv[index + 1].startswith(("ControlMaster=", "ControlPersist=", "ControlPath="))):
+            index += 2
+            continue
+        cleaned.append(argv[index])
+        index += 1
+    argv = cleaned
     argv.extend((
         "-N",
         "-o", "ExitOnForwardFailure=yes",
@@ -1681,7 +1695,7 @@ class RemoteConsole(RemoteLog):
         require(isinstance(line, str) and "\n" not in line and "\r" not in line,
                 f"{self.name}: console command must be one line")
         script = f"printf '%s\\n' {shlex.quote(line)} > {shlex.quote(self.fifo_path)}\n"
-        self.host.run(script, timeout=SSH_QUICK_TIMEOUT)
+        self.host.run(script, timeout=SSH_QUICK_TIMEOUT, retry_quick_timeout=False)
 
 
 class RemoteProcess:
@@ -2111,12 +2125,13 @@ def capture_fault_authority(host, java, sidecar_address, player_uuid):
 
 
 def server_script(java, paperclip, server_directory, process_directory, name, heap="2g",
-                  processors=4):
+                  processors=4, extra_jvm=()):
     fifo = f"{process_directory}/{name}.fifo"
     log = f"{process_directory}/{name}.log"
     pid = f"{process_directory}/{name}.pid"
     java_argv = shlex.join([java, "-Xms256m", f"-Xmx{heap}",
                             f"-XX:ActiveProcessorCount={processors}",
+                            *extra_jvm,
                             "-jar", paperclip, "--nogui"])
     inner = "\n".join((f"echo $$ > {shlex.quote(pid)}",
                        f"( while :; do sleep 30; done ) 3>{shlex.quote(fifo)} &",

@@ -463,7 +463,8 @@ class SshCommandTest(unittest.TestCase):
         self.assertEqual(argv[-1], "printf ok")
         self.assertEqual(argv[-2], "operator@node.example.test")
         self.assertIn("2222", argv)
-        self.assertIn("ControlMaster=no", argv)
+        self.assertIn("ControlMaster=auto", argv)
+        self.assertIn("ControlPersist=60", argv)
         self.assertIn("BatchMode=yes", argv)
         self.assertNotIn("sshpass", argv)
 
@@ -486,6 +487,9 @@ class SshCommandTest(unittest.TestCase):
         self.assertEqual(argv[position + 1],
                          "127.0.0.1:41000:node-a.example.test:30000")
         self.assertEqual(argv[-1], "operator@node.example.test")
+        self.assertNotIn("ControlMaster=auto", argv)
+        self.assertNotIn("ControlPersist=60", argv)
+        self.assertFalse(any(item.startswith("ControlPath=") for item in argv))
 
     def test_reverse_forward_uses_only_loopback_and_secret_file_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -842,6 +846,15 @@ class SshShortTimeoutRetryTest(unittest.TestCase):
     def test_retry_delay_is_bounded(self):
         self.assertEqual([RUNNER.ssh_retry_delay(value) for value in (1, 2, 3, 100)], [1, 2, 2, 2])
         self.assertEqual(RUNNER.SSH_MAX_ATTEMPTS, 6)
+
+    def test_console_timeout_is_not_retried_or_replayed(self):
+        with mock.patch.object(RUNNER.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("ssh", 60)) as run:
+            session = RUNNER.SshSession("/run/known", "/run/cm", False)
+            host = RUNNER.SshHost(session, "node-a", "node.example", "jimo", 22)
+            with self.assertRaises(MIGRATION.MigrationError):
+                host.run("printf x > fifo", timeout=60, retry_quick_timeout=False)
+        self.assertEqual(run.call_count, 1)
 
     def test_short_ssh_timeout_is_retried_with_a_bounded_attempt_count(self):
         failures = [subprocess.TimeoutExpired("ssh", 60), subprocess.TimeoutExpired("ssh", 60)]
