@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 CONTROL_STAGES = {"control-sidecars", "control-lease-probe"}
-FULL_SCOPES = {"migration_acceptance": "real-player-multimachine-migration", "target_jvm_recovery": "real-player-multimachine-target-jvm-recovery", "rpc_fault_window": "real-player-multimachine-rpc-fault-window", "control_process_restart": "real-player-multimachine-control-process-restart"}
+FULL_SCOPES = {"migration_acceptance": "real-player-multimachine-migration", "target_jvm_recovery": "real-player-multimachine-target-jvm-recovery", "rpc_fault_window": "real-player-multimachine-rpc-fault-window", "control_process_restart": "real-player-multimachine-control-process-restart", "concurrency_soak": "real-player-multimachine-concurrency-soak"}
 RESTART_KINDS = {"coordinator", "sidecar-b"}
 FAULT_WINDOWS = {
     "mark-before-persistence": ("MarkTransferSent", "before-persistence", "node-a"),
@@ -270,6 +270,91 @@ def validate_fault(summary):
         require(type(record["snapshotSize"]) is int and record["snapshotSize"] > 0, f"{phase}: invalid snapshotSize")
         require(record["snapshotBytes"] == (record["snapshotSize"] if restore else 0), f"{phase}: snapshot bytes contradict restore flag")
 
+def validate_concurrency(summary):
+    require(summary.get("minecraft_started") is True, "concurrency evidence must start Minecraft")
+    require(summary.get("world_setup_performed") is True, "concurrency evidence must perform world setup")
+    require(summary.get("real_client_started") is True, "concurrency evidence must start real clients")
+    cycles = summary.get("cycles")
+    require(type(cycles) is int and 1 <= cycles <= 4, "concurrency cycles must be 1..4")
+    soak = summary.get("soak_crash_b")
+    require(type(soak) is bool, "soak_crash_b must be boolean")
+    players = summary.get("players")
+    require(isinstance(players, list) and 2 <= len(players) <= 4, "concurrency requires 2..4 players")
+    require(len({player.get("uuid") for player in players}) == len(players), "duplicate concurrency player UUID")
+    require(len({tuple(player.get("second_target", [])) for player in players}) == len(players),
+            "duplicate concurrency second-block target")
+    for player in players:
+        uuid = player.get("uuid")
+        require(isinstance(uuid, str) and UUID_RE.fullmatch(uuid), "invalid concurrency player UUID")
+        require(isinstance(player.get("name"), str) and player["name"], "concurrency player name is required")
+        require(type(player.get("index")) is int and player["index"] >= 0, "invalid concurrency player index")
+        require(len(player.get("second_target", [])) == 3, "invalid second-block target")
+        history = player.get("play_time_history")
+        require(isinstance(history, list) and len(history) == cycles + 1 and all(type(value) is int and value > 0 for value in history),
+                f"{uuid}: invalid play_time history")
+        require(all(history[index] > history[index - 1] for index in range(1, len(history))),
+                f"{uuid}: play_time did not grow across every cycle")
+        after_stop = player.get("after_stop_play_time")
+        require(type(after_stop) is int and after_stop >= history[-1], f"{uuid}: play_time regressed after stop")
+        require(type(player.get("final_play_time_growth")) is int and player["final_play_time_growth"] > 0,
+                f"{uuid}: no play_time growth across soak")
+        evidence = player.get("cycle_evidence")
+        require(isinstance(evidence, list) and len(evidence) == cycles, f"{uuid}: missing cycle evidence")
+        for cycle in evidence:
+            number = cycle.get("cycle")
+            direction = "A->B" if number % 2 else "B->A"
+            source = "node-a" if number % 2 else "node-b"
+            target = "node-b" if number % 2 else "node-a"
+            require(type(number) is int and 1 <= number <= cycles and cycle.get("direction") == direction,
+                    f"{uuid}: invalid cycle direction")
+            require(cycle.get("player") == uuid and cycle.get("epoch") == number + 1,
+                    f"{uuid}: cycle identity or epoch mismatch")
+            require(isinstance(cycle.get("transferId"), str) and HEX32_RE.fullmatch(cycle["transferId"]),
+                    f"{uuid}: invalid cycle transferId")
+            require(isinstance(cycle.get("checksum"), str) and HEX64_RE.fullmatch(cycle["checksum"]),
+                    f"{uuid}: invalid cycle checksum")
+            require(isinstance(cycle.get("sealed_snapshot"), dict) and cycle["sealed_snapshot"] == cycle.get("source_final"),
+                    f"{uuid}: source files changed during cycle")
+            require(cycle.get("online_play_time") == history[number], f"{uuid}: cycle play_time mismatch")
+            active = cycle.get("active")
+            fields = {"checksum", "epoch", "node", "owner", "player", "restoreRequired", "snapshotBytes", "snapshotSize", "source", "state", "target", "transferId", "transferSent"}
+            require(isinstance(active, dict) and set(active) == fields, f"{uuid}: invalid ACTIVE authority fields")
+            require(active["player"] == uuid and active["transferId"] == cycle["transferId"] and active["checksum"] == cycle["checksum"] and active["epoch"] == number + 1,
+                    f"{uuid}: ACTIVE identity mismatch")
+            require(active["node"] == target and active["owner"] == target and active["source"] == source and active["target"] == target,
+                    f"{uuid}: ACTIVE source/target mismatch")
+            require(active["state"] == "ACTIVE" and active["transferSent"] is True and active["restoreRequired"] is False and active["snapshotBytes"] == 0,
+                    f"{uuid}: ACTIVE restore/replay evidence mismatch")
+            crash = cycle.get("crash")
+            if soak and player["index"] == 0 and number % 2:
+                require(isinstance(crash, dict), f"{uuid}: missing odd-cycle crash evidence")
+            else:
+                require(crash is None, f"{uuid}: unexpected crash outside first-player A->B window")
+            if crash is not None:
+                require(soak and player["index"] == 0 and player.get("crash_participant") is True and number % 2 == 1,
+                        f"{uuid}: invalid crash participant or cycle")
+                require(type(crash.get("original_pgid")) is int and type(crash.get("replacement_pgid")) is int
+                        and crash["original_pgid"] > 1 and crash["replacement_pgid"] > 1
+                        and crash["original_pgid"] != crash["replacement_pgid"],
+                        f"{uuid}: invalid crash PGID evidence")
+                before, after = crash.get("before"), crash.get("after")
+                require(isinstance(before, dict) and before == after, f"{uuid}: crash changed retained snapshot")
+                require(before["state"] == "COMMITTED" and before["restoreRequired"] is True
+                        and before["snapshotBytes"] == before["snapshotSize"],
+                        f"{uuid}: crash did not retain the COMMITTED snapshot")
+        timeline = player.get("timeline")
+        require(isinstance(timeline, list) and timeline and not {"migration_failed", "client_error"}.intersection(timeline),
+                f"{uuid}: invalid or failed event timeline")
+        require(isinstance(player.get("event_records"), list), f"{uuid}: missing event records")
+    stats = summary.get("play_time", {}).get("players")
+    require(isinstance(stats, dict) and set(stats) == {player["uuid"] for player in players},
+            "play_time player map does not match concurrency players")
+    for player in players:
+        record = stats[player["uuid"]]
+        require(record.get("after_stop") == player["after_stop_play_time"] and record.get("growth") == player["final_play_time_growth"],
+                f"{player['uuid']}: play_time summary mismatch")
+
+
 def validate_summary(summary):
     reject_secrets(summary)
     require(summary.get("schema_version") == 1, "unsupported schema_version")
@@ -311,6 +396,8 @@ def validate_summary(summary):
     elif stage == "control_process_restart":
         validate_full(summary)
         validate_restart(summary)
+    elif stage == "concurrency_soak":
+        validate_concurrency(summary)
     else:
         validate_full(summary)
     if "error" in summary:
@@ -340,10 +427,18 @@ def render_markdown(summary, chinese=False):
         active = process["authority_evidence"]["after_active_reconnect"]
         endpoint = f"listen=`{process['listen']}`" if "listen" in process else f"grpc=`{process['grpc']}`"
         lines += (["## 控制进程重启", "", f"- 组件：`{summary['restart_kind']}`", f"- 原 PGID：`{process['original']['pgid']}`（已停止），新 PGID：`{process['replacement']['pgid']}`", f"- 一次性目录：`{process['disposable_root']}`", f"- 身份：`{process['identity']}`", f"- {endpoint}", f"- 原进程组停止：`{cleanup['restart_original_group_stopped']}`，新进程组停止：`{cleanup['restart_replacement_group_stopped']}`", f"- 重启前：`{before['state']}` / restoreRequired=`{before['restoreRequired']}`", f"- 重启后：`{after['state']}` / restoreRequired=`{after['restoreRequired']}`", f"- ACTIVE 重连：`{active['state']}` / restoreRequired=`{active['restoreRequired']}`", "- 这是操作员辅助的进程重启证据，不是自动 HA、源端接管或 B JVM 崩溃恢复。", ""] if chinese else ["## Control process restart", "", f"- Component: `{summary['restart_kind']}`", f"- Original PGID: `{process['original']['pgid']}` (stopped), replacement PGID: `{process['replacement']['pgid']}`", f"- Disposable root: `{process['disposable_root']}`", f"- Identity: `{process['identity']}`", f"- {endpoint}", f"- Original group stopped: `{cleanup['restart_original_group_stopped']}`, replacement group stopped: `{cleanup['restart_replacement_group_stopped']}`", f"- Before restart: `{before['state']}` / restoreRequired=`{before['restoreRequired']}`", f"- After restart: `{after['state']}` / restoreRequired=`{after['restoreRequired']}`", f"- ACTIVE reconnect: `{active['state']}` / restoreRequired=`{active['restoreRequired']}`", "- This is operator-assisted process-restart evidence, not automatic HA, source takeover, or B-JVM crash recovery.", ""])
+    if stage == "concurrency_soak":
+        lines += (["## 多玩家并发与反复迁移", "", f"- 玩家数：`{len(summary['players'])}`，循环数：`{summary['cycles']}`，B 崩溃 soak：`{summary['soak_crash_b']}`", ""] if chinese else ["## Concurrent players and alternating migration", "", f"- Players: `{len(summary['players'])}`, cycles: `{summary['cycles']}`, B-crash soak: `{summary['soak_crash_b']}`", ""])
+        for player in summary["players"]:
+            lines.append(f"- {player['name']} `{player['uuid']}`: growth `{player['final_play_time_growth']}`, after-stop `{player['after_stop_play_time']}`")
+            for cycle in player["cycle_evidence"]:
+                crash = "; B crashed before any B admission" if cycle.get("crash") else ""
+                lines.append(f"  - cycle `{cycle['cycle']}` `{cycle['direction']}` transferId=`{cycle['transferId']}` play_time=`{cycle['online_play_time']}`{crash}")
+        lines += (["", "- 每个玩家的 sealed 快照与源端最终文件一致；play_time 每轮增长；其他玩家保持在线；第二轮不重放金块放置。", ""] if chinese else ["", "- Each player's sealed snapshot matches its final source files; play_time grows every cycle; other players stay online; placement is not replayed after cycle 1.", ""])
     if stage in CONTROL_STAGES:
         probe = summary["lease_probe"]
         lines += ([f"- lease probe：`{probe['status']}`", f"- 拒绝 RPC 检查：`{probe.get('release_reject_check', {}).get('status', 'not_run')}`", "- 本阶段不执行世界 setup、Minecraft JVM 或真实客户端。", ""] if chinese else [f"- Lease probe: `{probe['status']}`", f"- Rejection RPC check: `{probe.get('release_reject_check', {}).get('status', 'not_run')}`", "- No world setup, Minecraft JVM, or real client was performed.", ""])
-    else:
+    elif stage != "concurrency_soak":
         lines += (["## 玩家迁移", "", f"- 玩家：`{summary['player']}`", f"- transferId：`{summary['transfer_id']}`", f"- epoch：`{summary['epoch']}`", f"- checksum：`{summary['checksum']}`", ""] if chinese else ["## Player migration", "", f"- Player: `{summary['player']}`", f"- transferId: `{summary['transfer_id']}`", f"- epoch: `{summary['epoch']}`", f"- checksum: `{summary['checksum']}`", ""])
         lines += ["### 时间线" if chinese else "### Timeline", "", "```text", " -> ".join(summary["timeline"]), "```", ""]
         stats = summary["play_time"]
