@@ -10,6 +10,18 @@
  import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
  import net.minecraft.nbt.CompoundTag;
  import net.minecraft.server.MinecraftServer;
+@@ -178,10 +_,11 @@
+     public static void flush(final ServerLevel world, final RegionFileType type) {
+         final RegionDataController taskController = getControllerFor(world, type);
+ 
+         long failures = 1L; // start at 0.13ms
+ 
+         while (taskController.hasTasks()) {
+             Thread.yield();
+             failures = ConcurrentUtil.linearLongBackoff(failures, 125_000L, 5_000_000L); // 125us, 5ms
+         }
++        io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.requireNoUnconfirmedWrites(world, type);
+     }
 @@ -494,7 +_,8 @@
          final RegionDataController taskController = getControllerFor(world, type);
  
@@ -20,7 +32,7 @@
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1307,20 +_,71 @@
+@@ -1307,20 +_,79 @@
  
              boolean failedWrite = false;
  
@@ -66,6 +78,10 @@
 +                    failedWrite = thr instanceof IOException
 +                        || LoomWriteFence.isFenced(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch); // ShreddedPaper - fenced Regions must retain data on runtime failures
 +                    loomGuard.ioFailed(); // ShreddedPaper - ordinary I/O failure, never a stale discard
++                    if (failedWrite) {
++                        io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.noteUnconfirmed(this.world, this.chunkX, this.chunkZ,
++                                this.regionDataController.type);
++                    }
 +                    LOGGER.error("Failed to write chunk data for task: " + this.toString(), thr);
 +                }
 +            } catch (final LoomEpochTable.StaleWriteException exception) {
@@ -80,6 +96,8 @@
 +                return;
 +            } catch (final LoomWriteFence.AuthorizationFailureException exception) {
 +                LOGGER.error("Loom Region write authorization failed for task: " + this, exception);
++                io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.noteUnconfirmed(this.world, this.chunkX, this.chunkZ,
++                        this.regionDataController.type);
 +                try {
 +                    // Keep the data in the task map, but always end the task so shutdown cannot wedge.
 +                    if (!this.tryCompleteWrite(inProgressWrite, true)) {
@@ -92,6 +110,8 @@
 +            } catch (final RuntimeException exception) {
 +                // Authorization must never throw out of the I/O task or the Region can wedge.
 +                LOGGER.error("Loom Region write authorization crashed for task: " + this, exception);
++                io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.noteUnconfirmed(this.world, this.chunkX, this.chunkZ,
++                        this.regionDataController.type);
 +                try {
 +                    if (!this.tryCompleteWrite(inProgressWrite, true)) {
 +                        this.scheduleWriteCompress();

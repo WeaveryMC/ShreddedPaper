@@ -48,6 +48,7 @@ public final class LoomWorldStoreOnline {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final Object[] LOCKS = new Object[256];
     private static final Map<ChunkKey, Long> HEADS = new ConcurrentHashMap<>();
+    private static final Map<ChunkKey, Boolean> UNCONFIRMED = new ConcurrentHashMap<>();
     private static final AtomicBoolean ENABLED = new AtomicBoolean();
     private static final AtomicBoolean RESTORING = new AtomicBoolean();
     private static volatile Set<RegionPos> configuredCenters = Set.of();
@@ -68,6 +69,7 @@ public final class LoomWorldStoreOnline {
         Set<RegionPos> centers = validateConfig(config);
         configuredCenters = centers;
         HEADS.clear();
+        UNCONFIRMED.clear();
         ENABLED.set(false);
         long deadline = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
@@ -337,8 +339,12 @@ public final class LoomWorldStoreOnline {
             return;
         }
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
+        String world = WorldUtil.getWorldName(level);
+        WorldStoreClient.ChunkType type = chunkType(fileType);
+        ChunkKey key = new ChunkKey(world, chunkX, chunkZ, type);
         if (epoch <= 0L) {
             if (configuredCenters.contains(region)) {
+                UNCONFIRMED.put(key, Boolean.TRUE);
                 throw new IOException("online WorldStore write requires an active Region lease epoch");
             }
             return;
@@ -348,11 +354,9 @@ public final class LoomWorldStoreOnline {
         // centers only, so such neighbors rely on their local files plus journal conflict recovery
         // until whole-footprint restore/handoff lands.
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
-        String world = WorldUtil.getWorldName(level);
-        WorldStoreClient.ChunkType type = chunkType(fileType);
         RegionId regionId = new RegionId(world, region.x, region.z);
+        try {
         byte[] payload = LoomWorldStoreCodec.encode(data);
-        ChunkKey key = new ChunkKey(world, chunkX, chunkZ, type);
         WorldStoreClient client = client(config);
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
@@ -365,6 +369,7 @@ public final class LoomWorldStoreOnline {
                         throw new IOException("WorldStore returned a non-advancing sequence " + sequence);
                     }
                     HEADS.put(key, sequence);
+                    UNCONFIRMED.remove(key);
                     LOGGER.info("LOOM_WORLDSTORE_ONLINE_COMMITTED world={} region={},{} chunk={},{} type={} epoch={} sequence={}",
                             world, region.x, region.z, chunkX, chunkZ, type, epoch, sequence);
                     return;
@@ -375,6 +380,7 @@ public final class LoomWorldStoreOnline {
                             WorldStoreClient.StoredChunk stored = client.readChunk(regionId, chunkX, chunkZ, type, epoch);
                             if (Arrays.equals(stored.payload(), payload)) {
                                 HEADS.put(key, stored.sequence());
+                                UNCONFIRMED.remove(key);
                                 return;
                             }
                             previous = stored.sequence();
@@ -395,6 +401,36 @@ public final class LoomWorldStoreOnline {
                 }
             }
             throw new IOException("WorldStore commit did not converge after conflicts");
+        }
+        } catch (IOException | RuntimeException failure) {
+            UNCONFIRMED.put(key, Boolean.TRUE);
+            if (failure instanceof IOException io) {
+                throw io;
+            }
+            throw new IOException("WorldStore commit failed", failure);
+        }
+    }
+
+    /** Records a failed fenced write even when it failed before reaching the WorldStore commit hook. */
+    public static void noteUnconfirmed(ServerLevel level, int chunkX, int chunkZ,
+                                       MoonriseRegionFileIO.RegionFileType failedType) {
+        if (!ENABLED.get()) {
+            return;
+        }
+        UNCONFIRMED.put(new ChunkKey(WorldUtil.getWorldName(level), chunkX, chunkZ, chunkType(failedType)), Boolean.TRUE);
+    }
+
+    /** Fails a Moonrise flush when any online WorldStore write for this world and payload type is unconfirmed. */
+    public static void requireNoUnconfirmedWrites(ServerLevel level, MoonriseRegionFileIO.RegionFileType expectedType) {
+        if (!ENABLED.get()) {
+            return;
+        }
+        String world = WorldUtil.getWorldName(level);
+        for (ChunkKey key : UNCONFIRMED.keySet()) {
+            if (key.world().equals(world) && fileType(key.type()) == expectedType) {
+                throw new IllegalStateException("online WorldStore has unconfirmed " + expectedType
+                        + " writes for world " + world);
+            }
         }
     }
 

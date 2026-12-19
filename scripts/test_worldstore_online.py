@@ -261,6 +261,23 @@ def run(args, root, children):
         if crashed.process.wait(timeout=60) != 0:
             raise RuntimeError("crash-restart Minecraft server did not stop cleanly")
 
+        # A failed journal commit must make Moonrise flush/save-all fail instead of silently succeeding.
+        failing = launch(command, "minecraft-failing.log", cwd=directory, console=True)
+        failing.wait_line(re.compile(r"Done \("), 300)
+        failing.wait_line(READY, 60)
+        failing.command("forceload add 12800 12800")
+        time.sleep(1)
+        failing.command("setblock 12808 100 12808 stone")
+        time.sleep(0.2)
+        sidecar.process.kill()
+        sidecar.process.wait(timeout=10)
+        fail_offset = failing.log.stat().st_size
+        failing.command("save-all flush")
+        failing.wait_line(re.compile(r"online WorldStore has unconfirmed|commands\.save\.failed|Could not save the world", re.IGNORECASE), 60, fail_offset)
+        print("save-all flush reported the unconfirmed WorldStore write", flush=True)
+        failing.process.kill()
+        failing.process.wait(timeout=30)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -284,7 +301,7 @@ def main():
     if any(child.process.poll() is None for child in children):
         raise RuntimeError("a disposable process was not reaped")
     shutil.rmtree(root)
-    print("PASS: online WorldStore wrote ordinary chunk and POI payloads, reused matching local files, restored removed files, and recovered a committed diamond block after SIGKILL")
+    print("PASS: online WorldStore wrote/restored chunk and POI payloads, recovered a SIGKILL, and surfaced an unconfirmed save-all flush")
 
 
 if __name__ == "__main__":
