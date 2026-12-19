@@ -12,6 +12,7 @@ import net.minecraft.core.UUIDUtil;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.network.Connection;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -361,6 +362,180 @@ final class LoomPlayerSessionTest {
     }
 
     @Test
+    void markFailureBeforePersistenceKeepsSourceSealedAndRetryDoesNotSendAgain() throws Exception {
+        FakeRpc rpc = new FakeRpc();
+        rpc.queryResponse = transferred(PlayerSessionView.State.TARGET_READY);
+        rpc.commitResponse = transferred(PlayerSessionView.State.COMMITTED);
+        rpc.markFailure = new StatusRuntimeException(Status.UNAVAILABLE);
+        install(rpc, "node-a");
+        quiesceReady();
+        MinecraftServer server = sourceServer(rpc);
+
+        CompletionException failure = assertThrows(CompletionException.class,
+                () -> LoomPlayerSession.commit(server, PLAYER, "localhost", 25565).join());
+        assertEquals(Status.Code.UNAVAILABLE,
+                ((StatusRuntimeException) failure.getCause()).getStatus().getCode());
+        assertEquals(List.of("send", "mark"), rpc.events);
+        assertEquals(1, rpc.packets.get());
+        assertEquals(1, rpc.marks.get());
+        assertTrue(rpc.localSentAtMark);
+        assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(SOURCE_REGION.world(), new RegionPos(100, 100)));
+        assertTrue(LoomPlayerMigration.shouldSkipPlayerSave(PLAYER));
+        assertEquals(0, rpc.acquires.get());
+
+        rpc.queryResponse = transferred(PlayerSessionView.State.COMMITTED);
+        rpc.markResponse = transferred(PlayerSessionView.State.COMMITTED, true);
+        rpc.markFailure = null;
+        LoomPlayerSession.commit(server, PLAYER, "localhost", 25565).join();
+
+        assertEquals(List.of("send", "mark", "mark"), rpc.events);
+        assertEquals(1, rpc.packets.get());
+        assertEquals(2, rpc.marks.get());
+        assertEquals(0, rpc.acquires.get());
+        assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
+        assertTrue(LoomPlayerMigration.shouldSkipPlayerSave(PLAYER));
+        assertFalse(LoomPlayerMigration.isRegionQuiesced(SOURCE_REGION.world(), new RegionPos(100, 100)));
+    }
+
+    @Test
+    void lostMarkResponseAfterPersistenceDoesNotRepeatPacketOrMark() throws Exception {
+        FakeRpc rpc = new FakeRpc();
+        rpc.queryResponse = transferred(PlayerSessionView.State.TARGET_READY);
+        rpc.commitResponse = transferred(PlayerSessionView.State.COMMITTED);
+        rpc.markSideEffect = () -> {
+            rpc.queryResponse = transferred(PlayerSessionView.State.COMMITTED, true);
+            rpc.commitResponse = transferred(PlayerSessionView.State.COMMITTED, true);
+        };
+        rpc.markFailure = new StatusRuntimeException(Status.UNAVAILABLE);
+        install(rpc, "node-a");
+        quiesceReady();
+        MinecraftServer server = sourceServer(rpc);
+
+        CompletionException failure = assertThrows(CompletionException.class,
+                () -> LoomPlayerSession.commit(server, PLAYER, "localhost", 25565).join());
+        assertEquals(Status.Code.UNAVAILABLE,
+                ((StatusRuntimeException) failure.getCause()).getStatus().getCode());
+        assertEquals(1, rpc.packets.get());
+        assertEquals(1, rpc.marks.get());
+        assertTrue(LoomPlayerMigration.isRegionQuiesced(SOURCE_REGION.world(), new RegionPos(100, 100)));
+        assertTrue(LoomPlayerMigration.shouldSkipPlayerSave(PLAYER));
+
+        rpc.markFailure = null;
+        rpc.markResponse = transferred(PlayerSessionView.State.COMMITTED, true);
+        LoomPlayerSession.commit(server, PLAYER, "localhost", 25565).join();
+
+        assertEquals(List.of("send", "mark"), rpc.events);
+        assertEquals(1, rpc.packets.get());
+        assertEquals(1, rpc.marks.get());
+        assertEquals(2, rpc.queries.get());
+        assertEquals(0, rpc.acquires.get());
+        assertTrue(LoomPlayerMigration.isPlayerQuiesced(PLAYER));
+        assertTrue(LoomPlayerMigration.shouldSkipPlayerSave(PLAYER));
+        assertFalse(LoomPlayerMigration.isRegionQuiesced(SOURCE_REGION.world(), new RegionPos(100, 100)));
+    }
+
+    @Test
+    void joinFailureBeforeActiveDisconnectsAndTransferRetryUsesRetainedSnapshot(@TempDir Path temp)
+            throws Exception {
+        FakeRpc rpc = new FakeRpc();
+        LoomPlayerSession.Destination destination = cacheCommittedJoin(rpc);
+        rpc.joinFailure = new StatusRuntimeException(Status.UNAVAILABLE);
+        install(rpc);
+        MinecraftServer server = fileServer(temp);
+        LoomPlayerSession.JoinAdmission initial = LoomPlayerSession.beginJoin(server, PLAYER, true);
+        assertTrue(initial.context().transferred());
+        CountDownLatch disconnected = new CountDownLatch(1);
+        Connection connection = mock(Connection.class);
+        ServerPlayer player = joiningPlayer(rpc, connection, disconnected);
+
+        LoomPlayerSession.joinComplete(server, player, connection);
+
+        assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+        assertEquals(1, rpc.joinCompletes.get());
+        assertEquals(1, rpc.prepareJoins.get());
+        assertEquals(1, rpc.disconnectReasons.size());
+        assertTrue(rpc.disconnectReasons.getFirst().contains("source fallback is disabled"));
+        assertEquals(PlayerSessionView.State.COMMITTED, rpc.queryResponse.state());
+        assertEquals(0, rpc.acquires.get());
+
+        LoomPlayerSession.JoinAdmission retry = LoomPlayerSession.beginJoin(server, PLAYER, true);
+        assertTrue(retry.context().transferred());
+        assertFalse(retry.context().recovery());
+        assertEquals(2, rpc.prepareJoins.get());
+        assertEquals(List.of(true, true), rpc.prepareIntents);
+        assertArrayEquals(destination.mapped().playerData(),
+                Files.readAllBytes(temp.resolve("players").resolve(PLAYER + ".dat")));
+        assertArrayEquals(destination.mapped().stats(),
+                Files.readAllBytes(temp.resolve("stats").resolve(PLAYER + ".json")));
+        assertArrayEquals(destination.mapped().advancements(),
+                Files.readAllBytes(temp.resolve("advancements").resolve(PLAYER + ".json")));
+        assertEquals(0, rpc.acquires.get());
+        LoomPlayerSession.cancelJoin(PLAYER, retry);
+    }
+
+    @Test
+    void lostJoinResponseAfterActiveDisconnectsButReconnectDoesNotReplaySnapshot(@TempDir Path temp)
+            throws Exception {
+        FakeRpc rpc = new FakeRpc();
+        cacheCommittedJoin(rpc);
+        rpc.joinSideEffect = () -> {
+            PlayerSessionView committed = rpc.queryResponse;
+            PlayerSessionView active = session(PLAYER, "node-b", "node-a", "node-b",
+                    PlayerSessionView.State.ACTIVE, true, committed.snapshotChecksum(), committed.snapshotSize());
+            rpc.queryResponse = active;
+            rpc.joinResponse = new PrepareJoinResult(active, false, new byte[0]);
+            rpc.joinCompleteResponse = active;
+        };
+        rpc.joinFailure = new StatusRuntimeException(Status.UNAVAILABLE);
+        install(rpc);
+        MinecraftServer server = fileServer(temp);
+        LoomPlayerSession.JoinAdmission initial = LoomPlayerSession.beginJoin(server, PLAYER, true);
+        assertTrue(initial.context().transferred());
+        Files.writeString(temp.resolve("players").resolve(PLAYER + ".dat"), "live-player-data");
+        Files.writeString(temp.resolve("stats").resolve(PLAYER + ".json"), "live-stats");
+        Files.writeString(temp.resolve("advancements").resolve(PLAYER + ".json"), "live-advancements");
+        CountDownLatch disconnected = new CountDownLatch(1);
+        Connection firstConnection = mock(Connection.class);
+        ServerPlayer firstPlayer = joiningPlayer(rpc, firstConnection, disconnected);
+
+        LoomPlayerSession.joinComplete(server, firstPlayer, firstConnection);
+
+        assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+        assertEquals(1, rpc.disconnectReasons.size());
+        assertTrue(rpc.disconnectReasons.getFirst().contains("source fallback is disabled"));
+        assertEquals(PlayerSessionView.State.ACTIVE, rpc.queryResponse.state());
+
+        rpc.joinFailure = null;
+        rpc.joinSideEffect = null;
+        rpc.joinSuccess = new CountDownLatch(1);
+        LoomPlayerSession.JoinAdmission reconnect = LoomPlayerSession.beginJoin(server, PLAYER, false);
+        assertTrue(reconnect.context().transferred());
+        assertFalse(reconnect.context().recovery());
+        assertEquals(2, rpc.prepareJoins.get());
+        assertEquals(List.of(true, false), rpc.prepareIntents);
+        assertEquals("live-player-data", Files.readString(temp.resolve("players").resolve(PLAYER + ".dat")));
+        assertEquals("live-stats", Files.readString(temp.resolve("stats").resolve(PLAYER + ".json")));
+        assertEquals("live-advancements",
+                Files.readString(temp.resolve("advancements").resolve(PLAYER + ".json")));
+
+        CountDownLatch unexpectedDisconnect = new CountDownLatch(1);
+        Connection reconnectConnection = mock(Connection.class);
+        ServerPlayer reconnectPlayer = joiningPlayer(rpc, reconnectConnection, unexpectedDisconnect);
+        LoomPlayerSession.joinComplete(server, reconnectPlayer, reconnectConnection);
+        assertTrue(rpc.joinSuccess.await(5, TimeUnit.SECONDS));
+        assertEquals(2, rpc.joinCompletes.get());
+        assertEquals(2, rpc.prepareJoins.get());
+        assertEquals(1, rpc.disconnectReasons.size());
+        assertEquals(1, unexpectedDisconnect.getCount());
+        assertEquals(0, rpc.acquires.get());
+        assertEquals(PLAYER, rpc.lastJoinPlayer);
+        assertEquals(TRANSFER, rpc.lastJoinTransfer);
+        assertEquals(2, rpc.lastJoinEpoch);
+        assertEquals(reconnect.context().session().snapshotChecksum(), rpc.lastJoinChecksum);
+    }
+
+    @Test
     void sentActiveSourceTombstoneIsIdempotentAndUnsentActiveIsNot() throws Exception {
         FakeRpc rpc = new FakeRpc();
         rpc.queryResponse = transferred(PlayerSessionView.State.ACTIVE);
@@ -467,6 +642,30 @@ final class LoomPlayerSessionTest {
         return server;
     }
 
+    private static LoomPlayerSession.Destination cacheCommittedJoin(FakeRpc rpc) throws Exception {
+        byte[] snapshot = sourceSnapshot().encode();
+        PlayerSessionView metadata = transferred(PlayerSessionView.State.COMMITTED, true, snapshot);
+        rpc.queryResponse = metadata;
+        rpc.joinResponse = new PrepareJoinResult(metadata, true, snapshot);
+        LoomPlayerSession.Destination destination = LoomPlayerSession.restoreDestination(
+                metadata, rpc.joinResponse, target(), null);
+        cacheDestination(destination);
+        return destination;
+    }
+
+    private static ServerPlayer joiningPlayer(FakeRpc rpc, Connection connection, CountDownLatch disconnected) {
+        ServerPlayer player = mock(ServerPlayer.class);
+        when(player.getUUID()).thenReturn(PLAYER);
+        doAnswer(invocation -> {
+            Component reason = invocation.getArgument(0);
+            rpc.disconnectReasons.add(reason.getString());
+            rpc.events.add("disconnect");
+            disconnected.countDown();
+            return null;
+        }).when(connection).disconnect(any(Component.class));
+        return player;
+    }
+
     private static void setField(Object target, Class<?> declaringClass, String name, Object value)
             throws ReflectiveOperationException {
         Field field = declaringClass.getField(name);
@@ -540,15 +739,23 @@ final class LoomPlayerSessionTest {
         private final AtomicInteger acquires = new AtomicInteger();
         private final AtomicInteger prepareJoins = new AtomicInteger();
         private final AtomicInteger marks = new AtomicInteger();
+        private final AtomicInteger joinCompletes = new AtomicInteger();
         private final AtomicInteger packets = new AtomicInteger();
         private final AtomicInteger closes = new AtomicInteger();
         private final List<Boolean> prepareIntents = Collections.synchronizedList(new ArrayList<>());
         private final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        private final List<String> disconnectReasons = Collections.synchronizedList(new ArrayList<>());
         private volatile PlayerSessionView queryResponse;
         private volatile PlayerSessionView acquireResponse;
         private volatile PlayerSessionView commitResponse;
         private volatile PlayerSessionView markResponse;
+        private volatile PlayerSessionView joinCompleteResponse;
         private volatile PrepareJoinResult joinResponse;
+        private volatile RuntimeException markFailure;
+        private volatile RuntimeException joinFailure;
+        private volatile Runnable markSideEffect;
+        private volatile Runnable joinSideEffect;
+        private volatile CountDownLatch joinSuccess;
         private volatile UUID lastPreparePlayer;
         private volatile String lastPrepareTransfer;
         private volatile long lastPrepareEpoch;
@@ -557,6 +764,10 @@ final class LoomPlayerSessionTest {
         private volatile String lastMarkTransfer;
         private volatile long lastMarkEpoch;
         private volatile String lastMarkChecksum;
+        private volatile UUID lastJoinPlayer;
+        private volatile String lastJoinTransfer;
+        private volatile long lastJoinEpoch;
+        private volatile String lastJoinChecksum;
         private volatile boolean localSentAtMark;
         private volatile boolean notFound;
         private volatile CountDownLatch queryRelease;
@@ -616,10 +827,21 @@ final class LoomPlayerSessionTest {
             this.lastMarkEpoch = epoch;
             this.lastMarkChecksum = checksum;
             this.events.add("mark");
+            if (this.markSideEffect != null) this.markSideEffect.run();
+            if (this.markFailure != null) throw this.markFailure;
             return this.markResponse;
         }
         @Override public PlayerSessionView joinComplete(UUID id, String transferId, long epoch, String checksum) {
-            throw new AssertionError("unexpected joinComplete");
+            this.joinCompletes.incrementAndGet();
+            this.lastJoinPlayer = id;
+            this.lastJoinTransfer = transferId;
+            this.lastJoinEpoch = epoch;
+            this.lastJoinChecksum = checksum;
+            this.events.add("joinComplete");
+            if (this.joinSideEffect != null) this.joinSideEffect.run();
+            if (this.joinFailure != null) throw this.joinFailure;
+            if (this.joinSuccess != null) this.joinSuccess.countDown();
+            return this.joinCompleteResponse;
         }
         @Override public void close() { this.closes.incrementAndGet(); }
     }

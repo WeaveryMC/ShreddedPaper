@@ -222,6 +222,108 @@ class RecoveryContractTest(unittest.TestCase):
                                                 self.expectation())
 
 
+class SyntheticFailureWindowMatrixTest(unittest.TestCase):
+    def setUp(self):
+        self.cases = {case["name"]: case for case in RUNNER.SYNTHETIC_TRANSFER_FAILURE_MATRIX}
+
+    def evidence(self, case):
+        identity = {"actor": case["actor"], "player": PLAYER_UUID,
+                    "transferId": TRANSFER_ID, "epoch": 2, "checksum": CHECKSUM}
+        return {
+            "recorded": dict(identity), "initial": dict(identity), "retry": dict(identity),
+            "events": [MIGRATION.event(kind.split(":", 1)[1], kind.split(":", 1)[0], {})
+                       for kind in case["expected"]],
+            "after_failure": dict(case["after_failure"]),
+            "after_retry": dict(case["after_retry"]),
+            "cleanup_assertions": dict(case["cleanup_assertions"]), "process_crash": False}
+
+    def assertRejected(self, case, evidence):
+        with self.assertRaises(MIGRATION.MigrationError):
+            RUNNER.validate_synthetic_failure_window(case["name"], evidence)
+
+    def test_four_windows_are_valid_synthetic_contracts_only(self):
+        self.assertEqual(set(self.cases), {
+            "mark-before-persistence", "mark-after-persistence-response-loss",
+            "join-before-persistence", "join-after-persistence-response-loss"})
+        for case in self.cases.values():
+            with self.subTest(window=case["name"]):
+                summary = RUNNER.validate_synthetic_failure_window(
+                    case["name"], self.evidence(case))
+                self.assertEqual(summary["validation_scope"], "synthetic-contract-only")
+                self.assertFalse(summary["process_crash_validated"])
+                self.assertFalse(summary["real_cleanup_proven"])
+
+    def test_missing_duplicate_reordered_and_forbidden_events_are_rejected(self):
+        for case in self.cases.values():
+            for index, expected in enumerate(case["expected"]):
+                with self.subTest(window=case["name"], mutation="missing", expected=expected):
+                    evidence = self.evidence(case)
+                    evidence["events"].pop(index)
+                    self.assertRejected(case, evidence)
+                with self.subTest(window=case["name"], mutation="duplicate", expected=expected):
+                    evidence = self.evidence(case)
+                    evidence["events"].append(evidence["events"][index])
+                    self.assertRejected(case, evidence)
+            with self.subTest(window=case["name"], mutation="reordered"):
+                evidence = self.evidence(case)
+                evidence["events"].reverse()
+                self.assertRejected(case, evidence)
+            for kind in case["forbidden"]:
+                with self.subTest(window=case["name"], forbidden=kind):
+                    evidence = self.evidence(case)
+                    evidence["events"].append(event(kind, "A"))
+                    self.assertRejected(case, evidence)
+
+    def test_wrong_intent_and_every_identity_drift_are_rejected(self):
+        replacements = {
+            "actor": "node-c", "player": "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "transferId": "fedcba9876543210fedcba9876543210", "epoch": 3,
+            "checksum": "b" * 64}
+        for case in self.cases.values():
+            for field, replacement in replacements.items():
+                for labels in (("retry",), ("initial", "retry")):
+                    with self.subTest(window=case["name"], field=field, labels=labels):
+                        evidence = self.evidence(case)
+                        for label in labels:
+                            evidence[label][field] = replacement
+                        self.assertRejected(case, evidence)
+        intents = (
+            ("join-before-persistence", "control:prepare_transfer_retry", "control:prepare_login"),
+            ("join-after-persistence-response-loss", "control:prepare_login",
+             "control:prepare_transfer_retry"))
+        for name, expected, wrong in intents:
+            with self.subTest(window=name, intent="wrong"):
+                case = self.cases[name]
+                evidence = self.evidence(case)
+                evidence["events"] = [event(wrong.split(":", 1)[1], wrong.split(":", 1)[0])
+                                        if f"{record.side}:{record.kind}" == expected else record
+                                        for record in evidence["events"]]
+                self.assertRejected(case, evidence)
+
+    def test_state_cleanup_and_process_crash_contradictions_are_rejected(self):
+        for case in self.cases.values():
+            for phase in ("after_failure", "after_retry"):
+                for key, wanted in case[phase].items():
+                    with self.subTest(window=case["name"], phase=phase, field=key):
+                        evidence = self.evidence(case)
+                        if isinstance(wanted, bool):
+                            evidence[phase][key] = not wanted
+                        elif isinstance(wanted, int):
+                            evidence[phase][key] = wanted + 1
+                        else:
+                            evidence[phase][key] = "CORRUPT"
+                        self.assertRejected(case, evidence)
+            for key in case["cleanup_assertions"]:
+                with self.subTest(window=case["name"], cleanup=key):
+                    evidence = self.evidence(case)
+                    evidence["cleanup_assertions"][key] = False
+                    self.assertRejected(case, evidence)
+            with self.subTest(window=case["name"], crash=True):
+                evidence = self.evidence(case)
+                evidence["process_crash"] = True
+                self.assertRejected(case, evidence)
+
+
 class StaticSafetyContractTest(unittest.TestCase):
     def test_ssh_host_keeps_process_and_file_methods(self):
         for method in ("launch_process", "pull_files", "existing_files", "region_directory"):
@@ -735,6 +837,10 @@ class SshLongTimeoutRetryTest(unittest.TestCase):
 
 
 class SshShortTimeoutRetryTest(unittest.TestCase):
+    def test_retry_delay_is_bounded(self):
+        self.assertEqual([RUNNER.ssh_retry_delay(value) for value in (1, 2, 3, 100)], [1, 2, 2, 2])
+        self.assertEqual(RUNNER.SSH_MAX_ATTEMPTS, 6)
+
     def test_short_ssh_timeout_is_retried_with_a_bounded_attempt_count(self):
         failures = [subprocess.TimeoutExpired("ssh", 60), subprocess.TimeoutExpired("ssh", 60)]
         with mock.patch.object(RUNNER.subprocess, "run", side_effect=failures + [RUNNER._Completed(0, b"ok", b"")]) as run, \
