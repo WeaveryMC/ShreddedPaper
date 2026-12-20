@@ -1,23 +1,39 @@
 --- a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
 +++ b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
-@@ -10,6 +_,7 @@
+@@ -10,6 +10,9 @@
  import java.util.Map;
  import java.util.Set;
  import java.util.logging.Level;
 +import io.multipaper.shreddedpaper.threading.SynchronousPluginExecution;
++import io.multipaper.shreddedpaper.threading.ShreddedPaperTickThread;
++import net.minecraft.server.MinecraftServer;
  import org.bukkit.Server;
  import org.bukkit.Warning;
  import org.bukkit.event.Event;
-@@ -36,7 +_,7 @@
+@@ -32,11 +35,20 @@
+         this.server = server;
+     }
+ 
++    private boolean isMainOrRegionThread() {
++        MinecraftServer minecraftServer = MinecraftServer.getServer();
++        if (minecraftServer == null) {
++            return this.server.isPrimaryThread();
++        }
++        return Thread.currentThread() == minecraftServer.getRunningThread()
++                || ShreddedPaperTickThread.isShreddedPaperTickThread();
++    }
++
+     // SimplePluginManager
      public void callEvent(@NotNull Event event) {
-         if (event.isAsynchronous() && this.server.isPrimaryThread()) {
+-        if (event.isAsynchronous() && this.server.isPrimaryThread()) {
++        if (event.isAsynchronous() && this.isMainOrRegionThread()) {
              throw new IllegalStateException(event.getEventName() + " may only be triggered asynchronously.");
 -        } else if (!event.isAsynchronous() && !this.server.isPrimaryThread() && !this.server.isStopping()) {
 +        } else if (!event.isAsynchronous() && this.server != null && !this.server.isPrimaryThread() && !this.server.isStopping()) {
              throw new IllegalStateException(event.getEventName() + " may only be triggered synchronously.");
          }
  
-@@ -49,7 +_,15 @@
+@@ -49,7 +61,15 @@
              }
  
              try {
