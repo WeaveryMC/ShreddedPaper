@@ -41,6 +41,10 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean playerMigrationEnabled = false;
         @Comment("Replicate complete player-data snapshots to the Loom player-session authority on player saves and restore newer snapshots from another source node on join. Requires a --player-sessions sidecar, coordinator --player-session-store plus --coordinator-metadata (Region placement/live-lease authorization for Claim/Takeover/PutPlayerData), and optimizations.writePlayerSavesAsync=false. Cannot be combined with player-migration-enabled; login runs an owner/epoch gate (Query/Claim or Acquire/Takeover) before reading remote data and publishes with expected-version CAS and the player's current Region.")
         public boolean playerDataReplicationEnabled = false;
+        @Comment("Opt-in recovery when a replicated player-data snapshot is explicitly corrupt (decode/checksum/size failure): quarantine it and allow the authority previous version, preserved local files, or a fresh start instead of failing login forever. Default false keeps fail-closed behavior for production data safety; enable only with operator awareness of the data rollback tradeoff.")
+        public boolean playerDataRestoreFallbackEnabled = false;
+        @Comment("Maximum number of restore-backup and quarantined-snapshot records kept per player (clamped to 1-50). Older records are pruned after each new backup or quarantine.")
+        public int playerDataBackupRetention = 5;
         @Comment("Isolated single-chunk and full-Region WorldStore crash experiments. Never enable on an existing world.")
         public boolean worldStoreProbeEnabled = false;
         @Comment("""
