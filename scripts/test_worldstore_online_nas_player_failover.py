@@ -8,7 +8,12 @@ public Loom static relay (/p2p-circuit); the VPS relay is started/stopped
 externally by the captain against the fixed peer IDs recorded in summary.
 This update covers JVM PR #42 / Loom PR #49-#51 fencing and relay without
 touching the real NAS or VPS; local verification is py_compile, --help and
-log-mode parser/assertion tests against archived local evidence.
+log-mode parser/assertion tests against archived local evidence.  For strict
+watchdog reruns, --paper-io-threads writes chunk-system.io-threads and
+worker-threads to config/paper-global.yml on every server, and
+--node-b-local-authority optionally points only the node-b (same-host) sidecar
+at the coordinator loopback direct address while node-a/node-c/node-d sidecars
+stay on the relay circuit and node-b still registers with the relay.
 
 Flow (node-a and node-b own Region 100,100; node-c owns 112,100 and node-d
 owns 124,100, all three dimensions; Loom PR #49/#50 a4c2954f + ShreddedPaper
@@ -22,15 +27,20 @@ PR #42 JVM fencing):
      ACL must include relay_acl_peers; coordinator metadata assigns 100,100 to
      node-a (initial, active), 112,100 to node-c and 124,100 to node-d, and
      the script verifies that metadata through `loom-coordinator status` first;
+     config/paper-global.yml is written for every server with
+     chunk-system.io-threads/worker-threads = --paper-io-threads (default 4);
   2. the legacy player-session store directory is removed and verified absent
      on node-b before startup (clean sessions.db, no format 1 player_data);
      node-b starts the coordinator with --player-session-store,
      --coordinator-metadata, --relay <relay> --hole-punch --wait-for-relay 30s
      while keeping local --listen, and parses/validates relay_address as
      <relay>/p2p-circuit/p2p/<coordinator-peer>; four sidecars use that circuit
-     as --authority, run with --player-sessions --relay --hole-punch
-     --wait-for-relay 30s, and node-a/node-c/node-d start online WorldStore
-     servers; node-b stays standby;
+     as --authority (unless --node-b-local-authority, which points only the
+     node-b same-host sidecar at coordinator /ip4/127.0.0.1/udp/<listen-port>/
+     quic-v1/p2p/<coordinator-peer> while keeping node-b --relay/--hole-punch
+     relay registration; node-a/node-c/node-d stay on the relay circuit), run
+     with --player-sessions --relay --hole-punch --wait-for-relay 30s, and
+     node-a/node-c/node-d start online WorldStore servers; node-b stays standby;
   3. a real LoomRealPlayerClient JVM joins node-a through an SSH loopback
      tunnel, places a gold block at 12806,101,12806 and disconnects; node-a logs
      LOOM_PLAYER_DATA_SESSION_ACQUIRED epoch=1 node=node-a and
@@ -83,7 +93,18 @@ Known boundaries (agreed with t1 world-meta and t4 verifier):
     punching is requested but its success is not proven by this acceptance
     (fallback is the relay circuit); SSH management/EasyTier hosts remain in
     `nodes`, while the client game-port tunnel continues to use
-    --tunnel-relay-host/--tunnel-relay-key on the VPS.
+    --tunnel-relay-host/--tunnel-relay-key on the VPS;
+  * --node-b-local-authority is a same-host optimization only (coordinator and
+    node-b sidecar share node-b): only that sidecar uses the loopback direct
+    authority; node-a/c/d remain on the relay circuit and node-b still
+    registers with the relay.  It is independent of relay fallback validation
+    and defaults off; summary records node_b_authority_mode=loopback-direct|relay
+    and still asserts no_easytier_loom_addresses=true.  --paper-io-threads
+    writes a partial paper-global.yml (chunk-system only) that was locally
+    validated against ShreddedPaper 26.3 / Paper _version 31: Paper fills the
+    missing defaults, rewrites the file and logs "Paper is using N worker
+    threads, N I/O threads"; each server's READY path asserts that log line
+    matches --paper-io-threads.
 
 Usage:
   python3 -B scripts/test_worldstore_online_nas_player_failover.py
@@ -95,7 +116,8 @@ Usage:
       [--tunnel-relay-host <VPS_HOST> --tunnel-relay-key <key>]  # VPS game-port tunnel
       [--vanilla-jar /path/to/mojang_26.3.jar]
       [--evidence-dir logs/m2-nas-player-failover-evidence-YYYYMMDD-HHMMSS]
-      [--skip-deploy] [--check-stale-node-a] [--fail-on-watchdog]
+      [--paper-io-threads 4] [--node-b-local-authority]
+      [--fail-on-watchdog] [--skip-deploy] [--check-stale-node-a]
 
 Prerequisites: Go (to build Loom PR #49-#51 and loom-transport; or pass
 --loom-transport-bin), an SSH login that reaches node-a..node-d, Java 25 at the
@@ -110,7 +132,11 @@ fencing build; --loom must be a Loom checkout at PR #49/#51 (fencing + static
 relay support) and is checked for playerDataFormatVersion=2, Claim/Takeover/
 QueryPlayerData and --relay/--hole-punch/--wait-for-relay/relay_address.
 --skip-deploy requires pre-deployed M3 fencing+relay binaries at --remote-bin
-and the PR #42 paperclip jar at <remote-root>/common/paperclip.jar.
+and the PR #42 paperclip jar at <remote-root>/common/paperclip.jar.  For strict
+watchdog reruns pair --paper-io-threads (default 4) with a ShreddedPaper build
+containing PR #44 (remove per-write AuthorizeWrite) and --fail-on-watchdog;
+--node-b-local-authority is optional and isolates the same-host node-b path
+without disabling relay fallback coverage for node-a/node-c/node-d.
 '''
 
 import argparse
@@ -374,6 +400,47 @@ def parse_coordinator_relay_address(text, coordinator_peer, relay_multiaddr, for
     return validate_relay_circuit(match.group(1), coordinator_peer, relay_multiaddr, 'coordinator relay_address', forbidden_hosts)
 
 
+def parse_coordinator_listen_addresses(text):
+    match = re.search(r'"listen_addresses"\s*:\s*\[(.*?)\]', text, re.S)
+    if not match:
+        raise RuntimeError('coordinator did not report listen_addresses in startup JSON/log: ' + text[-1500:])
+    return re.findall(r'"([^"]+)"', match.group(1))
+
+
+def parse_coordinator_local_udp_port(text):
+    addresses = parse_coordinator_listen_addresses(text)
+    ports = []
+    for address in addresses:
+        if '/p2p-circuit' in address:
+            continue
+        match = re.search(r'/udp/(\d+)/quic-v1(?:/p2p/[A-Za-z0-9]+)?$', address)
+        if match:
+            port = int(match.group(1))
+            if port > 0 and port not in ports:
+                ports.append(port)
+    if not ports:
+        raise RuntimeError('coordinator listen_addresses contains no local UDP QUIC port: ' + str(addresses))
+    if len(ports) > 1:
+        raise RuntimeError('coordinator listen_addresses contains multiple local UDP QUIC ports: ' + str(ports))
+    return ports[0], addresses
+
+
+def coordinator_loopback_direct_address(port, coordinator_peer):
+    return f'/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{coordinator_peer}'
+
+
+def validate_loopback_direct_address(address, port, peer_id, forbidden_hosts=()):
+    expected = coordinator_loopback_direct_address(port, peer_id)
+    if address != expected:
+        raise RuntimeError('loopback direct authority has unexpected form: ' + address)
+    if '/p2p-circuit' in address or '10.126.126.' in address:
+        raise RuntimeError('loopback direct authority must not use a relay circuit or EasyTier address: ' + address)
+    for host in forbidden_hosts:
+        if host and host in address:
+            raise RuntimeError('loopback direct authority must not contain the EasyTier SSH host ' + host + ': ' + address)
+    return address
+
+
 def parse_sidecar_startup(text, node_peer, relay_multiaddr, forbidden_hosts=()):
     grpc_match = re.search(r'"grpc_address"\s*:\s*"([^"]+)"', text)
     relay_match = re.search(r'"relay_address"\s*:\s*"([^"]+)"', text)
@@ -537,6 +604,25 @@ def server_properties(server_port, level_type):
     if level_type:
         lines.append(f'level-type={level_type}')
     return '\n'.join(lines) + '\n'
+
+
+def paper_global_config(threads):
+    return (
+        '# Written by the M3 NAS acceptance script for strict watchdog/perf reruns.' + '\n'
+        '# Partial global config: Paper fills missing keys with defaults and upgrades _version.' + '\n'
+        '# Locally validated with ShreddedPaper 26.3 / Paper global config _version 31;' + '\n'
+        '# the server log should show: Paper is using ' + str(threads) + ' worker threads, ' + str(threads) + ' I/O threads' + '\n'
+        'chunk-system:' + '\n'
+        '  io-threads: ' + str(threads) + '\n'
+        '  worker-threads: ' + str(threads) + '\n'
+    )
+
+
+def verify_paper_thread_log(text, threads, label):
+    expected = f'Paper is using {threads} worker threads, {threads} I/O threads'
+    if expected not in text:
+        raise RuntimeError(label + ' did not report expected Paper chunk-system threads (' + expected + '); config/paper-global.yml may not have loaded')
+    return expected
 
 
 def shreddedpaper_config(node, owned_region, restore_timeout_ms):
@@ -853,7 +939,8 @@ def wait_server_ready(args, nas, node, directory, name, timeout):
         raise RuntimeError(f'{node} logged startup failure while becoming READY: {failed.group(0)}')
     replication = re.compile(r'LOOM_PLAYER_DATA_REPLICATION_ENABLED node=' + re.escape(name) + r'\b')
     nas.wait_log(node, log_path, replication, 60, f'{node} player-data replication enablement', offset=0)
-    nas.wait_log(node, log_path, re.compile(r'Done \('), 180, f'{node} server Done', offset=0)
+    _, text = nas.wait_log(node, log_path, re.compile(r'Done \('), 180, f'{node} server Done', offset=0)
+    verify_paper_thread_log(text, getattr(args, 'paper_io_threads', 4), node)
     pid_file = args.remote_root + '/' + directory + '/server.pid'
     if not nas.pid_alive(node, pid_file):
         raise RuntimeError(f'{node} server exited right after READY: ' + nas.tail_log(node, log_path, 3000))
@@ -1064,6 +1151,7 @@ def prepare_server_configs(args, nas, ctx):
         ('node-c', 'server-c', 'node-c', '112,100', None, True),
         ('node-d', 'server-d', 'node-d', '124,100', None, True),
     )
+    paper_written = {}
     for node, directory, name, region, level_type, foreground in specs:
         server_dir = root + '/' + directory
         cache = server_dir + '/cache'
@@ -1073,12 +1161,33 @@ def prepare_server_configs(args, nas, ctx):
         nas.write(node, server_dir + '/eula.txt', 'eula=true' + chr(10))
         nas.write(node, server_dir + '/server.properties', server_properties(args.server_port, level_type))
         nas.write(node, server_dir + '/shreddedpaper.yml', shreddedpaper_config(name, region, args.restore_timeout_ms))
+        paper_global_path = server_dir + '/config/paper-global.yml'
+        nas.write(node, paper_global_path, paper_global_config(args.paper_io_threads))
+        if not nas.exists(node, paper_global_path):
+            raise RuntimeError(f'{node} paper-global.yml was not created at {paper_global_path}')
+        paper_written[node] = paper_global_path
         nas.run(node, f'ln -sf {shlex.quote(vanilla_source)} {shlex.quote(vanilla_link)}', timeout=30)
         script_name = 'start-' + directory.split('-')[1] + '.sh'
         script_path = root + '/' + script_name
         nas.write(node, script_path, server_script(args.javas[node], common + '/paperclip.jar', server_dir, foreground))
         nas.run(node, f'chmod 700 {shlex.quote(script_path)}', timeout=30)
-    print('server directories, properties, shreddedpaper.yml and start scripts are written', flush=True)
+    ctx.summary['io_threads'] = args.paper_io_threads
+    ctx.summary['worker_threads'] = args.paper_io_threads
+    ctx.summary['paper_global_config_written'] = {node: {'path': path, 'status': 'written'} for node, path in paper_written.items()}
+    ctx.summary['paper_global_config_written_all'] = len(paper_written) == len(NODE_NAMES)
+    ctx.summary['paper_global_config'] = {
+        'path': 'config/paper-global.yml',
+        'io_threads': args.paper_io_threads,
+        'worker_threads': args.paper_io_threads,
+        'written': dict(paper_written),
+        'written_nodes': list(paper_written),
+        'all_written': len(paper_written) == len(NODE_NAMES),
+        'partial_yaml': True,
+        'content_note': 'only chunk-system io-threads/worker-threads are written; Paper fills missing defaults and upgrades _version (validated locally with ShreddedPaper 26.3 / Paper _version 31)',
+        'expected_log_line': f'[MoonriseCommon] Paper is using {args.paper_io_threads} worker threads, {args.paper_io_threads} I/O threads',
+        'runtime_assertion': 'wait_server_ready asserts every server log contains expected_log_line before READY completes',
+    }
+    print(f'server directories, properties, shreddedpaper.yml, config/paper-global.yml (io-threads={args.paper_io_threads}, worker-threads={args.paper_io_threads}) and start scripts are written', flush=True)
 
 
 def start_authority(args, nas, ctx):
@@ -1112,6 +1221,7 @@ def start_authority(args, nas, ctx):
     start_detached(nas, 'node-b', args, command, log_path, root + '/coordinator.pid')
     _, text = nas.wait_log('node-b', log_path, re.compile(r'"relay_address"\s*:\s*"[^"]+"'), 90, 'coordinator relay registration (--wait-for-relay 30s)', offset=0)
     authority = parse_coordinator_relay_address(text, ctx.peers['coordinator'], args.relay_multiaddr, forbidden_hosts=(args.hosts['node-b'],))
+    local_udp_port, listen_addresses = parse_coordinator_local_udp_port(text)
     if not nas.pid_alive('node-b', root + '/coordinator.pid'):
         raise RuntimeError('coordinator exited during startup: ' + nas.tail_log('node-b', log_path, 4000))
     sessions_db = sessions_dir + '/sessions.db'
@@ -1119,22 +1229,67 @@ def start_authority(args, nas, ctx):
         raise RuntimeError('coordinator did not create fresh player-session sessions.db at ' + sessions_db)
     ctx.summary['player_session_store']['sessions_db_created'] = True
     ctx.summary['coordinator_flags'] = {'player_session_store': True, 'coordinator_metadata': True, 'relay': True, 'hole_punch': True, 'wait_for_relay': '30s', 'listen': '/ip4/0.0.0.0/udp/0/quic-v1'}
+    ctx.summary['coordinator_listen_addresses'] = listen_addresses
+    ctx.summary['coordinator_local_udp_port'] = local_udp_port
+    ctx.coordinator_local_udp_port = local_udp_port
     ctx.authority = authority
     ctx.summary['authority'] = authority
     ctx.summary['authority_transport'] = 'loom-relay-circuit'
     ctx.summary['coordinator_relay_address'] = authority
-    ctx.summary['coordinator_direct_authority_used'] = False
-    ctx.summary['no_easytier_loom_addresses'] = '10.126.126.' not in authority and args.hosts['node-b'] not in authority
+    local_authority = bool(getattr(args, 'node_b_local_authority', False))
+    if local_authority:
+        loopback_authority = coordinator_loopback_direct_address(local_udp_port, ctx.peers['coordinator'])
+        validate_loopback_direct_address(loopback_authority, local_udp_port, ctx.peers['coordinator'], forbidden_hosts=tuple(args.hosts.values()))
+        ctx.node_b_loopback_authority = loopback_authority
+        ctx.summary['node_b_authority_mode'] = 'loopback-direct'
+        ctx.summary['node_b_authority'] = loopback_authority
+        ctx.summary['node_b_authority_transport'] = 'loopback-direct'
+        ctx.summary['coordinator_loopback_direct_address'] = loopback_authority
+        ctx.summary['coordinator_direct_authority_used'] = True
+        ctx.summary['coordinator_direct_authority_used_by'] = ['node-b']
+        ctx.summary['node_b_local_authority_note'] = ('same-host optimization only: node-b sidecar dials coordinator loopback direct address; '
+                                                       'node-a/node-c/node-d sidecars still use the coordinator relay circuit; node-b sidecar keeps '
+                                                       '--relay/--hole-punch and still registers with the relay; independent of relay fallback verification')
+        print(f'node-b sidecar authority mode: loopback-direct ({loopback_authority})', flush=True)
+    else:
+        loopback_authority = None
+        ctx.node_b_loopback_authority = None
+        ctx.summary['node_b_authority_mode'] = 'relay'
+        ctx.summary['node_b_authority'] = authority
+        ctx.summary['node_b_authority_transport'] = 'loom-relay-circuit'
+        ctx.summary['coordinator_direct_authority_used'] = False
+        ctx.summary['coordinator_direct_authority_used_by'] = []
+        ctx.summary['node_b_local_authority_note'] = 'disabled; all four sidecars use the coordinator relay circuit'
+    no_easytier = '10.126.126.' not in authority and args.hosts['node-b'] not in authority
+    if loopback_authority:
+        no_easytier = no_easytier and '10.126.126.' not in loopback_authority and not any(host in loopback_authority for host in args.hosts.values())
+    if not no_easytier:
+        raise RuntimeError('a Loom authority address contains an EasyTier management host')
+    ctx.summary['no_easytier_loom_addresses'] = True
     print(f'coordinator authority (loom relay circuit): {authority}', flush=True)
 
 
 def start_sidecars(args, nas, ctx):
     root = args.remote_root
     sidecar = shlex.quote(args.remote_bin + '/loom-sidecar')
+    local_authority = bool(getattr(args, 'node_b_local_authority', False))
+    if local_authority:
+        loopback_authority = getattr(ctx, 'node_b_loopback_authority', None)
+        if not loopback_authority:
+            raise RuntimeError('--node-b-local-authority requested but the coordinator loopback direct authority was not prepared')
+        local_udp_port = getattr(ctx, 'coordinator_local_udp_port', None) or ctx.summary.get('coordinator_local_udp_port')
+        if not local_udp_port:
+            raise RuntimeError('--node-b-local-authority requires the parsed coordinator local UDP port')
+        validate_loopback_direct_address(loopback_authority, local_udp_port, ctx.peers['coordinator'], forbidden_hosts=tuple(args.hosts.values()))
+    else:
+        loopback_authority = None
+    sidecar_authorities = {}
     for node in NODE_NAMES:
+        authority = loopback_authority if (local_authority and node == 'node-b') else ctx.authority
+        sidecar_authorities[node] = authority
         identity = shlex.quote(root + '/keys/' + node + '.key')
         command = ' '.join([sidecar, '--identity', identity, '--node-id', node,
-                            '--authority', shlex.quote(ctx.authority), '--player-sessions',
+                            '--authority', shlex.quote(authority), '--player-sessions',
                             '--relay', shlex.quote(args.relay_multiaddr), '--hole-punch',
                             '--wait-for-relay', '30s',
                             '--listen', '/ip4/0.0.0.0/udp/0/quic-v1', '--grpc', '127.0.0.1:50051'])
@@ -1154,18 +1309,32 @@ def start_sidecars(args, nas, ctx):
     ctx.summary['sidecar_relay_addresses'] = sidecar_relay
     ctx.summary['sidecars_relay_registered'] = [node for node in NODE_NAMES if sidecar_relay[node]['relay_registered']]
     ctx.summary['sidecars_relay_missing'] = sidecar_missing
+    ctx.summary['sidecar_authorities'] = sidecar_authorities
     ctx.summary['sidecar_authority'] = ctx.authority
-    ctx.summary['sidecar_authority_matches_coordinator_relay'] = True
-    ctx.summary['sidecar_flags_runtime'] = {'authority': ctx.authority, 'relay': args.relay_multiaddr, 'hole_punch': True, 'wait_for_relay': '30s'}
-    no_easytier = '10.126.126.' not in ctx.authority
-    for node, info in sidecar_relay.items():
-        if info['relay_address'] and '10.126.126.' in info['relay_address']:
+    ctx.summary['sidecar_relay_authority_nodes'] = [node for node in NODE_NAMES if sidecar_authorities[node] == ctx.authority]
+    ctx.summary['sidecar_authority_matches_coordinator_relay'] = all(sidecar_authorities[node] == ctx.authority for node in NODE_NAMES)
+    ctx.summary['node_b_authority_mode'] = 'loopback-direct' if local_authority else 'relay'
+    ctx.summary['node_b_authority'] = sidecar_authorities['node-b']
+    ctx.summary['node_b_relay_registration_preserved'] = True
+    ctx.summary['node_b_relay_registered'] = bool(sidecar_relay['node-b']['relay_registered'])
+    ctx.summary['sidecar_flags_runtime'] = {'authority': ctx.authority, 'authorities': sidecar_authorities,
+                                             'relay': args.relay_multiaddr, 'hole_punch': True, 'wait_for_relay': '30s',
+                                             'node_b_authority_mode': ctx.summary['node_b_authority_mode']}
+    no_easytier = True
+    checked_addresses = [ctx.authority] + list(sidecar_authorities.values())
+    for info in sidecar_relay.values():
+        if info['relay_address']:
+            checked_addresses.append(info['relay_address'])
+    for address in checked_addresses:
+        if '10.126.126.' in address or any(host and host != '127.0.0.1' and host in address for host in args.hosts.values()):
             no_easytier = False
-    ctx.summary['no_easytier_loom_addresses'] = no_easytier
+    if not no_easytier:
+        raise RuntimeError('a Loom authority or relay address contains an EasyTier management host: ' + json.dumps(checked_addresses))
+    ctx.summary['no_easytier_loom_addresses'] = True
     if sidecar_missing:
         ctx.summary['sidecar_relay_warning'] = 'sidecar startup JSON lacked relay_address for: ' + ', '.join(sidecar_missing)
         print('WARNING: sidecar startup JSON lacked relay_address for: ' + ', '.join(sidecar_missing), flush=True)
-    print('four sidecars are ready with player-session authority proxy over loom relay circuit', flush=True)
+    print('four sidecars are ready with player-session authority proxy (node_b_authority_mode=' + ctx.summary['node_b_authority_mode'] + ')', flush=True)
 
 
 def start_initial_servers(args, nas, ctx):
@@ -2045,6 +2214,10 @@ def parse_args():
     parser.add_argument('--supervisor-key', default=None,
                         help='remote path on node-b of the SSH key used by loom-failover; default <remote-root>/keys/node-b-supervisor')
     parser.add_argument('--server-port', type=int, default=25575)
+    parser.add_argument('--paper-io-threads', type=int, default=4,
+                        help='write config/paper-global.yml chunk-system.io-threads and worker-threads for every server before startup (default: 4)')
+    parser.add_argument('--node-b-local-authority', action='store_true',
+                        help='same-host optimization: point only the node-b sidecar --authority at coordinator /ip4/127.0.0.1/udp/<listen-port>/quic-v1/p2p/<coordinator-peer>; node-a/c/d stay on relay circuit; node-b still registers with the relay')
     parser.add_argument('--restore-timeout-ms', type=int, default=60000)
     parser.add_argument('--goarch', default='amd64', help='GOARCH for Loom binaries built for the NAS nodes')
     parser.add_argument('--loom-transport-bin', type=lambda value: Path(value).resolve(strict=True), default=None,
@@ -2094,6 +2267,8 @@ def parse_args():
         parser.error('--ssh-port must be between 1 and 65535')
     if not (1 <= args.server_port <= 65535):
         parser.error('--server-port must be between 1 and 65535')
+    if args.paper_io_threads <= 0:
+        parser.error('--paper-io-threads must be positive')
     if args.restore_timeout_ms <= 0:
         parser.error('--restore-timeout-ms must be positive')
     for name in ('remote_root', 'remote_bin'):
