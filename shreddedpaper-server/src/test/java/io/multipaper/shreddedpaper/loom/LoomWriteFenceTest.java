@@ -301,4 +301,20 @@ final class LoomWriteFenceTest {
         assertTrue(LoomWriteFence.isClosed(world, 9, 9));
         assertFalse(LoomWriteFence.hasAuthorizer(world, 9, 9));
     }
+
+    @Test
+    void staleCommitGuardOutcomeIsRecordedOnceWithoutAuthorizationFailure() {
+        String world = "fence-stale-guard-world";
+        LoomWriteFence.armRegion(world, 2, 2, 3, (writeWorld, cx, cz, epoch) -> { });
+        long discardedBefore = LoomWriteFence.discardedWrites();
+        long authorizationFailuresBefore = LoomWriteFence.authorizationFailures();
+        try (LoomWriteFence.CommitGuard guard = LoomWriteFence.beginCommit(
+                world, 2 << RegionPos.REGION_SHIFT, 2 << RegionPos.REGION_SHIFT, 3)) {
+            guard.stale();
+            guard.stale();
+        }
+        assertEquals(discardedBefore + 1, LoomWriteFence.discardedWrites());
+        assertEquals(authorizationFailuresBefore, LoomWriteFence.authorizationFailures());
+        LoomWriteFence.closeRegion(world, 2, 2);
+    }
 }

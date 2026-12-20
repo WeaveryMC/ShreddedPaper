@@ -127,6 +127,22 @@ Run the acceptance test in disposable loopback worlds with Java 25 or newer:
 python3 -I scripts/test_worldstore_startup_restore.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
+## Online-save performance notes (M3)
+
+With online WorldStore write-through, the per-chunk local lease/epoch check happens inside the JVM, while the authoritative lease/epoch is still revalidated by the sidecar/authority inside CommitChunk's `WithWritableLease`; an unreachable sidecar must never become a silent local commit. Moonrise's I/O-thread default is conservative: `chunk-system.io-threads: -1` becomes 1, so every chunk save is serialized on that I/O thread. Configure it explicitly for the host in `config/paper-global.yml`:
+
+```yaml
+chunk-system:
+  io-threads: 4   # recommended 4; 4–8 on larger hosts
+  worker-threads: 4
+```
+
+- `io-threads` controls chunk save/load I/O concurrency; `worker-threads` controls compression/generation worker tasks. Size both to the host cores and shared-disk capability.
+- Raising concurrency does not relax leases, epoch fencing, stale discard, or UNCONFIRMED failure semantics. Check the authority/WorldStore bbolt fsync capacity and RPC timeouts before raising it.
+- Unchanged payloads take the local digest shortcut only after an authoritative `ReadRegionHead` lease/epoch/expiry check; an old owner, expired lease, or unreachable sidecar cannot become a silent local commit. The local authorizer also rejects expired leases as defense-in-depth.
+- In the original baseline, a 1232–1236-chunk shutdown save was limited by one I/O thread plus two ordered RPCs per changed chunk. Each chunk now has one CommitChunk, but still pays one bbolt transaction/fsync. JVM-side `CommitBatch` is the next throughput step.
+- The startup log prints `Paper is using X worker threads, Y I/O threads`; online WorldStore READY also warns when the Moonrise I/O-thread count is below 4.
+
 ## Limits
 
 This is **not yet a distributed world implementation**. It does not continuously replicate live chunks, entities, block entities, players, level metadata, or plugin state. Independent world directories do not become a shared world-store merely because two JVMs tick disjoint Regions. Two JVMs must not tick the same Region or overlapping tick footprints concurrently, and cross-Region consistency is not provided. Ownership cleanup can wait for active commit RPCs bounded by the configured RPC timeout; this prototype does not guarantee world-tick latency or production watchdog behavior during outages.

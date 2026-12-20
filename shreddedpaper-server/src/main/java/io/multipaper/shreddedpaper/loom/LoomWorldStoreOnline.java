@@ -11,6 +11,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import io.multipaper.shreddedpaper.region.RegionPos;
+import io.papermc.paper.configuration.GlobalConfiguration;
 import mc.weavery.loom.region.Lease;
 import mc.weavery.loom.region.RegionControlClient;
 import mc.weavery.loom.region.RegionId;
@@ -103,6 +104,7 @@ public final class LoomWorldStoreOnline {
             }
             ENABLED.set(true);
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_READY targets={} chunkHeads={}", targets.size(), HEADS.size());
+            logMoonriseIoThreadAdvice();
         } catch (RuntimeException failure) {
             ENABLED.set(false);
             server.abnormalExit = true;
@@ -113,6 +115,21 @@ public final class LoomWorldStoreOnline {
                         current.world(), current.x(), current.z(), failure.toString(), failure);
             }
             throw failure;
+        }
+    }
+
+    /** Logs a one-time configuration hint without changing Moonrise defaults or failing startup. */
+    private static void logMoonriseIoThreadAdvice() {
+        try {
+            int configured = GlobalConfiguration.get().chunkSystem.ioThreads;
+            int effective = Math.max(1, configured);
+            if (effective < 4) {
+                LOGGER.warn("Loom online WorldStore is using {} Moonrise I/O thread(s); set chunk-system.io-threads"
+                        + " in config/paper-global.yml to at least 4 (and worker-threads for the host core count)"
+                        + " to parallelize chunk save/shutdown writes", effective);
+            }
+        } catch (RuntimeException ignored) {
+            // Global configuration is optional in focused tests; advice must never fail startup.
         }
     }
 
@@ -435,11 +452,21 @@ public final class LoomWorldStoreOnline {
     public static void commitAtBoundary(ServerLevel level, int chunkX, int chunkZ,
                                         MoonriseRegionFileIO.RegionFileType fileType, long epoch,
                                         CompoundTag data) throws IOException {
+        commitAtBoundary(WorldUtil.getWorldName(level), chunkX, chunkZ, fileType, epoch, data);
+    }
+
+    /**
+     * Version-independent online commit entry shared by Moonrise and focused tests. The runtime
+     * authorizer checks the local lease before this method; the shared authority revalidates the
+     * same lease and epoch inside CommitChunk/CommitBatch's {@code WithWritableLease}.
+     */
+    static void commitAtBoundary(String world, int chunkX, int chunkZ,
+                                 MoonriseRegionFileIO.RegionFileType fileType, long epoch,
+                                 CompoundTag data) throws IOException {
         if (!ENABLED.get() || RESTORING.get() || data == null) {
             return;
         }
         RegionPos region = RegionPos.forChunk(chunkX, chunkZ);
-        String world = WorldUtil.getWorldName(level);
         WorldStoreClient.ChunkType type = chunkType(fileType);
         ChunkKey key = new ChunkKey(world, chunkX, chunkZ, type);
         if (epoch <= 0L) {
@@ -456,16 +483,32 @@ public final class LoomWorldStoreOnline {
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         RegionId regionId = new RegionId(world, region.x, region.z);
         try {
+        WorldStoreClient client = client(config);
         byte[] payload = LoomWorldStoreCodec.encode(data);
         byte[] payloadDigest = digest(payload);
         byte[] knownDigest = DIGESTS.get(key);
-        if (knownDigest != null && Arrays.equals(knownDigest, payloadDigest)) {
-            // The journal already holds this exact payload; unchanged shutdown/auto-save writes
-            // do not need a new network round trip or head version.
+        if (knownDigest != null && Arrays.equals(knownDigest, payloadDigest)
+                && !UNCONFIRMED.containsKey(key)) {
+            // The journal already holds this exact payload, so no CommitChunk is needed and no
+            // new head version is allocated. The removed per-chunk AuthorizeWrite RPC used to
+            // validate lease/epoch/expiry even on this unchanged path; keep an authoritative
+            // read-only lease/epoch/expiry check before Moonrise finishes the local write.
+            try {
+                client.readRegionHead(regionId, epoch);
+            } catch (StatusRuntimeException exception) {
+                Status.Code code = exception.getStatus().getCode();
+                if (code == Status.Code.FAILED_PRECONDITION) {
+                    throw new LoomEpochTable.StaleWriteException(
+                            "shared authority rejected stale unchanged online WorldStore write epoch "
+                                    + epoch + " region " + regionId + ": " + exception.getStatus());
+                }
+                throw new IOException("WorldStore authority check failed: " + code, exception);
+            } catch (RuntimeException exception) {
+                throw new IOException("WorldStore authority check failed", exception);
+            }
             UNCONFIRMED.remove(key);
             return;
         }
-        WorldStoreClient client = client(config);
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
             for (int attempt = 0; attempt < 4; attempt++) {
@@ -484,6 +527,14 @@ public final class LoomWorldStoreOnline {
                     return;
                 } catch (StatusRuntimeException exception) {
                     Status.Code code = exception.getStatus().getCode();
+                    if (code == Status.Code.FAILED_PRECONDITION) {
+                        // The authority rejected the lease/epoch at the storage boundary. This is
+                        // the stale-write path: Moonrise discards the write without finishWrite,
+                        // and it must not be retained as an unconfirmed retryable failure.
+                        throw new LoomEpochTable.StaleWriteException(
+                                "shared authority rejected stale online WorldStore write epoch " + epoch
+                                        + " region " + regionId + ": " + exception.getStatus());
+                    }
                     if (code == Status.Code.ABORTED) {
                         try {
                             WorldStoreClient.StoredChunk stored = client.readChunk(regionId, chunkX, chunkZ, type, epoch);
@@ -512,6 +563,11 @@ public final class LoomWorldStoreOnline {
             }
             throw new IOException("WorldStore commit did not converge after conflicts");
         }
+        } catch (LoomEpochTable.StaleWriteException stale) {
+            // A stale epoch is a definitive discard, not an unconfirmed write: keep the data out
+            // of UNCONFIRMED so a later unrelated write is not forced to fail flush, and leave
+            // HEADS/DIGESTS untouched because the server head did not advance.
+            throw stale;
         } catch (IOException | RuntimeException failure) {
             UNCONFIRMED.put(key, Boolean.TRUE);
             if (failure instanceof IOException io) {

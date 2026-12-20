@@ -32,7 +32,7 @@
          final ChunkIOTask task = taskController.chunkTasks.compute(CoordinateUtils.getChunkKey(chunkX, chunkZ),
              (final long keyInMap, final ChunkIOTask taskRunning) -> {
                  if (taskRunning == null || taskRunning.failedWrite) {
-@@ -1307,20 +_,79 @@
+@@ -1307,20 +_,82 @@
  
              boolean failedWrite = false;
  
@@ -74,6 +74,9 @@
 +                    }
 +                    // Paper end - flush regionfiles on save
 +                    loomGuard.committed(); // ShreddedPaper - report a committed gated write
++                } catch (final LoomEpochTable.StaleWriteException stale) {
++                    loomGuard.stale(); // ShreddedPaper - record stale before the outer discard path
++                    throw stale;
 +                } catch (final Throwable thr) {
 +                    failedWrite = thr instanceof IOException
 +                        || LoomWriteFence.isFenced(this.world, this.chunkX, this.chunkZ, inProgressWrite.loomEpoch); // ShreddedPaper - fenced Regions must retain data on runtime failures

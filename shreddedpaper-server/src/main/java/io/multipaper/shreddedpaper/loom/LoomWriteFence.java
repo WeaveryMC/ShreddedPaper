@@ -20,7 +20,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
- * JVM-local write epochs plus explicitly region-scoped remote commit authorization.
+ * JVM-local write epochs plus explicitly region-scoped commit authorization (a local lease
+ * check for the online path, a remote authority RPC for probe and migration paths).
  *
  * <p>Local epoch consistency is checked for every captured write. A positive epoch means the
  * Region is fenced and therefore requires a registered Region-scoped authorizer: a positive-epoch
@@ -376,16 +377,20 @@ public final class LoomWriteFence {
      * <p>The probe gate is awaited before this method takes the Region read lock, so a gated
      * write cannot deadlock an activation that is waiting for the write lock. Once the gate is
      * released, the read lock is acquired and the local epoch is validated atomically with
-     * respect to {@link #activate}. Finally, the Region-scoped remote authorizer is consulted
-     * while the read lock is held; the RPC is bounded by the authorizer's own timeout.</p>
+     * respect to {@link #activate}. Finally, the Region-scoped authorizer is consulted while
+     * the read lock is held. The online runtime installs a local lease-table check (no RPC);
+     * probe and migration paths may install a remote authorizer whose RPC is bounded by its own
+     * timeout. In both cases the storage commit separately revalidates the lease and epoch at
+     * the shared authority before admitting the write.</p>
      *
      * <p>The returned guard owns the read lock and must be closed on every path. A guard is
      * never returned when this method throws; failures release the lock internally.</p>
      *
-     * <p>Only a gRPC {@code FAILED_PRECONDITION} from the shared authority is a stale write.
-     * Identity/permission/malformed responses, UNAVAILABLE/DEADLINE and gate timeouts are
-     * authorization failures and must not delete data as if the epoch were stale. A missing
-     * Region authorizer for a positive epoch is also an authorization failure.</p>
+     * <p>Only a gRPC {@code FAILED_PRECONDITION} from the shared authority (or an epoch mismatch
+     * in the local fence) is a stale write. Identity/permission/malformed responses,
+     * UNAVAILABLE/DEADLINE, a local lease mismatch and gate timeouts are authorization failures
+     * and must not delete data as if the epoch were stale. A missing Region authorizer for a
+     * positive epoch is also an authorization failure.</p>
      *
      * @return a guard holding the Region read lock and the optional consumed probe gate
      */
