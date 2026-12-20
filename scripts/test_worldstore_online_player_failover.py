@@ -2,6 +2,7 @@
 """Real client plays, disconnects, node-a fails, node-b restores world+player data, client reconnects."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -174,7 +175,12 @@ def run(args, root, children, clients, extra_processes):
 
         publish_before = a.log.stat().st_size
         client_a = run_client("LoomOnlinePlayer", port_a, GAMEPLAY.SPAWN_A, GAMEPLAY.TARGET_A, "client-a.log")
+        save_before = a.log.stat().st_size
         a.command("save-all flush")
+        wait_until(lambda: "Saved the game" in a.log.read_text(errors="replace")[save_before:],
+                   60, "node-a save-all flush")
+        wait_until(lambda: "COMMITTED world=minecraft:overworld region=100,100 chunk=800,800" in
+                   a.log.read_text(errors="replace")[save_before:], 60, "node-a block chunk commit")
         wait_until(lambda: "LOOM_PLAYER_DATA_PUBLISHED" in a.log.read_text(errors="replace")[publish_before:],
                    60, "node-a player data publication")
         print("node-a published player data", flush=True)
@@ -272,12 +278,15 @@ def main():
     parser.add_argument("loom", type=lambda value: Path(value).resolve(strict=True))
     parser.add_argument("java", nargs="?", default="java")
     parser.add_argument("--vanilla-jar", type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument("--evidence-dir", type=lambda value: Path(value).resolve())
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="loom-worldstore-player-failover-"))
     children, clients, extra = [], [], []
     try:
         run(args, root, children, clients, extra)
     except Exception:
+        if args.evidence_dir:
+            archive_evidence(root, args.evidence_dir, args, "failed")
         print(f"--- test files retained at {root} ---", flush=True)
         for child in children + clients:
             if child.log.exists():
@@ -290,8 +299,34 @@ def main():
         raise
     if any(child.process.poll() is None for child in children + clients):
         raise RuntimeError("a disposable process was not reaped")
+    if args.evidence_dir:
+        archive_evidence(root, args.evidence_dir, args, "passed")
     shutil.rmtree(root)
     print("PASS: real player data persisted across automatic failover and client reconnect")
+
+
+def archive_evidence(root, evidence_dir, args, status):
+    """Archive raw logs and run metadata on both PASS and FAIL before temp cleanup."""
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    logs = 0
+    for source in sorted(root.rglob("*.log")):
+        relative = source.relative_to(root)
+        target = evidence_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        logs += 1
+    metadata = {
+        "status": status,
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "paperclip": str(args.paperclip),
+        "paperclip_sha256": hashlib.sha256(args.paperclip.read_bytes()).hexdigest(),
+        "loom": str(args.loom),
+        "java": args.java,
+        "vanilla_jar": str(args.vanilla_jar) if args.vanilla_jar else None,
+        "root": str(root),
+        "log_files": logs,
+    }
+    (evidence_dir / "run.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":
