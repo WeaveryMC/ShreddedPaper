@@ -895,7 +895,6 @@ def server_properties(server_port, level_type):
         'server-ip=0.0.0.0',
         f'server-port={server_port}',
         'online-mode=false',
-        'connection-throttle=-1',
         'white-list=false',
         'enforce-secure-profile=false',
         'gamemode=creative',
@@ -931,6 +930,43 @@ def verify_paper_thread_log(text, threads, label):
     if expected not in text:
         raise RuntimeError(label + ' did not report expected Paper chunk-system threads (' + expected + '); config/paper-global.yml may not have loaded')
     return expected
+
+
+def bukkit_config():
+    return (
+        'settings:\n'
+        '  allow-end: true\n'
+        '  warn-on-overload: true\n'
+        '  permissions-file: permissions.yml\n'
+        '  update-folder: update\n'
+        '  plugin-profiling: false\n'
+        '  connection-throttle: -1\n'
+        '  query-plugins: true\n'
+        '  deprecated-verbose: default\n'
+        '  shutdown-message: Server closed\n'
+        '  minimum-api: none\n'
+        '  use-map-color-cache: true\n'
+        'spawn-limits:\n'
+        '  monsters: 70\n'
+        '  animals: 10\n'
+        '  water-animals: 5\n'
+        '  water-ambient: 20\n'
+        '  water-underground-creature: 5\n'
+        '  axolotls: 5\n'
+        '  ambient: 15\n'
+        'chunk-gc:\n'
+        '  period-in-ticks: 600\n'
+        'ticks-per:\n'
+        '  animal-spawns: 400\n'
+        '  monster-spawns: 1\n'
+        '  water-spawns: 1\n'
+        '  water-ambient-spawns: 1\n'
+        '  water-underground-creature-spawns: 1\n'
+        '  axolotl-spawns: 1\n'
+        '  ambient-spawns: 1\n'
+        '  autosave: 6000\n'
+        'aliases: now-in-commands.yml\n'
+    )
 
 
 def shreddedpaper_config(node, owned_region, restore_timeout_ms):
@@ -1473,6 +1509,7 @@ def prepare_server_configs(args, nas, ctx):
         nas.write(node, server_dir + '/eula.txt', 'eula=true' + chr(10))
         nas.write(node, server_dir + '/server.properties', server_properties(args.server_port, level_type))
         nas.write(node, server_dir + '/shreddedpaper.yml', shreddedpaper_config(name, region, args.restore_timeout_ms))
+        nas.write(node, server_dir + '/bukkit.yml', bukkit_config())
         paper_global_path = server_dir + '/config/paper-global.yml'
         nas.write(node, paper_global_path, paper_global_config(args.paper_io_threads))
         if not nas.exists(node, paper_global_path):
