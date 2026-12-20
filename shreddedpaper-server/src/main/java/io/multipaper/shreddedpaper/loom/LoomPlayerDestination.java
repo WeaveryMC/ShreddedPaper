@@ -151,6 +151,28 @@ public final class LoomPlayerDestination {
     }
 
     /**
+     * The world identity and dimension embedded in a source player-data compound. Callers can use
+     * this to resolve the destination level before rewriting; it is validated with the same rules
+     * as {@link #apply}.
+     */
+    public record SourceWorld(UUID worldId, String bukkitWorldName, String dimensionId) {
+    }
+
+    /**
+     * Reads the validated source world identity and dimension from {@code source}. Missing or
+     * wrongly typed source structure fails before any destination lookup is attempted.
+     */
+    public static SourceWorld sourceWorld(LoomPlayerSnapshot source) throws IOException {
+        Objects.requireNonNull(source, "source");
+        CompoundTag root = decodePlayerData(source.playerData());
+        validateSource(root, source.playerId());
+        return new SourceWorld(
+                new UUID(root.getLongOr("WorldUUIDMost", 0L), root.getLongOr("WorldUUIDLeast", 0L)),
+                root.getStringOr("world", ""),
+                root.getStringOr("Dimension", ""));
+    }
+
+    /**
      * Maps {@code source} onto the explicitly supplied destination world and pose and returns a new
      * immutable snapshot. The source snapshot is not modified; its stats and advancements byte arrays
      * are reused as-is and the player UUID already embedded in its player data must match
@@ -169,6 +191,41 @@ public final class LoomPlayerDestination {
         CompoundTag root = decodePlayerData(source.playerData());
         validateSource(root, source.playerId());
         requireNoUnsupportedReferences(root);
+        return finishMapping(source, root, target);
+    }
+
+    /**
+     * Maps the source world identity and dimension to the destination while preserving the player's
+     * saved position and rotation. Replication restore uses this when the target node has a
+     * different world UUID (or a different level instance) but the player must stay in the same
+     * dimension and pose. Position, statistics, advancements and inventory are preserved; source
+     * world back-references and cross-world entity references follow the same policies as
+     * {@link #apply}.
+     */
+    public static LoomPlayerSnapshot applyPreservingPose(LoomPlayerSnapshot source, UUID targetWorldId,
+                                                         String targetBukkitWorldName, String targetDimensionId)
+            throws IOException {
+        Objects.requireNonNull(source, "source");
+        CompoundTag root = decodePlayerData(source.playerData());
+        validateSource(root, source.playerId());
+        requireNoUnsupportedReferences(root);
+        Vec3 pos = root.read("Pos", Vec3.CODEC).orElseThrow(() ->
+                new IOException("player data has no valid Pos tag; its position cannot be preserved"));
+        Vec2 rotation = root.read("Rotation", Vec2.CODEC).orElseThrow(() ->
+                new IOException("player data has no valid Rotation tag; its rotation cannot be preserved"));
+        final TargetWorld target;
+        try {
+            target = new TargetWorld(targetWorldId, targetBukkitWorldName, targetDimensionId,
+                    pos.x(), pos.y(), pos.z(), rotation.x, rotation.y);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("source player pose cannot be mapped to the target world: "
+                    + failure.getMessage(), failure);
+        }
+        return finishMapping(source, root, target);
+    }
+
+    private static LoomPlayerSnapshot finishMapping(LoomPlayerSnapshot source, CompoundTag root, TargetWorld target)
+            throws IOException {
         rewrite(root, target);
         byte[] playerData = encodePlayerData(root);
         verifyRewrite(playerData, target);
