@@ -38,6 +38,36 @@ node-c/node-d workload save/commit wait (default 240s) and summary records
 per-node workload/commit plus stop timings; --skip-node-cd-workload default
 behavior is unchanged (workload runs unless the flag is passed).
 
+Fault injection (t44, all opt-in; default happy path unchanged):
+  * --fault-rpo-online-kill: after the baseline node-a PUBLISHED snapshot,
+    reconnect players to node-a, keep them online without save-all and let
+    them place an extra unsaved block, then SIGKILL node-a; node-b must restore
+    exactly the last PUBLISHED version/sessionEpoch=2 and the normal reconnect
+    + PUBLISHED v2 flow continues.  summary.fault_injection.rpo_online_kill
+    records the last-published baseline, restored version, unsaved targets,
+    client disruption and explicit rpo_zero_claimed=false; this never claims
+    RPO=0.
+  * --fault-bad-snapshot [--fault-bad-snapshot-kind marker|data|stats|both]
+    [--fault-bad-snapshot-player N]: after normal node-b PUBLISHED v2, tamper
+    the selected player's local marker/snapshot artifact on node-b (backed up
+    first), attempt a fresh login, and require fail-closed rejection with
+    MARKER_MISMATCH/INVALID + LOCAL_AHEAD_OR_CORRUPT/RESTORE_FAILED/other
+    fail-closed markers, no RESTORED/PUBLISHED, preserved local artifacts and
+    unchanged coordinator sessions.db; original files are restored from the
+    backup.  Requires a ShreddedPaper build with restore-safety markers
+    (PR #51/8d6670c or newer).  Remote coordinator bbolt snapshot corruption
+    needs offline operator steps documented in the fault-injection report
+    because sessions.db is locked by the running coordinator.
+  * --fault-duplicate-login [--fault-duplicate-login-player N]: after normal
+    acceptance, while a fresh real client for the selected UUID is online on
+    active node-b, launch a second real client with the same UUID/name; require
+    exactly one admitted (vanilla duplicate-login kick or second rejection),
+    SESSION_OWNED-only same-owner session reuse (no TAKEOVER/CLAIMED/
+    SESSION_ACQUIRED), monotonic PUBLISHED versions, no cross-save/forbidden
+    fencing events and clean client cleanup.  Cross-node node-a+node-b
+    simultaneous login is prevented by Region placement/lease; item
+    duplication is not directly measurable with the headless creative client.
+
 Flow (node-a and node-b own Region 100,100; node-c owns 112,100 and node-d
 owns 124,100, all three dimensions; Loom PR #49/#50 a4c2954f + ShreddedPaper
 PR #42 JVM fencing):
@@ -178,6 +208,10 @@ Usage:
       [--paper-io-threads 4] [--node-b-local-authority]
       [--batch-commit-enabled] [--batch-max-entries 32] [--batch-max-delay-millis 2]
       [--node-cd-workload-timeout 240]
+      [--fault-rpo-online-kill] [--fault-bad-snapshot]
+      [--fault-bad-snapshot-kind data --fault-bad-snapshot-player 0]
+      [--fault-duplicate-login --fault-duplicate-login-player 0]
+      [--fault-login-timeout 180]
       [--fail-on-watchdog] [--skip-deploy] [--check-stale-node-a]
 
 Prerequisites: Go (to build Loom PR #49-#51 and loom-transport; or pass
@@ -204,6 +238,13 @@ without disabling relay fallback coverage for node-a/node-c/node-d.  Multi-
 player runs need enough workstation memory/Gradle capacity for --player-count
 client JVMs (default 3, max 4); --player-count 1 preserves the legacy single-
 player acceptance, and --soak-seconds 0 leaves the optional soak hold off.
+Fault-injection runs keep the existing 2/3/4-player/soak/A-B behavior when
+flags are absent; --fault-bad-snapshot requires a ShreddedPaper build with
+restore-safety markers/fallback-off semantics (PR #51/8d6670c or newer), and
+its automatic test targets local marker/snapshot artifacts on active node-b
+(remote bbolt corruption is documented as offline operator steps in
+report). --fault-rpo-online-kill explicitly records a non-zero RPO window;
+--fault-duplicate-login tests same-UUID duplicate admission on active node-b.
 CommitBatch A/B runs need a ShreddedPaper jar containing PR #46 (m3/commit-batch
 d45af63 or newer) when --batch-commit-enabled is used; old jars ignore the
 three fields and produce no BATCH_COMMITTED logs (summary.batch_commit.warning
@@ -295,6 +336,26 @@ PUBLISHED_MARKER = 'LOOM_PLAYER_DATA_PUBLISHED '
 RESTORE_SKIPPED_MARKER = 'LOOM_PLAYER_DATA_RESTORE_SKIPPED '
 BATCH_COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED '
 COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_COMMITTED '
+FAULT_BAD_SNAPSHOT_INVALID_MARKERS = (
+    'LOOM_PLAYER_DATA_MARKER_MISMATCH ',
+    'LOOM_PLAYER_DATA_MARKER_INVALID ',
+)
+FAULT_BAD_SNAPSHOT_FAILCLOSED_MARKERS = (
+    'LOOM_PLAYER_DATA_LOCAL_AHEAD_OR_CORRUPT ',
+    'LOOM_PLAYER_DATA_LOCAL_CONFLICT ',
+    'LOOM_PLAYER_DATA_LOCAL_PENDING_CONFLICT ',
+    'LOOM_PLAYER_DATA_RESTORE_FAILED ',
+    'LOOM_PLAYER_DATA_LOGIN_FENCED ',
+    'LOOM_PLAYER_DATA_REMOTE_CORRUPT_LOCAL_CONFLICT ',
+)
+FAULT_DUPLICATE_ALWAYS_FORBIDDEN_MARKERS = (
+    'LOOM_PLAYER_DATA_FENCED ',
+    'LOOM_PLAYER_DATA_TAKEOVER_FAILED ',
+    'LOOM_PLAYER_DATA_CLAIM_FAILED ',
+    'LOOM_PLAYER_DATA_PUBLISH_FAILED ',
+    'LOOM_PLAYER_DATA_CAPTURE_FAILED ',
+    'LOOM_PLAYER_DATA_RESTORE_ROLLBACK_FAILED ',
+)
 FORBIDDEN_PLAYER_MARKERS = (
     'LOOM_PLAYER_DATA_FENCED ',
     'LOOM_PLAYER_DATA_LOGIN_FENCED ',
@@ -459,17 +520,19 @@ def build_player_specs(player_count):
             target_b = (base_x + 1, 101, base_z + 2)
             saved_position = (target_a[0] - 0.5, 101.0, target_a[2] - 0.5)
         spawn_block = (int(spawn[0] - 0.5), int(spawn[1]), int(spawn[2] - 0.5))
-        for coord in (spawn_block[0], spawn_block[2], target_a[0], target_a[2], target_b[0], target_b[2]):
+        rpo_target = (12813 + (index % 2), 101, 12813 + (index // 2))
+        for coord in (spawn_block[0], spawn_block[2], target_a[0], target_a[2], target_b[0], target_b[2], rpo_target[0], rpo_target[2]):
             if not (MULTI_PLATFORM_MIN <= coord <= MULTI_PLATFORM_MAX):
                 raise RuntimeError('player spec coordinates fall outside the prepared platform for ' + name + ': ' + str(coord))
         specs.append({'index': index, 'name': name, 'uuid': offline_player_uuid(name),
                       'spawn_block': spawn_block, 'spawn': spawn, 'target_a': target_a, 'target_b': target_b,
+                      'rpo_target': rpo_target,
                       'saved_position': saved_position, 'support_block': (spawn_block[0], 100, spawn_block[2])})
     if len({spec['name'] for spec in specs}) != len(specs) or len({spec['uuid'] for spec in specs}) != len(specs):
         raise RuntimeError('player names and offline UUIDs must be unique')
     seen = {}
     for spec in specs:
-        for key in ('spawn_block', 'spawn', 'target_a', 'target_b', 'saved_position', 'support_block'):
+        for key in ('spawn_block', 'spawn', 'target_a', 'target_b', 'rpo_target', 'saved_position', 'support_block'):
             value = spec[key]
             if value in seen:
                 raise RuntimeError(f'player coordinates collide at {value}: {seen[value]} vs {spec["name"]}:{key}')
@@ -486,6 +549,7 @@ def prepare_players(args, ctx):
             'index': spec['index'], 'name': spec['name'], 'uuid': spec['uuid'],
             'spawn': list(spec['spawn']), 'spawn_block': list(spec['spawn_block']),
             'target_a': list(spec['target_a']), 'target_b': list(spec['target_b']),
+            'rpo_target': list(spec['rpo_target']),
             'saved_position': list(spec['saved_position']), 'support_block': list(spec['support_block']),
             'client_a': None, 'client_b': None, 'session_ownership': None,
             'node_a_publish': None, 'node_a_restore_skipped_reasons': [], 'node_a_files': None,
@@ -497,7 +561,7 @@ def prepare_players(args, ctx):
     ctx.summary['max_players'] = MAX_PLAYERS
     ctx.summary['player_plan'] = [
         {key: (list(spec[key]) if isinstance(spec[key], tuple) else spec[key])
-         for key in ('index', 'name', 'uuid', 'spawn_block', 'spawn', 'target_a', 'target_b', 'saved_position', 'support_block')}
+         for key in ('index', 'name', 'uuid', 'spawn_block', 'spawn', 'target_a', 'target_b', 'rpo_target', 'saved_position', 'support_block')}
         for spec in specs
     ]
     ctx.summary['players'] = ctx.players
@@ -521,6 +585,84 @@ def validate_player_files(files, player, label):
     if not all(re.fullmatch(r'[0-9a-f]{64}', digest) for digest in files.values()):
         raise RuntimeError(f'{label} player files for {player} contain a non-SHA-256 digest')
     return files
+
+
+def node_tunnel(ctx, node):
+    for tunnel in ctx.tunnels:
+        if getattr(tunnel, 'node', None) == node:
+            return tunnel
+    raise RuntimeError(f'no open SSH tunnel to {node} for fault injection')
+
+
+def player_artifact_paths(args, directory, player_uuid):
+    world = args.remote_root + '/' + directory + '/world/players'
+    return {
+        'data': world + '/data/' + player_uuid + '.dat',
+        'stats': world + '/stats/' + player_uuid + '.json',
+        'advancements': world + '/advancements/' + player_uuid + '.json',
+        'marker': world + '/data/.loom-player-replication/' + player_uuid + '.properties',
+    }
+
+
+def artifact_hashes(nas, node, paths):
+    return {name: nas.remote_sha256(node, path) for name, path in paths.items()}
+
+
+def marker_lines_for_player(text, markers, player_uuid):
+    found = []
+    for line in text.splitlines():
+        for marker in markers:
+            fields = event_fields(line, marker)
+            if fields is not None and player_matches(fields, player_uuid):
+                found.append(line)
+                break
+    return found
+
+
+def wait_for_login_outcome(client, timeout):
+    deadline = time.monotonic() + timeout
+    text = ''
+    while time.monotonic() < deadline:
+        text_method = getattr(client, 'text', None)
+        try:
+            text = text_method() if callable(text_method) else ''
+        except Exception:
+            text = ''
+        if 'LOOM_REAL_PLAYER READY' in text:
+            return 'ready', text
+        if 'LOOM_REAL_PLAYER ERROR' in text:
+            return 'error', text
+        process = getattr(client, 'process', None)
+        if process is not None and process.poll() is not None:
+            return 'exited', text
+        time.sleep(0.5)
+    return 'timeout', text
+
+
+def close_fault_client(client, spec=None, graceful=False, timeout=120):
+    info = {'graceful': False, 'error': None}
+    try:
+        if graceful and spec is not None:
+            try:
+                client_disconnect(client, spec, timeout)
+                info['graceful'] = True
+            except Exception as exception:
+                info['error'] = str(exception)
+    finally:
+        try:
+            client.close()
+        except Exception as exception:
+            if info['error'] is None:
+                info['error'] = str(exception)
+    return info
+
+
+def send_console_confirmed(nas, node, args, directory, command, token, timeout=30):
+    log_path = args.remote_root + '/' + directory + '/server.log'
+    mark = nas.log_mark(node, log_path)
+    send_console(nas, node, args, directory, command)
+    send_console(nas, node, args, directory, f'say {token}')
+    nas.wait_log(node, log_path, re.compile(re.escape(token) + r'\b'), timeout, f'{token} command confirmation', offset=mark)
 
 
 def client_log_name(phase, index, name, player_count):
@@ -1033,6 +1175,7 @@ def shreddedpaper_config(node, owned_region, restore_timeout_ms, batch_commit_en
         '  rpc-timeout-millis: 15000\n'
         f'  world-store-auto-restore-timeout-millis: {restore_timeout_ms}\n'
         '  player-data-replication-enabled: true\n'
+        '  player-data-restore-fallback-enabled: false\n'
         f'  world-store-batch-commit-enabled: {str(bool(batch_commit_enabled)).lower()}\n'
         f'  world-store-batch-max-entries: {batch_max_entries}\n'
         f'  world-store-batch-max-delay-millis: {batch_max_delay_millis}\n'
@@ -1268,6 +1411,7 @@ class Context:
         self.players = []
         self.client_logs = []
         self.soak = None
+        self.rpo_clients = []
         self.player_uuid = None
         self.published = None
         self.restored_event = None
@@ -2151,6 +2295,169 @@ def start_supervisor(args, nas, ctx):
     print('loom-failover supervisor started on node-b', flush=True)
 
 
+def start_rpo_online_clients(args, nas, ctx):
+    if not args.fault_rpo_online_kill:
+        return
+    tunnel = node_tunnel(ctx, 'node-a')
+    root = args.remote_root
+    log_path = root + '/server-a/server.log'
+    clients = []
+    log_names = []
+    for spec, player in zip(ctx.player_specs, ctx.players):
+        log_name = client_log_name('a-rpo', spec['index'], spec['name'], args.player_count)
+        log_names.append(log_name)
+        client = create_client(args, ctx, spec['name'], tunnel.local_port, spec['saved_position'], spec['rpo_target'], log_name)
+        clients.append(client)
+    ready_results = parallel_map('rpo-online client READY', lambda pair: client_wait_ready(pair[0], pair[1], 900), list(zip(clients, ctx.player_specs)))
+    for result in ready_results:
+        print('client: ' + result['line'].strip(), flush=True)
+    placed_results = parallel_map('rpo-online client PLACED', lambda pair: client_wait_placed(pair[0], pair[1], pair[1]['rpo_target'], 300), list(zip(clients, ctx.player_specs)))
+    records = []
+    for spec, player, client, result, log_name in zip(ctx.player_specs, ctx.players, clients, placed_results, log_names):
+        process = getattr(client, 'process', None)
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f'rpo client {spec["name"]} exited before SIGKILL')
+        client.assert_no_token('LOOM_REAL_PLAYER ERROR', 'rpo online hold')
+        records.append({'client': client, 'spec': spec, 'player': player, 'log': log_name,
+                        'placed': list(result['placed']),
+                        'expected_spawn': list(spec['saved_position']),
+                        'rpo_position': [spec['rpo_target'][0] - 0.5, 101.0, spec['rpo_target'][2] - 0.5]})
+    ctx.rpo_clients = records
+    text = nas.read_log('node-a', log_path)
+    baseline = {}
+    for record in records:
+        spec = record['spec']
+        player = record['player']
+        uuid = player['uuid']
+        failures = parse_player_failures(text, uuid)
+        if failures:
+            raise RuntimeError(f'node-a reported fencing/failure during RPO online hold for {player_tag(player)}: {failures[-1]}')
+        events = [event for event in parse_published(text, uuid) if event['source'] == 'node-a']
+        if not events:
+            raise RuntimeError(f'no baseline node-a PUBLISHED event for {player_tag(player)} before RPO SIGKILL')
+        latest = events[-1]
+        base = player['node_a_publish']
+        if latest['version'] != base['version'] or latest['checksum'] != base['checksum']:
+            raise RuntimeError(f'node-a published new player data while RPO client remained online for {player_tag(player)}; latest={latest} baseline={base}')
+        baseline[spec['name']] = {'version': latest['version'], 'checksum': latest['checksum'], 'size': latest['size'], 'line': latest['line']}
+    fi = ctx.summary.setdefault('fault_injection', {}).setdefault('rpo_online_kill', {})
+    fi.update({
+        'enabled': True,
+        'verified': False,
+        'mode': 'players-online-without-save-all-then-sigkill',
+        'kill_signal': 'SIGKILL',
+        'target_node': 'node-a',
+        'rpo_zero_claimed': False,
+        'online_unsaved_clients': [{
+            'name': record['spec']['name'],
+            'uuid': record['player']['uuid'],
+            'log': record['log'],
+            'rpo_target': list(record['spec']['rpo_target']),
+            'rpo_position_after_place': record['rpo_position'],
+            'baseline_published': baseline[record['spec']['name']],
+        } for record in records],
+        'baseline_published': baseline,
+        'note': 'players stayed online after the last successful PUBLISHED snapshot without save-all; node-a is SIGKILLed so unsaved in-memory player progress is expected to be lost (RPO is non-zero); node-b must restore the last PUBLISHED snapshot; this run does not claim RPO=0',
+    })
+    ctx.summary['checks'].append(f'fault:rpo-online-kill:online-before-kill:players={len(records)}')
+    print(f'fault rpo: {len(records)} player(s) online and unsaved after last PUBLISHED; ready for SIGKILL', flush=True)
+
+
+def verify_rpo_online_kill(args, nas, ctx):
+    if not args.fault_rpo_online_kill:
+        return
+    fi = ctx.summary.setdefault('fault_injection', {}).setdefault('rpo_online_kill', {})
+    records = getattr(ctx, 'rpo_clients', None) or []
+    if not records:
+        raise RuntimeError('fault rpo-online-kill requested but no online RPO clients were recorded')
+    log_path = args.remote_root + '/server-b/server.log'
+    per_player = {}
+    for record in records:
+        spec = record['spec']
+        player = record['player']
+        uuid = player['uuid']
+        baseline = player['node_a_publish']
+        restored = player['restored']
+        republished = player['republished']
+        if restored['version'] != baseline['version'] or restored['checksum'] != baseline['checksum'] or restored['source'] != baseline['source']:
+            raise RuntimeError(f'RPO boundary violated for {player_tag(player)}: restored={restored} last_published={baseline}')
+        if restored['sessionEpoch'] != 2:
+            raise RuntimeError(f'RPO restored sessionEpoch unexpected for {player_tag(player)}: {restored}')
+        token_air = f'NAS_FAULT_RPO_AIR_P{spec["index"] + 1}'
+        token_nonair = f'NAS_FAULT_RPO_NONAIR_P{spec["index"] + 1}'
+        mark = nas.log_mark('node-b', log_path)
+        x, y, z = spec['rpo_target']
+        send_console(nas, 'node-b', args, 'server-b', f'execute in minecraft:overworld if block {x} {y} {z} minecraft:air run say {token_air}')
+        send_console(nas, 'node-b', args, 'server-b', f'execute in minecraft:overworld unless block {x} {y} {z} minecraft:air run say {token_nonair}')
+        match, segment = nas.wait_log('node-b', log_path, re.compile(r'(' + re.escape(token_air) + r'|' + re.escape(token_nonair) + r')\b'), 60, f'RPO unsaved block status {spec["name"]}', offset=mark)
+        status = 'air' if token_air in match.group(1) else 'non_air'
+        rpo_position = record['rpo_position']
+        restored_spawn = list(spec['saved_position'])
+        position_changed = any(abs(rpo_position[i] - restored_spawn[i]) > 0.01 for i in range(3))
+        per_player[spec['name']] = {
+            'name': spec['name'], 'uuid': uuid,
+            'last_published_version_before_kill': baseline['version'],
+            'last_published_checksum_before_kill': baseline['checksum'],
+            'restored_version': restored['version'],
+            'restored_checksum': restored['checksum'],
+            'restored_session_epoch': restored['sessionEpoch'],
+            'republished_version': republished['version'],
+            'last_published_equals_restored': True,
+            'unsaved_rpo_target': list(spec['rpo_target']),
+            'rpo_client_position_after_place': rpo_position,
+            'restored_client_expected_spawn': restored_spawn,
+            'unsaved_player_position_lost': bool(position_changed),
+            'unsaved_block_status_on_node_b': status,
+            'unsaved_block_observed_lost': status == 'air',
+            'rpo_zero_claimed': False,
+            'rpo_boundary_note': f"RPO is the last successfully PUBLISHED snapshot (version {baseline['version']}); player progress while online after that publish and before SIGKILL is not durable and may be lost; this run does not claim RPO=0",
+        }
+    fi.update({
+        'enabled': True, 'verified': True, 'players': per_player,
+        'rpo_zero_claimed': False,
+        'note': 'SIGKILL while players were online without save-all; node-b restored the last PUBLISHED version and client reconnects were verified against it; unsaved progress is not claimed durable (RPO non-zero)',
+    })
+    update_legacy_single_summary(ctx)
+    ctx.summary['checks'].append(f'fault:rpo-online-kill:restored-last-published:players={len(per_player)}')
+    print(f'fault rpo verified: {len(per_player)} player(s) restored to last PUBLISHED snapshot; RPO non-zero', flush=True)
+
+
+def disrupt_rpo_clients(ctx):
+    rpo_clients = getattr(ctx, 'rpo_clients', None) or []
+    if not rpo_clients:
+        return []
+    time.sleep(1.0)
+    disrupted = []
+    for record in rpo_clients:
+        client = record['client']
+        process = getattr(client, 'process', None)
+        code_before = process.poll() if process is not None else None
+        alive_before_close = code_before is None
+        text_tail = ''
+        try:
+            text_method = getattr(client, 'text', None)
+            if callable(text_method):
+                text_tail = text_method()[-500:]
+        except Exception:
+            pass
+        close_error = None
+        try:
+            client.close()
+        except Exception as exception:
+            close_error = str(exception)
+        code_after = process.poll() if process is not None else None
+        exit_code = code_before if code_before is not None else code_after
+        disrupted.append({'name': record['spec']['name'], 'uuid': record['player']['uuid'],
+                          'log': record['log'], 'exit_code_after_kill': exit_code,
+                          'alive_after_kill_before_close': alive_before_close,
+                          'close_error': close_error, 'client_error_tail': text_tail})
+    fi = ctx.summary.setdefault('fault_injection', {}).setdefault('rpo_online_kill', {})
+    fi['disrupted_clients'] = disrupted
+    fi['kill_observed_at'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    print(f'fault rpo: closed/disrupted {len(disrupted)} online client(s) after SIGKILL', flush=True)
+    return disrupted
+
+
 def kill_node_a_and_wait_failover(args, nas, ctx):
     root = args.remote_root
     server_a_log = root + '/server-a/server.log'
@@ -2158,6 +2465,7 @@ def kill_node_a_and_wait_failover(args, nas, ctx):
     pid_a = shlex.quote(root + '/server-a/server.pid')
     kill_started = time.monotonic()
     nas.run('node-a', f'kill -9 $(cat {pid_a})', timeout=30)
+    disrupt_rpo_clients(ctx)
     nas.wait_log('node-b', root + '/failover.log', re.compile(r'failed over from node-a to node-b\b'), 300,
                  'supervisor failover to node-b', offset=0)
     failover_seconds = round(time.monotonic() - kill_started, 1)
@@ -2183,6 +2491,368 @@ def kill_node_a_and_wait_failover(args, nas, ctx):
     if not wait_pid_dead(nas, 'node-a', root + '/server-a/server.pid', 30):
         raise RuntimeError('node-a server process survived kill -9')
     print(f'node-b READY with {len(handoffs)} ForceHandoff records', flush=True)
+
+
+def run_bad_snapshot_fault(args, nas, ctx):
+    if not args.fault_bad_snapshot:
+        return
+    index = args.fault_bad_snapshot_player
+    spec = ctx.player_specs[index]
+    player = ctx.players[index]
+    node = 'node-b'
+    directory = 'server-b'
+    tunnel = node_tunnel(ctx, node)
+    log_path = args.remote_root + '/' + directory + '/server.log'
+    paths = player_artifact_paths(args, directory, spec['uuid'])
+    if not nas.pid_alive(node, args.remote_root + '/server-b/server.pid'):
+        raise RuntimeError('node-b server is not alive for bad-snapshot fault injection')
+    nas.run(node, 'command -v cp >/dev/null && command -v dd >/dev/null && command -v mv >/dev/null', timeout=30)
+    for name in ('data', 'stats', 'advancements', 'marker'):
+        if not nas.exists(node, paths[name]):
+            raise RuntimeError(f'bad-snapshot injection requires {name} artifact at {paths[name]} for {player_tag(player)}; deploy a ShreddedPaper build with .loom-player-replication markers/restore-safety (PR #51/8d6670c or newer)')
+    other_players = [candidate for i, candidate in enumerate(ctx.players) if i != index]
+    def other_hashes():
+        result = {}
+        for candidate in other_players:
+            candidate_paths = player_artifact_paths(args, directory, candidate['uuid'])
+            result[candidate['name']] = artifact_hashes(nas, node, candidate_paths)
+        return result
+    others_before = other_hashes()
+    selected_before = artifact_hashes(nas, node, paths)
+    sessions_db = args.remote_root + '/player-sessions/sessions.db'
+    sessions_before = nas.remote_sha256(node, sessions_db)
+    if sessions_before is None:
+        raise RuntimeError('bad-snapshot injection cannot hash coordinator player-session store at ' + sessions_db)
+    kinds = ['marker', 'data'] if args.fault_bad_snapshot_kind == 'both' else [args.fault_bad_snapshot_kind]
+    spawn = (spec['target_b'][0] - 0.5, 101.0, spec['target_b'][2] - 0.5)
+    cases = []
+    for kind in kinds:
+        path = paths[kind]
+        backup = path + '.fault-injection-bak'
+        nas.run(node, f'rm -f {shlex.quote(backup)} && cp -p {shlex.quote(path)} {shlex.quote(backup)}', timeout=30)
+        if not nas.exists(node, backup):
+            raise RuntimeError(f'bad-snapshot backup was not created at {backup}')
+        original_hash = nas.remote_sha256(node, path)
+        if original_hash is None:
+            raise RuntimeError(f'bad-snapshot artifact missing before tamper: {path}')
+        case = {'kind': kind, 'artifact_path': path, 'backup_path': backup,
+                'original_sha256': original_hash, 'tampered_sha256': None,
+                'hashes_before': dict(selected_before), 'login_outcome': None,
+                'login_ready': False, 'verified': False, 'restored': False}
+        if kind == 'marker':
+            original_text = nas.read_log(node, path)
+            version_match = re.search(r'(?m)^version=([0-9]+)\s*$', original_text)
+            source_match = re.search(r'(?m)^sourceNodeId=(.*?)\s*$', original_text)
+            version = version_match.group(1) if version_match else str(player['republished']['version'])
+            source = source_match.group(1) if source_match and source_match.group(1) else 'node-b'
+            tampered_text = (f'version={version}\nchecksum={"0" * 64}\nsourceNodeId={source}\n'
+                             'statsPresent=true\nadvancementsPresent=true\npending=false\n')
+            nas.write(node, path, tampered_text)
+            case['marker_before'] = original_text
+            case['marker_tampered'] = tampered_text
+        else:
+            marker = 'LOOM_FAULT_BAD_SNAPSHOT_' + kind.upper()
+            nas.run(node, f"printf {shlex.quote(marker)} | dd of={shlex.quote(path)} bs=1 seek=0 conv=notrunc 2>/dev/null", timeout=30)
+        tampered_hash = nas.remote_sha256(node, path)
+        if tampered_hash is None or tampered_hash == original_hash:
+            nas.run(node, f'mv -f {shlex.quote(backup)} {shlex.quote(path)}', timeout=30)
+            raise RuntimeError(f'bad-snapshot tamper did not change {path} ({kind})')
+        case['tampered_sha256'] = tampered_hash
+        log_mark = nas.log_mark(node, log_path)
+        client = None
+        failure = None
+        restore_error = None
+        try:
+            log_name = client_log_name('fault-bad-' + kind, index, spec['name'], args.player_count)
+            client = create_client(args, ctx, spec['name'], tunnel.local_port, spawn, spec['target_b'], log_name)
+            outcome, client_text = wait_for_login_outcome(client, args.fault_login_timeout)
+            case['login_outcome'] = outcome
+            case['login_ready'] = outcome == 'ready'
+            case['client_log'] = log_name
+            if outcome == 'ready':
+                raise RuntimeError(f'bad-snapshot injection ({kind}) was not fail-closed: client {spec["name"]} reached READY')
+            if outcome == 'timeout':
+                raise RuntimeError(f'bad-snapshot injection ({kind}) login attempt timed out without rejection for {spec["name"]}')
+            deadline = time.monotonic() + 30
+            invalid_lines = []
+            fail_lines = []
+            restored_lines = []
+            published_lines = []
+            while True:
+                segment = nas.read_log(node, log_path)[log_mark:]
+                invalid_lines = marker_lines_for_player(segment, FAULT_BAD_SNAPSHOT_INVALID_MARKERS, spec['uuid'])
+                fail_lines = marker_lines_for_player(segment, FAULT_BAD_SNAPSHOT_FAILCLOSED_MARKERS, spec['uuid'])
+                restored_lines = parse_restored(segment, spec['uuid'])
+                published_lines = parse_published(segment, spec['uuid'])
+                if (invalid_lines and fail_lines) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+            case['invalid_marker_lines'] = invalid_lines[-5:]
+            case['fail_closed_lines'] = fail_lines[-5:]
+            case['restored_events_during_attempt'] = len(restored_lines)
+            case['published_events_during_attempt'] = len(published_lines)
+            if not invalid_lines:
+                raise RuntimeError(f'bad-snapshot injection ({kind}) produced no MARKER_MISMATCH/MARKER_INVALID log for {player_tag(player)}')
+            if not fail_lines:
+                raise RuntimeError(f'bad-snapshot injection ({kind}) produced no fail-closed log marker for {player_tag(player)}')
+            if restored_lines or published_lines:
+                raise RuntimeError(f'bad-snapshot injection ({kind}) restored or published player data instead of failing closed for {player_tag(player)}')
+            after = artifact_hashes(nas, node, paths)
+            case['hashes_after_attempt'] = after
+            local_preserved = (after.get(kind) == tampered_hash
+                               and all(after[name] == selected_before[name] for name in selected_before if name != kind))
+            case['local_preserved'] = local_preserved
+            if not local_preserved:
+                raise RuntimeError(f'bad-snapshot injection ({kind}) silently modified local artifacts for {player_tag(player)}: before={selected_before} after={after}')
+            sessions_after = nas.remote_sha256(node, sessions_db)
+            case['sessions_db_sha256_before'] = sessions_before
+            case['sessions_db_sha256_after'] = sessions_after
+            case['sessions_db_unchanged'] = sessions_before == sessions_after
+            if sessions_before != sessions_after:
+                raise RuntimeError(f'bad-snapshot injection ({kind}) changed coordinator sessions.db although login was rejected')
+            case['verified'] = True
+        except Exception as exception:
+            failure = exception
+        finally:
+            if client is not None:
+                try:
+                    case['cleanup'] = close_fault_client(client, graceful=False)
+                except Exception as exception:
+                    case['cleanup_error'] = str(exception)
+            try:
+                nas.run(node, f'mv -f {shlex.quote(backup)} {shlex.quote(path)}', timeout=30)
+                restored_hash = nas.remote_sha256(node, path)
+                case['restored_sha256'] = restored_hash
+                case['restored'] = restored_hash == original_hash
+                if not case['restored']:
+                    restore_error = f'restored sha256 {restored_hash} != original {original_hash}'
+            except Exception as exception:
+                restore_error = str(exception)
+                case['restored'] = False
+            if restore_error:
+                case['restore_error'] = restore_error
+            cases.append(case)
+        if restore_error is not None:
+            raise RuntimeError(f'failed to restore bad-snapshot artifact {path}: {restore_error}')
+        if failure is not None:
+            raise failure
+    others_after = other_hashes()
+    sessions_after_all = nas.remote_sha256(node, sessions_db)
+    node_b_alive = nas.pid_alive(node, args.remote_root + '/server-b/server.pid')
+    isolation = {
+        'other_players_artifacts_unchanged': others_before == others_after,
+        'other_players_before': others_before,
+        'other_players_after': others_after,
+        'node_b_alive': node_b_alive,
+        'sessions_db_sha256_initial': sessions_before,
+        'sessions_db_sha256_final': sessions_after_all,
+        'sessions_db_unchanged': sessions_before == sessions_after_all,
+    }
+    if not isolation['other_players_artifacts_unchanged']:
+        raise RuntimeError('bad-snapshot injection isolation violation: other player artifacts changed')
+    if not node_b_alive:
+        raise RuntimeError('node-b server died during bad-snapshot injection')
+    if sessions_before != sessions_after_all:
+        raise RuntimeError('bad-snapshot injection changed coordinator sessions.db')
+    fi = ctx.summary.setdefault('fault_injection', {}).setdefault('bad_snapshot', {})
+    fi.update({
+        'enabled': True,
+        'verified': True,
+        'target_node': node,
+        'player': {'name': spec['name'], 'uuid': spec['uuid'], 'index': index},
+        'kind': args.fault_bad_snapshot_kind,
+        'kinds_tested': kinds,
+        'cases': cases,
+        'isolation': isolation,
+        'fail_closed_verified': True,
+        'local_overwrite_observed': False,
+        'restore_fallback_config': False,
+        'remote_authority_note': 'Coordinator player-session sessions.db (player_data_snapshots bucket) is locked by the running coordinator; automatic in-run corruption is unsafe. Remote bad-snapshot injection requires the offline operator steps in logs/m3-nas-fault-injection-update.md (backup sessions.db, mutate one snapshot while preserving/changing checksum, restart authority, expect SNAPSHOT_BAD/QUARANTINED + fail-closed and quarantine files under world/players/data/.loom-player-quarantine).',
+        'note': 'local marker/snapshot artifact on the active owner node-b was tampered after PUBLISHED v2; a fresh login attempt was rejected with MARKER_MISMATCH/INVALID + fail-closed LOCAL_AHEAD_OR_CORRUPT/other marker, no RESTORED/PUBLISHED occurred, local artifacts and coordinator sessions.db stayed unchanged, and original artifacts were restored from backup. Remote coordinator bbolt snapshot corruption requires offline operator steps (see logs/m3-nas-fault-injection-update.md) because sessions.db is locked by the running coordinator.',
+    })
+    ctx.summary['checks'].append(f'fault:bad-snapshot:{args.fault_bad_snapshot_kind}:fail-closed')
+    print(f'fault bad-snapshot verified: {len(cases)} case(s) failed closed and preserved local artifacts; restored original files', flush=True)
+
+
+def run_duplicate_login_fault(args, nas, ctx):
+    if not args.fault_duplicate_login:
+        return
+    index = args.fault_duplicate_login_player
+    spec = ctx.player_specs[index]
+    player = ctx.players[index]
+    node = 'node-b'
+    directory = 'server-b'
+    tunnel = node_tunnel(ctx, node)
+    log_path = args.remote_root + '/' + directory + '/server.log'
+    if not nas.pid_alive(node, args.remote_root + '/server-b/server.pid'):
+        raise RuntimeError('node-b server is not alive for duplicate-login fault injection')
+    paths = player_artifact_paths(args, directory, spec['uuid'])
+    other_players = [candidate for i, candidate in enumerate(ctx.players) if i != index]
+    def hashes_for(paths_map):
+        return artifact_hashes(nas, node, paths_map)
+    hashes_before = hashes_for(paths)
+    others_before = {candidate['name']: hashes_for(player_artifact_paths(args, directory, candidate['uuid'])) for candidate in other_players}
+    sessions_db = args.remote_root + '/player-sessions/sessions.db'
+    sessions_before = nas.remote_sha256(node, sessions_db)
+    duplicate_spawn = (spec['target_b'][0] - 0.5, 101.0, spec['target_b'][2] - 0.5)
+    reset_token = f'NAS_FAULT_DUP_RESET_P{spec["index"] + 1}'
+    x, y, z = spec['target_b']
+    send_console_confirmed(nas, node, args, directory,
+                           f'execute in minecraft:overworld run setblock {x} {y} {z} minecraft:air',
+                           reset_token, timeout=30)
+    login_mark = nas.log_mark(node, log_path)
+    c1 = None
+    c2 = None
+    first_step = {}
+    second_step = {}
+    outcome = None
+    failure = None
+    try:
+        log1 = client_log_name('fault-dup1', index, spec['name'], args.player_count)
+        c1 = create_client(args, ctx, spec['name'], tunnel.local_port, duplicate_spawn, spec['target_b'], log1)
+        ready1 = client_wait_ready(c1, spec, 900)
+        print('client: ' + ready1['line'].strip(), flush=True)
+        placed1 = client_wait_placed(c1, spec, spec['target_b'], 300)
+        first_step = {'log': log1, 'ready': True, 'placed': list(placed1['placed']),
+                      'expected_spawn': list(duplicate_spawn), 'target': list(spec['target_b'])}
+        log2 = client_log_name('fault-dup2', index, spec['name'], args.player_count)
+        second_target = (12815, 101, 12813)
+        c2 = create_client(args, ctx, spec['name'], tunnel.local_port, duplicate_spawn, second_target, log2)
+        deadline = time.monotonic() + args.fault_login_timeout
+        second_ready = False
+        second_failed = False
+        first_failed = False
+        first_text = ''
+        second_text = ''
+        while time.monotonic() < deadline:
+            try:
+                first_text = c1.text() if callable(getattr(c1, 'text', None)) else ''
+            except Exception:
+                first_text = ''
+            try:
+                second_text = c2.text() if callable(getattr(c2, 'text', None)) else ''
+            except Exception:
+                second_text = ''
+            proc1 = getattr(c1, 'process', None)
+            proc2 = getattr(c2, 'process', None)
+            first_failed = ('LOOM_REAL_PLAYER ERROR' in first_text) or (proc1 is not None and proc1.poll() is not None)
+            second_ready = 'LOOM_REAL_PLAYER READY' in second_text
+            second_failed = ('LOOM_REAL_PLAYER ERROR' in second_text) or (proc2 is not None and proc2.poll() is not None)
+            if second_ready or second_failed:
+                break
+            time.sleep(0.5)
+        if second_ready:
+            kick_deadline = time.monotonic() + 30
+            while time.monotonic() < kick_deadline:
+                try:
+                    first_text = c1.text() if callable(getattr(c1, 'text', None)) else ''
+                except Exception:
+                    first_text = ''
+                proc1 = getattr(c1, 'process', None)
+                first_failed = ('LOOM_REAL_PLAYER ERROR' in first_text) or (proc1 is not None and proc1.poll() is not None)
+                if first_failed:
+                    break
+                time.sleep(0.5)
+            if not first_failed:
+                raise RuntimeError(f'duplicate login admitted second client {spec["name"]} while first client stayed active; simultaneous admission detected')
+            outcome = 'second_admitted_old_kicked'
+        else:
+            # No READY for the second client: the first must still be the only admitted client.
+            if first_failed:
+                raise RuntimeError(f'duplicate login lost both clients for {spec["name"]}: second was not admitted and first was also disconnected')
+            if second_failed or 'LOOM_REAL_PLAYER ERROR' in second_text:
+                outcome = 'second_rejected_first_kept'
+            else:
+                raise RuntimeError(f'duplicate login attempt for {spec["name"]} timed out without READY or rejection')
+        second_step = {'log': log2, 'ready': second_ready, 'outcome': outcome,
+                       'expected_spawn': list(duplicate_spawn), 'target': list(second_target)}
+    except Exception as exception:
+        failure = exception
+    finally:
+        first_graceful = False
+        second_graceful = False
+        if c1 is not None:
+            proc1 = getattr(c1, 'process', None)
+            first_text = ''
+            try:
+                first_text = c1.text() if callable(getattr(c1, 'text', None)) else ''
+            except Exception:
+                pass
+            first_dead = ('LOOM_REAL_PLAYER ERROR' in first_text) or (proc1 is not None and proc1.poll() is not None)
+            first_step['cleanup'] = close_fault_client(c1, spec, graceful=not first_dead, timeout=120)
+            first_graceful = first_step['cleanup'].get('graceful', False)
+        if c2 is not None:
+            proc2 = getattr(c2, 'process', None)
+            second_text = ''
+            try:
+                second_text = c2.text() if callable(getattr(c2, 'text', None)) else ''
+            except Exception:
+                pass
+            second_dead = ('LOOM_REAL_PLAYER ERROR' in second_text) or (proc2 is not None and proc2.poll() is not None)
+            second_step['cleanup'] = close_fault_client(c2, spec, graceful=(second_step.get('ready', False) and not second_dead), timeout=120)
+            second_graceful = second_step['cleanup'].get('graceful', False)
+        first_step['graceful_cleanup'] = first_graceful
+        second_step['graceful_cleanup'] = second_graceful
+    if failure is not None:
+        raise failure
+    segment = nas.read_log(node, log_path)[login_mark:]
+    session_owned = parse_session_owned(segment, spec['uuid'])
+    session_acquired = parse_session_acquired(segment, spec['uuid'])
+    takeover = parse_takeover(segment, spec['uuid'])
+    claimed = parse_claimed(segment, spec['uuid'])
+    published = parse_published(segment, spec['uuid'])
+    always_forbidden = marker_lines_for_player(segment, FAULT_DUPLICATE_ALWAYS_FORBIDDEN_MARKERS, spec['uuid'])
+    login_fenced = marker_lines_for_player(segment, ('LOOM_PLAYER_DATA_LOGIN_FENCED ',), spec['uuid'])
+    if not session_owned:
+        raise RuntimeError(f'duplicate login produced no SESSION_OWNED log for {player_tag(player)}; expected same-owner session reuse')
+    if session_acquired or takeover or claimed:
+        raise RuntimeError(f'duplicate login unexpectedly changed player-session ownership for {player_tag(player)}: acquired={len(session_acquired)} takeover={len(takeover)} claimed={len(claimed)}')
+    if always_forbidden:
+        raise RuntimeError(f'duplicate login produced forbidden fencing/failure events for {player_tag(player)}: ' + always_forbidden[-1])
+    if login_fenced and outcome != 'second_rejected_first_kept':
+        raise RuntimeError(f'duplicate login produced LOGIN_FENCED while second client was admitted for {player_tag(player)}: ' + login_fenced[-1])
+    versions = [event['version'] for event in published]
+    if versions != sorted(set(versions)):
+        raise RuntimeError(f'duplicate login produced non-monotonic or duplicate PUBLISHED versions for {player_tag(player)}: {versions}')
+    hashes_after = hashes_for(paths)
+    player_files_after = hash_player_files(nas, node, args, directory, spec['uuid'])
+    validate_player_files(player_files_after, spec['uuid'], 'node-b duplicate-login after')
+    others_after = {candidate['name']: hashes_for(player_artifact_paths(args, directory, candidate['uuid'])) for candidate in other_players}
+    if others_before != others_after:
+        raise RuntimeError('duplicate login isolation violation: other player artifacts changed')
+    if not nas.pid_alive(node, args.remote_root + '/server-b/server.pid'):
+        raise RuntimeError('node-b server died during duplicate-login fault injection')
+    sessions_after = nas.remote_sha256(node, sessions_db)
+    fi = ctx.summary.setdefault('fault_injection', {}).setdefault('duplicate_login', {})
+    fi.update({
+        'enabled': True,
+        'verified': True,
+        'target_node': node,
+        'player': {'name': spec['name'], 'uuid': spec['uuid'], 'index': index},
+        'outcome': outcome,
+        'first_client': first_step,
+        'second_client': second_step,
+        'exactly_one_admitted': True,
+        'old_client_kicked': outcome == 'second_admitted_old_kicked',
+        'second_client_rejected': outcome == 'second_rejected_first_kept',
+        'session_owned_events': len(session_owned),
+        'session_acquired_events': len(session_acquired),
+        'takeover_events': len(takeover),
+        'claimed_events': len(claimed),
+        'login_fenced_events': len(login_fenced),
+        'published_versions_during_probe': versions,
+        'local_artifact_hashes_before': hashes_before,
+        'local_artifact_hashes_after': hashes_after,
+        'player_files_after': player_files_after,
+        'other_players_artifacts_unchanged': others_before == others_after,
+        'sessions_db_sha256_before': sessions_before,
+        'sessions_db_sha256_after': sessions_after,
+        'cross_save_observed': False,
+        'note': 'same-UUID duplicate login attempted on active owner node-b while the first real client remained online; exactly one client stayed admitted (vanilla duplicate-login kick or second rejection), no TAKEOVER/CLAIMED/SESSION_ACQUIRED epoch change, monotonic PUBLISHED versions, no cross-save/forbidden fencing events; item duplication is not directly measurable because the headless client uses creative placement with no inventory transfer. Cross-node node-a+node-b simultaneous login is structurally prevented by Region placement/lease (stale node-a cannot become READY).',
+    })
+    update_legacy_single_summary(ctx)
+    ctx.summary['checks'].append('fault:duplicate-login:at-most-one-admitted')
+    print(f'fault duplicate-login verified: outcome={outcome}; one admitted, no epoch change or cross-save', flush=True)
 
 
 def run_soak_hold(args, nas, ctx, clients_by_uuid):
@@ -2742,6 +3412,15 @@ def record_versions(args, ctx):
         'config_written': {},
         'config_written_all': False,
     }
+    ctx.summary['fault_injection'] = {
+        'bad_snapshot': {'requested': bool(args.fault_bad_snapshot), 'enabled': bool(args.fault_bad_snapshot),
+                         'kind': args.fault_bad_snapshot_kind, 'player_index': args.fault_bad_snapshot_player},
+        'duplicate_login': {'requested': bool(args.fault_duplicate_login), 'enabled': bool(args.fault_duplicate_login),
+                            'player_index': args.fault_duplicate_login_player},
+        'rpo_online_kill': {'requested': bool(args.fault_rpo_online_kill), 'enabled': bool(args.fault_rpo_online_kill)},
+        'restore_fallback_config': False,
+        'login_timeout_seconds': args.fault_login_timeout,
+    }
     ctx.summary['identity_source'] = 'identity_dir' if args.identity_dir is not None else 'generated'
     if args.identity_dir is not None:
         ctx.summary['identity_dir'] = str(args.identity_dir)
@@ -2821,16 +3500,24 @@ def run(args, nas, ctx):
     verify_node_a_session_ownership(args, nas, ctx)
     wait_player_data_published(args, nas, ctx)
     start_supervisor(args, nas, ctx)
+    if args.fault_rpo_online_kill:
+        start_rpo_online_clients(args, nas, ctx)
     kill_node_a_and_wait_failover(args, nas, ctx)
     verify_placements(args, nas, ctx, main_owner='node-b', phase='post-failover')
     run_client_b_and_verify(args, nas, ctx)
     verify_fencing_invariants(args, nas, ctx)
     verify_blocks_on_node_b(args, nas, ctx)
+    if args.fault_rpo_online_kill:
+        verify_rpo_online_kill(args, nas, ctx)
     verify_node_cd_alive(args, nas, ctx)
     verify_placements(args, nas, ctx, main_owner='node-b', phase='final')
     maybe_check_stale_node_a(args, nas, ctx)
     if ctx.stale_checked:
         verify_placements(args, nas, ctx, main_owner='node-b', phase='after-stale')
+    if args.fault_bad_snapshot:
+        run_bad_snapshot_fault(args, nas, ctx)
+    if args.fault_duplicate_login:
+        run_duplicate_login_fault(args, nas, ctx)
 
 
 def cleanup(args, nas, ctx):
@@ -3080,6 +3767,20 @@ def parse_args():
                              'node-c/d still start, must stay alive, and placement/cleanup checks remain active')
     parser.add_argument('--check-stale-node-a', action='store_true',
                         help='after the acceptance, restart node-a and require that it cannot become READY')
+    parser.add_argument('--fault-rpo-online-kill', action='store_true',
+                        help='fault injection: after the baseline PUBLISHED snapshot, reconnect players to node-a, keep them online unsaved (place an extra gold block), SIGKILL node-a, and verify node-b restores only the last PUBLISHED snapshot (records explicit non-zero RPO boundary)')
+    parser.add_argument('--fault-bad-snapshot', action='store_true',
+                        help='fault injection: after node-b PUBLISHED v2, tamper a local player marker/snapshot artifact on node-b, attempt a fresh login, and require fail-closed rejection without overwriting local files; original artifacts are restored from backup')
+    parser.add_argument('--fault-bad-snapshot-kind', choices=('marker', 'data', 'stats', 'both'), default='data',
+                        help='which node-b local artifact to tamper for --fault-bad-snapshot (default: data; both = marker then data)')
+    parser.add_argument('--fault-bad-snapshot-player', type=int, default=0,
+                        help='0-based player index targeted by --fault-bad-snapshot (default: 0)')
+    parser.add_argument('--fault-duplicate-login', action='store_true',
+                        help='fault injection: after normal acceptance, log the same UUID in twice on active node-b while the first real client stays online; require exactly one admitted and no ownership/epoch change or cross-save')
+    parser.add_argument('--fault-duplicate-login-player', type=int, default=0,
+                        help='0-based player index targeted by --fault-duplicate-login (default: 0)')
+    parser.add_argument('--fault-login-timeout', type=int, default=180,
+                        help='seconds to wait for fault-injection login attempts (READY vs rejection; default: 180)')
     parser.add_argument('--fail-on-watchdog', action='store_true',
                         help='treat server watchdog thread-dump lines in the start, play, failover and stop window as a failure')
     args = parser.parse_args()
@@ -3116,6 +3817,12 @@ def parse_args():
         parser.error('--batch-max-delay-millis must be between 0 and 100')
     if args.node_cd_workload_timeout <= 0:
         parser.error('--node-cd-workload-timeout must be positive')
+    if not (0 <= args.fault_bad_snapshot_player < args.player_count):
+        parser.error('--fault-bad-snapshot-player must be a 0-based index below --player-count')
+    if not (0 <= args.fault_duplicate_login_player < args.player_count):
+        parser.error('--fault-duplicate-login-player must be a 0-based index below --player-count')
+    if args.fault_login_timeout <= 0:
+        parser.error('--fault-login-timeout must be positive')
     if args.restore_timeout_ms <= 0:
         parser.error('--restore-timeout-ms must be positive')
     for name in ('remote_root', 'remote_bin'):
