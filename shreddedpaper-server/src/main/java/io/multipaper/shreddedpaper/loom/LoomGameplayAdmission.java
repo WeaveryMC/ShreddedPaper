@@ -39,11 +39,13 @@ public final class LoomGameplayAdmission {
     public static void startAfterLevels(MinecraftServer server, ShreddedPaperConfiguration.Loom config) {
         if (!config.enabled) {
             LoomPlayerSession.start(config);
+            LoomPlayerDataReplication.start(config);
             return;
         }
         RegionId[] current = new RegionId[1];
         try {
             LoomPlayerSession.start(config);
+            LoomPlayerDataReplication.start(config);
             LoomRegionRuntime runtime = LoomRegionRuntime.get();
             if (runtime == null) {
                 throw new IllegalStateException("Loom is enabled but its Region runtime is unavailable");
