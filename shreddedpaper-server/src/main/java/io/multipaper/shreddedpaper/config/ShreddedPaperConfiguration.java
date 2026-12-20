@@ -52,6 +52,19 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 covered yet. Do not combine with the probe auto-save/auto-restore settings.
                 """)
         public boolean worldStoreEnabled = false;
+        @Comment("""
+                Group online WorldStore chunk writes into per-Region CommitBatch requests (same
+                world/Region/epoch, one bbolt transaction/fsync per batch). Default false keeps
+                the single-chunk commit path. Effective batching requires chunk-system.io-threads
+                >= 2 (4+ recommended); batches are bounded by 64 entries and 4 MiB, wait up to
+                world-store-batch-max-delay-millis, and fall back to the existing single-chunk
+                path on conflicts. Fail-closed semantics are unchanged.
+                """)
+        public boolean worldStoreBatchCommitEnabled = false;
+        @Comment("Maximum entries per online WorldStore CommitBatch request (1-64; protocol maximum 64).")
+        public int worldStoreBatchMaxEntries = 32;
+        @Comment("Maximum time in milliseconds a batch leader waits to collect concurrent chunk writes (0-100).")
+        public int worldStoreBatchMaxDelayMillis = 2;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")
