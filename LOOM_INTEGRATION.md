@@ -243,3 +243,23 @@ The final `--corrupt-checkpoint` run changed the source payload so its SHA-256 n
 A later regression using the `85a859b` paperclip repeated the full A→B→A→B sequence. Plans advanced through epochs 2, 3, and 4 with alternating owners; every target restored 64 chunks with `fixture_verified=true` and a real `COMMITTED` marker, checkpoint checksums matched, and each retired source reported `STALE_DISCARDED` with no marker. The independent corruption regression again produced `DATA_LOSS`, no restore receipt, no source completion, and a real stale source write rejection.
 
 These tests used independent temporary worlds with the same fixed seed to model one shared world, plus independent ports, binaries, and checkpoint stores. Processes and temporary files were cleaned on exit. The evidence does not cover public NAT paths, continuous replication, player/plugin state migration, automatic failover, zero RPO/RTO, or production readiness.
+
+### Player-data restore safety and operator runbook (2026-12-21)
+
+Replicated player data now validates a local applied marker against the actual three files (`players/data/<uuid>.dat`, stats and advancements) before skipping a restore. The marker (`world/players/data/.loom-player-replication/<uuid>.properties`) records `version`, `checksum`, `sourceNodeId`, `statsPresent`, `advancementsPresent`, and `pending`. A `pending=true` marker is written when the save path captures new local files and is replaced by the published marker only after the authority `PutPlayerData` succeeds; `pendingMarkerIsNewer` prevents an older in-flight publish from replacing a newer pending capture.
+
+New/updated configuration under `loom:`:
+
+- `player-data-restore-fallback-enabled` default `false` (production fail-closed). When explicitly enabled, only an explicitly recognized corrupt snapshot (decode/checksum/size failure) is quarantined and may fall back to the authority previous version, preserved local files, or a fresh player start. Permission/fence/ownership errors, unsupported record/snapshot formats, and stale-owner conditions always fail closed.
+- `player-data-backup-retention` default `5` (clamped 1-50); old per-player `.loom-player-backups` directories and `.loom-player-quarantine` records are pruned atomically after new records, with failed deletions counted/logged.
+
+Recovery semantics: `restoreFallback` revalidates the current ACTIVE session owner and epoch before every fallback admission (and `handleInvalidRemoteSnapshot` revalidates both `Query` and `QueryPlayerData` current owner/epoch/state). `GetPreviousPlayerData` only downgrades on `NOT_FOUND`; `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `ABORTED`, `UNAUTHENTICATED`, `INVALID_ARGUMENT`, `INTERNAL`, transport and client validation errors stay fail-closed. A valid local marker whose version is at least the remote/previous version is preferred over fallback; a pending local marker with a newer remote checksum updates the marker, while a same/newer remote with different content fails closed for operator review. An invalid marker at or ahead of the remote version is treated as local-ahead-or-corrupt and is preserved (fail-closed), never overwritten by an older remote.
+
+Operator/upgrade checklist:
+
+1. Back up `world/players/data` (including `.loom-player-replication`, `.loom-player-backups`, `.loom-player-quarantine`) before changing nodes or rules.
+2. Upgrade all ShreddedPaper/Loom components together; old markers without `pending`/presence fields remain valid through the checksum check. Existing `format 1` authority records still require the Loom upgrade runbook; this change does not migrate them.
+3. If login is blocked with `LOCAL_AHEAD_OR_CORRUPT`, `LOCAL_PENDING_CONFLICT`, or `LOCAL_CONFLICT`: stop the node, inspect the quarantine/backup copies and local files, and decide whether to keep local data, restore a backup, or recover a previous authority version. Do not delete the marker blindly.
+4. `player-data-restore-fallback-enabled: false` (default) is the safe production posture. Enable it only for a controlled recovery window; `local_preserved`/`fresh_start` may carry older or empty progress, and the next save CAS-updates the authority record. `fresh_start` backs up and removes orphan stats/advancements/`.dat_old` before admitting the new player.
+5. `local_preserved` validates that the local `.dat` (and optional stats/advancements) can be read before admitting; an unreadable local file fails closed for operator action.
+6. Quarantine uses a companion `.properties` committed before the `.snapshot`; an orphan `.properties` without a snapshot is cleaned during pruning. Backups/quarantine remain under `world/players/data` in this slice; they are not a backup substitute.

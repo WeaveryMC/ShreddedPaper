@@ -243,3 +243,23 @@ LOOM_CHECKPOINT_RESTORED world=minecraft:overworld region=RegionPos[100, 100] ch
 随后使用 `85a859b` paperclip 的回归重复 A→B→A→B。计划依次前进到 epoch 2、3、4，owner 交替；每个目标都恢复 64 个区块、`fixture_verified=true` 和真实 `COMMITTED` 标记，checkpoint 校验和匹配，每个退役源端都出现 `STALE_DISCARDED` 且没有标记。独立损坏回归再次得到 `DATA_LOSS`、无恢复回执、无源端完成，并拒绝真实旧源写入。
 
 这些测试使用相同固定种子的独立临时世界模拟一个共享世界，并使用独立端口、二进制和 checkpoint 目录，退出时清理进程与临时文件。证据不覆盖公网 NAT、连续复制、玩家/插件状态迁移、自动 failover、零 RPO/RTO 或生产就绪。
+
+### 玩家数据恢复安全与运维说明（2026-12-21）
+
+复制玩家数据在跳过恢复前会校验本地 applied marker 与实际三文件（`players/data/<uuid>.dat`、stats、advancements）。marker（`world/players/data/.loom-player-replication/<uuid>.properties`）记录 `version`、`checksum`、`sourceNodeId`、`statsPresent`、`advancementsPresent`、`pending`。保存捕获新本地文件时先写 `pending=true` marker，authority `PutPlayerData` 成功后才替换为已发布 marker；`pendingMarkerIsNewer` 防止较旧的 in-flight publish 覆盖较新的 pending 捕获。
+
+`loom:` 下新增/更新的配置：
+
+- `player-data-restore-fallback-enabled` 默认 `false`（生产 fail-closed）。仅显式开启时，可识别的明确损坏快照（decode/checksum/size 失败）才会 quarantine 并降级到 authority 上一版、保留的本地文件或新玩家状态；权限/fence/owner 变化、不支持的 record/snapshot 格式、stale owner 一律 fail-closed。
+- `player-data-backup-retention` 默认 `5`（钳制 1-50）；新备份/quarantine 记录产生后按上限清理旧的按玩家 `.loom-player-backups` 目录与 `.loom-player-quarantine` 记录，删除失败会计数并记录日志。
+
+恢复语义：`restoreFallback` 在每次 fallback 准入前重新校验当前 ACTIVE session owner/epoch（`handleInvalidRemoteSnapshot` 同时校验 `Query` 与 `QueryPlayerData` 的 current owner/epoch/state）。`GetPreviousPlayerData` 只对 `NOT_FOUND` 降级；`FAILED_PRECONDITION`、`PERMISSION_DENIED`、`ABORTED`、`UNAUTHENTICATED`、`INVALID_ARGUMENT`、`INTERNAL`、传输/客户端校验错误一律 fail-closed。本地 VALID marker 版本不低于 remote/previous 时优先保留本地；pending marker 遇远端更新且 checksum 相同则更新 marker，内容不同则 fail-closed 交给运维。marker 无效且版本不低于 remote 时按“本地较新或损坏”保留本地并 fail-closed，绝不被旧 remote 覆盖。
+
+运维/升级步骤：
+
+1. 变更节点或规则前先备份 `world/players/data`（含 `.loom-player-replication`、`.loom-player-backups`、`.loom-player-quarantine`）。
+2. ShreddedPaper/Loom 组件需同版本升级；不含 `pending`/presence 字段的旧 marker 仍通过 checksum 兼容。旧 `format 1` authority 记录仍按 Loom 升级 runbook 处理，本改动不迁移它们。
+3. 登录被 `LOCAL_AHEAD_OR_CORRUPT`、`LOCAL_PENDING_CONFLICT`、`LOCAL_CONFLICT` 阻止时：停止节点，检查 quarantine/备份/本地文件，决定保留本地、恢复备份或恢复 authority 上一版；不要盲目删除 marker。
+4. 默认 `player-data-restore-fallback-enabled: false` 是安全生产姿态。仅在受控恢复窗口显式开启；`local_preserved`/`fresh_start` 可能携带较旧或空进度，下一次保存会以 CAS 更新 authority 记录。`fresh_start` 会先备份并清理孤立 stats/advancements/`.dat_old`。
+5. `local_preserved` 准入前会验证本地 `.dat`（及可选 stats/advancements）可读；不可读时 fail-closed 交运维处理。
+6. quarantine 先提交 companion `.properties` 再提交 `.snapshot`，无 snapshot 的孤立 properties 会在裁剪时清理；本切片中备份/quarantine 仍位于 `world/players/data` 下，不能替代世界备份。

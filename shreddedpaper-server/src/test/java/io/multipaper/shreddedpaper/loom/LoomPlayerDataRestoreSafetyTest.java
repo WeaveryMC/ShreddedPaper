@@ -2,8 +2,16 @@ package io.multipaper.shreddedpaper.loom;
 
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import mc.weavery.loom.region.PlayerDataQueryView;
+import mc.weavery.loom.region.PlayerDataRecordView;
 import mc.weavery.loom.region.PlayerDataView;
 import mc.weavery.loom.region.PlayerSessionClient;
+import mc.weavery.loom.region.PlayerSessionView;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.level.storage.PlayerDataStorage;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -12,6 +20,8 @@ import org.junit.platform.suite.api.SelectClasses;
 import org.junit.platform.suite.api.Suite;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,6 +30,11 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -30,6 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -46,6 +62,11 @@ final class LoomPlayerDataRestoreSafetyTest {
     private Path dataFile;
     private Path statsFile;
     private Path advancementsFile;
+
+    @BeforeAll
+    static void bootstrapMinecraft() {
+        LoomWorldStoreTestSupport.bootstrapMinecraft();
+    }
 
     @BeforeEach
     void setUp() throws IOException {
@@ -162,8 +183,8 @@ final class LoomPlayerDataRestoreSafetyTest {
         PlayerDataView remote = view(2L, NODE_A, LoomPlayerDataReplication.sha256Hex(encoded), encoded);
 
         LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, mock(PlayerSessionClient.class), dataFile, statsFile, advancementsFile, remote,
-                SESSION_EPOCH, true, 5);
+                PLAYER, mock(PlayerSessionClient.class), NODE_A, dataFile, statsFile, advancementsFile, remote,
+                absentMarker(), SESSION_EPOCH, true, 5);
 
         assertTrue(outcome.filesRestored());
         assertNull(outcome.fallback());
@@ -193,12 +214,14 @@ final class LoomPlayerDataRestoreSafetyTest {
         byte[] previousEncoded = LoomPlayerSnapshot.of(PLAYER, previousData, previousStats, previousAdvancements).encode();
         PlayerDataView previous = view(2L, NODE_B, LoomPlayerDataReplication.sha256Hex(previousEncoded), previousEncoded);
         PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
         when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(previous);
         byte[] badBytes = data("not-a-snapshot");
         PlayerDataView remote = view(3L, NODE_A, "c".repeat(64), badBytes);
 
         LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, client, dataFile, statsFile, advancementsFile, remote, SESSION_EPOCH, true, 5);
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5);
 
         assertTrue(outcome.filesRestored());
         assertEquals("previous_version", outcome.fallback());
@@ -222,13 +245,15 @@ final class LoomPlayerDataRestoreSafetyTest {
         byte[] localStats = data("local-stats");
         writeLocal(localData, localStats, null);
         PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
         when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
                 .thenThrow(new StatusRuntimeException(Status.NOT_FOUND));
         byte[] badBytes = data("bad");
         PlayerDataView remote = view(3L, NODE_A, "d".repeat(64), badBytes);
 
         LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, client, dataFile, statsFile, advancementsFile, remote, SESSION_EPOCH, true, 5);
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5);
 
         assertFalse(outcome.filesRestored());
         assertEquals("local_preserved", outcome.fallback());
@@ -241,13 +266,15 @@ final class LoomPlayerDataRestoreSafetyTest {
     @Test
     void badRemoteSnapshotFallsBackToFreshStartWhenNoLocalFilesExist() throws Exception {
         PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
         when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
                 .thenThrow(new StatusRuntimeException(Status.NOT_FOUND));
         byte[] badBytes = data("bad");
         PlayerDataView remote = view(3L, NODE_A, "e".repeat(64), badBytes);
 
         LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, client, dataFile, statsFile, advancementsFile, remote, SESSION_EPOCH, true, 5);
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5);
 
         assertFalse(outcome.filesRestored());
         assertEquals("fresh_start", outcome.fallback());
@@ -265,7 +292,8 @@ final class LoomPlayerDataRestoreSafetyTest {
         PlayerSessionClient client = mock(PlayerSessionClient.class);
 
         assertThrows(IOException.class, () -> LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, client, dataFile, statsFile, advancementsFile, remote, SESSION_EPOCH, false, 5));
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, false, 5));
 
         assertArrayEquals(localData, Files.readAllBytes(dataFile));
         assertQuarantineContains(badBytes);
@@ -284,11 +312,13 @@ final class LoomPlayerDataRestoreSafetyTest {
         byte[] encoded = LoomPlayerSnapshot.of(PLAYER, newData, newStats, newAdvancements).encode();
         PlayerDataView remote = view(3L, NODE_A, LoomPlayerDataReplication.sha256Hex(encoded), encoded);
         PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
         when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
                 .thenThrow(new StatusRuntimeException(Status.NOT_FOUND));
 
         LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, client, dataFile, statsFile, advancementsFile, remote, SESSION_EPOCH, true, 5);
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5);
 
         assertFalse(outcome.filesRestored());
         assertEquals("local_preserved", outcome.fallback());
@@ -306,12 +336,14 @@ final class LoomPlayerDataRestoreSafetyTest {
         byte[] badCurrent = data("bad-current");
         byte[] badPrevious = data("bad-previous");
         PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
         when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
                 .thenReturn(view(2L, NODE_B, "1".repeat(64), badPrevious));
         PlayerDataView remote = view(3L, NODE_A, "2".repeat(64), badCurrent);
 
         LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
-                PLAYER, client, dataFile, statsFile, advancementsFile, remote, SESSION_EPOCH, true, 5);
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5);
 
         assertFalse(outcome.filesRestored());
         assertEquals("local_preserved", outcome.fallback());
@@ -394,6 +426,297 @@ final class LoomPlayerDataRestoreSafetyTest {
                 "an empty local state must not create another backup directory");
     }
 
+    @Test
+    void previousVersionFenceOrPermissionDeniedFailsClosed() throws Exception {
+        byte[] localData = data("local-data");
+        for (Status status : new Status[] {
+                Status.FAILED_PRECONDITION.withDescription("not_owner"),
+                Status.PERMISSION_DENIED.withDescription("not authorized")}) {
+            writeLocal(localData, null, null);
+            PlayerSessionClient client = mock(PlayerSessionClient.class);
+            stubOwned(client);
+            when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
+                    .thenThrow(new StatusRuntimeException(status));
+            byte[] badBytes = data("bad-fence");
+            PlayerDataView remote = view(3L, NODE_A, "a".repeat(64), badBytes);
+
+            assertThrows(IOException.class, () -> LoomPlayerDataReplication.restoreRemoteSnapshot(
+                    PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                    SESSION_EPOCH, true, 5));
+
+            assertArrayEquals(localData, Files.readAllBytes(dataFile));
+            verify(client).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+        }
+    }
+
+    @Test
+    void staleOwnershipBlocksFallbackWithoutCallingPrevious() throws Exception {
+        byte[] localData = data("local-data");
+        writeLocal(localData, null, null);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_B, SESSION_EPOCH));
+        byte[] badBytes = data("bad");
+        PlayerDataView remote = view(3L, NODE_A, "b".repeat(64), badBytes);
+
+        assertThrows(IllegalStateException.class, () -> LoomPlayerDataReplication.restoreRemoteSnapshot(
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5));
+
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+        verify(client, never()).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+    }
+
+    @Test
+    void invalidRemoteSnapshotRejectsStaleCurrentSessionBeforeFallback() throws Exception {
+        byte[] localData = data("local-data");
+        writeLocal(localData, null, null);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        when(client.queryPlayerData(PLAYER)).thenReturn(new PlayerDataQueryView(
+                recordView(5L, "a".repeat(64)), NODE_B, SESSION_EPOCH, PlayerSessionView.State.ACTIVE));
+
+        assertThrows(IllegalStateException.class, () -> LoomPlayerDataReplication.handleInvalidRemoteSnapshot(
+                client, NODE_A, PLAYER, SESSION_EPOCH, dataFile, statsFile, advancementsFile, true, 5,
+                new IllegalStateException("player data snapshot checksum mismatch")));
+
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+        verify(client, never()).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+    }
+
+    @Test
+    void invalidRemoteSnapshotWithCurrentOwnershipCanFallbackToLocal() throws Exception {
+        byte[] localData = data("local-data");
+        writeLocal(localData, null, null);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        when(client.queryPlayerData(PLAYER)).thenReturn(new PlayerDataQueryView(
+                recordView(5L, "a".repeat(64)), NODE_A, SESSION_EPOCH, PlayerSessionView.State.ACTIVE));
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
+                .thenThrow(new StatusRuntimeException(Status.NOT_FOUND));
+
+        LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.handleInvalidRemoteSnapshot(
+                client, NODE_A, PLAYER, SESSION_EPOCH, dataFile, statsFile, advancementsFile, true, 5,
+                new IllegalStateException("player data snapshot checksum mismatch"));
+
+        assertFalse(outcome.filesRestored());
+        assertEquals("local_preserved", outcome.fallback());
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+        verify(client).queryPlayerData(PLAYER);
+    }
+
+    @Test
+    void onlyExplicitSnapshotCorruptionIsFallbackEligible() {
+        assertTrue(LoomPlayerDataReplication.isExplicitSnapshotCorruption(
+                new IllegalStateException("player data snapshot checksum mismatch")));
+        assertTrue(LoomPlayerDataReplication.isExplicitSnapshotCorruption(
+                new IllegalStateException("player data snapshot size does not match the record")));
+        assertFalse(LoomPlayerDataReplication.isExplicitSnapshotCorruption(
+                new IllegalStateException("player data record has an unsupported format or version")));
+        assertFalse(LoomPlayerDataReplication.isExplicitSnapshotCorruption(
+                new IllegalStateException("player data record has an invalid Region")));
+        assertFalse(LoomPlayerDataReplication.isExplicitSnapshotCorruption(
+                new IllegalArgumentException("player data snapshot checksum mismatch")));
+        assertTrue(LoomPlayerDataReplication.isSnapshotFormatIncompatible(
+                new IOException("unsupported player snapshot format version 9")));
+        assertTrue(LoomPlayerDataReplication.isSnapshotFormatIncompatible(
+                new IOException("player snapshot has unknown presence flags 0x80")));
+        assertFalse(LoomPlayerDataReplication.isSnapshotFormatIncompatible(
+                new IOException("player snapshot checksum mismatch")));
+    }
+
+    @Test
+    void pendingLocalMarkerProtectsNewerLocalSaveFromOldRemote() throws Exception {
+        byte[] newData = data("new-local-data");
+        byte[] newStats = data("new-local-stats");
+        writeLocal(newData, newStats, null);
+        String localChecksum = snapshotChecksum(newData, newStats, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, localChecksum, NODE_A, true, false, true);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
+        assertTrue(marker.applied().pending());
+
+        byte[] oldEncoded = LoomPlayerSnapshot.of(PLAYER, data("old-data"), data("old-stats"), null).encode();
+        PlayerDataView remote = view(5L, NODE_A, LoomPlayerDataReplication.sha256Hex(oldEncoded), oldEncoded);
+        assertEquals(LoomPlayerDataReplication.RestoreDecision.SKIP_PENDING_LOCAL_AHEAD,
+                LoomPlayerDataReplication.decideRestore(marker, remote));
+        assertArrayEquals(newData, Files.readAllBytes(dataFile));
+        assertArrayEquals(newStats, Files.readAllBytes(statsFile));
+    }
+
+    @Test
+    void pendingMarkerWithPublishedChecksumUpdatesMarkerAndPendingConflictFailsClosed() throws Exception {
+        byte[] data = data("local-data");
+        byte[] stats = data("local-stats");
+        writeLocal(data, stats, null);
+        String checksum = snapshotChecksum(data, stats, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 4L, checksum, NODE_A, true, false, true);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        PlayerDataView matching = view(5L, NODE_A, checksum, data("placeholder"));
+        assertEquals(LoomPlayerDataReplication.RestoreDecision.UPDATE_MARKER_AND_SKIP,
+                LoomPlayerDataReplication.decideRestore(marker, matching));
+
+        PlayerDataView conflicting = view(5L, NODE_A, "f".repeat(64), data("different"));
+        assertEquals(LoomPlayerDataReplication.RestoreDecision.LOCAL_PENDING_CONFLICT,
+                LoomPlayerDataReplication.decideRestore(marker, conflicting));
+    }
+
+    @Test
+    void invalidMarkerAtOrAheadOfRemoteVersionFailsClosedAsLocalAheadOrCorrupt() throws Exception {
+        byte[] newData = data("new-local-data");
+        writeLocal(newData, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, "0".repeat(64), NODE_A, true, false, false);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.INVALID, marker.state());
+        assertNotNull(marker.applied());
+        PlayerDataView remote = view(5L, NODE_A, "1".repeat(64), data("remote"));
+        assertEquals(LoomPlayerDataReplication.RestoreDecision.LOCAL_AHEAD_OR_CORRUPT,
+                LoomPlayerDataReplication.decideRestore(marker, remote));
+        assertArrayEquals(newData, Files.readAllBytes(dataFile));
+    }
+
+    @Test
+    void validLocalMarkerIsPreferredOverPreviousFallback() throws Exception {
+        byte[] localData = data("local-v5");
+        writeLocal(localData, null, null);
+        String localChecksum = snapshotChecksum(localData, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, localChecksum, NODE_A, false, false, false);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        byte[] previousEncoded = LoomPlayerSnapshot.of(PLAYER, data("previous-v4"), null, null).encode();
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(
+                view(4L, NODE_B, LoomPlayerDataReplication.sha256Hex(previousEncoded), previousEncoded));
+        PlayerDataView remote = view(5L, NODE_A, "2".repeat(64), data("bad-remote-v5"));
+
+        LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, marker,
+                SESSION_EPOCH, true, 5);
+
+        assertFalse(outcome.filesRestored());
+        assertEquals("local_preserved", outcome.fallback());
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+        verify(client, never()).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+    }
+
+    @Test
+    void validLocalOlderThanRemoteButNotOlderThanPreviousIsPreferred() throws Exception {
+        byte[] localData = data("local-v4");
+        writeLocal(localData, null, null);
+        String localChecksum = snapshotChecksum(localData, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 4L, localChecksum, NODE_A, false, false, false);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        byte[] previousEncoded = LoomPlayerSnapshot.of(PLAYER, data("previous-v4-other"), null, null).encode();
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(
+                view(4L, NODE_B, LoomPlayerDataReplication.sha256Hex(previousEncoded), previousEncoded));
+        PlayerDataView remote = view(5L, NODE_A, "3".repeat(64), data("bad-remote-v5"));
+
+        LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, marker,
+                SESSION_EPOCH, true, 5);
+
+        assertFalse(outcome.filesRestored());
+        assertEquals("local_preserved", outcome.fallback());
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+        verify(client).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+    }
+
+    @Test
+    void pendingMarkerIsNewerGuardProtectsNewerCaptureFromOlderPublish() throws Exception {
+        byte[] data = data("newer-capture");
+        writeLocal(data, null, null);
+        String checksum = snapshotChecksum(data, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, checksum, NODE_A, true, false, true);
+
+        assertTrue(LoomPlayerDataReplication.pendingMarkerIsNewer(dataFile, PLAYER, "0".repeat(64)));
+        assertFalse(LoomPlayerDataReplication.pendingMarkerIsNewer(dataFile, PLAYER, checksum));
+
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, checksum, NODE_A, true, false, false);
+        assertFalse(LoomPlayerDataReplication.pendingMarkerIsNewer(dataFile, PLAYER, "0".repeat(64)));
+    }
+
+    @Test
+    void freshStartCleansOrphanStatsAdvancementsAndOldFileAfterBackup() throws Exception {
+        byte[] stats = data("orphan-stats");
+        byte[] advancements = data("orphan-adv");
+        Files.write(statsFile, stats);
+        Files.write(advancementsFile, advancements);
+        Files.write(dataFile.resolveSibling(dataFile.getFileName() + "_old"), data("orphan-old"));
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
+                .thenThrow(new StatusRuntimeException(Status.NOT_FOUND));
+        PlayerDataView remote = view(3L, NODE_A, "4".repeat(64), data("bad"));
+
+        LoomPlayerDataReplication.RestoreOutcome outcome = LoomPlayerDataReplication.restoreRemoteSnapshot(
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5);
+
+        assertEquals("fresh_start", outcome.fallback());
+        assertFalse(Files.exists(dataFile));
+        assertFalse(Files.exists(statsFile));
+        assertFalse(Files.exists(advancementsFile));
+        assertFalse(Files.exists(dataFile.resolveSibling(dataFile.getFileName() + "_old")));
+        assertEquals(1, backupDirectories().size());
+    }
+
+    @Test
+    void localPreservedRejectsUnreadableLocalData() throws Exception {
+        Files.write(dataFile, new byte[0]);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH))
+                .thenThrow(new StatusRuntimeException(Status.NOT_FOUND));
+        PlayerDataView remote = view(3L, NODE_A, "5".repeat(64), data("bad"));
+
+        assertThrows(IOException.class, () -> LoomPlayerDataReplication.restoreRemoteSnapshot(
+                PLAYER, client, NODE_A, dataFile, statsFile, advancementsFile, remote, absentMarker(),
+                SESSION_EPOCH, true, 5));
+
+        assertEquals(0, Files.size(dataFile));
+    }
+
+    @Test
+    void quarantineRetentionPrunesOldSnapshotsAndOrphanProperties() throws Exception {
+        for (int index = 0; index < 4; index++) {
+            LoomPlayerDataReplication.quarantineSnapshot(dataFile, PLAYER,
+                    view(1L + index, NODE_A, "6".repeat(64), data("quarantine-" + index)), "test", 2);
+        }
+        Path quarantine = LoomPlayerDataReplication.quarantineDirectory(dataFile);
+        assertEquals(2, countFiles(quarantine, ".snapshot"));
+        assertEquals(2, countFiles(quarantine, ".properties"));
+
+        Files.writeString(quarantine.resolve(PLAYER + "-v99-orphan.properties"), "version=99\n");
+        LoomPlayerDataReplication.quarantineSnapshot(dataFile, PLAYER,
+                view(10L, NODE_A, "7".repeat(64), data("quarantine-new")), "test", 2);
+        assertEquals(2, countFiles(quarantine, ".snapshot"));
+        assertEquals(2, countFiles(quarantine, ".properties"));
+    }
+
+    private static String snapshotChecksum(byte[] data, byte[] stats, byte[] advancements) throws IOException {
+        return LoomPlayerDataReplication.sha256Hex(
+                LoomPlayerSnapshot.of(PLAYER, data, stats, advancements).encode());
+    }
+
+    private static PlayerDataRecordView recordView(long version, String checksum) {
+        return new PlayerDataRecordView(2, PLAYER, version, NODE_A, NODE_A, SESSION_EPOCH, checksum, 1L,
+                version > 1 ? version - 1 : 0, version > 1 ? "b".repeat(64) : "", REGION_WORLD, 100, 100);
+    }
+
+    private static long countFiles(Path directory, String suffix) throws IOException {
+        try (Stream<Path> stream = Files.list(directory)) {
+            return stream.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(suffix)).count();
+        }
+    }
+
     private void assertInvalid(String reason) throws IOException {
         LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
                 dataFile, statsFile, advancementsFile, PLAYER);
@@ -451,6 +774,152 @@ final class LoomPlayerDataRestoreSafetyTest {
             }
             assertTrue(found, "no quarantined snapshot under " + quarantine);
         }
+    }
+
+    @Test
+    void restoreForLoginPendingLocalMarkerSkipsOldRemote() throws Exception {
+        byte[] newData = data("new-local-data");
+        writeLocal(newData, null, null);
+        String localChecksum = snapshotChecksum(newData, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, localChecksum, NODE_A, false, false, true);
+        byte[] oldEncoded = LoomPlayerSnapshot.of(PLAYER, data("old-data"), null, null).encode();
+        PlayerDataView remote = view(5L, NODE_A, LoomPlayerDataReplication.sha256Hex(oldEncoded), oldEncoded);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        installRuntime(client, false);
+        try {
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(fileServer(), PLAYER);
+            future.get(5, TimeUnit.SECONDS);
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(newData, Files.readAllBytes(dataFile));
+    }
+
+    @Test
+    void restoreForLoginRestoresGoodRemoteAndWritesMarker() throws Exception {
+        byte[] oldData = data("old-data");
+        writeLocal(oldData, null, null);
+        byte[] newData = data("new-data");
+        byte[] newStats = data("new-stats");
+        byte[] newAdvancements = data("new-adv");
+        byte[] encoded = LoomPlayerSnapshot.of(PLAYER, newData, newStats, newAdvancements).encode();
+        PlayerDataView remote = view(2L, NODE_A, LoomPlayerDataReplication.sha256Hex(encoded), encoded);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        installRuntime(client, false);
+        try {
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(fileServer(), PLAYER);
+            future.get(5, TimeUnit.SECONDS);
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(newData, Files.readAllBytes(dataFile));
+        assertArrayEquals(newStats, Files.readAllBytes(statsFile));
+        assertArrayEquals(newAdvancements, Files.readAllBytes(advancementsFile));
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
+        assertEquals(2L, marker.applied().version());
+        assertFalse(marker.applied().pending());
+    }
+
+    @Test
+    void restoreForLoginLocalConflictFailsClosedByDefault() throws Exception {
+        byte[] localData = data("local-v5");
+        writeLocal(localData, null, null);
+        String localChecksum = snapshotChecksum(localData, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, localChecksum, NODE_A, false, false, false);
+        byte[] remoteEncoded = LoomPlayerSnapshot.of(PLAYER, data("remote-v5"), null, null).encode();
+        PlayerDataView remote = view(5L, NODE_A, LoomPlayerDataReplication.sha256Hex(remoteEncoded), remoteEncoded);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        installRuntime(client, false);
+        try {
+            assertThrows(ExecutionException.class, () -> {
+                CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(fileServer(), PLAYER);
+                try {
+                    future.get(5, TimeUnit.SECONDS);
+                } catch (ExecutionException failure) {
+                    throw failure;
+                }
+            });
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+    }
+
+    @Test
+    void restoreForLoginInvalidMarkerAtRemoteVersionFailsClosedAndPreservesLocal() throws Exception {
+        byte[] localData = data("local-ahead-or-corrupt");
+        writeLocal(localData, null, null);
+        LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, "0".repeat(64), NODE_A, false, false, false);
+        byte[] remoteEncoded = LoomPlayerSnapshot.of(PLAYER, data("remote-v5"), null, null).encode();
+        PlayerDataView remote = view(5L, NODE_A, LoomPlayerDataReplication.sha256Hex(remoteEncoded), remoteEncoded);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        installRuntime(client, true);
+        try {
+            assertThrows(ExecutionException.class, () -> {
+                CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(fileServer(), PLAYER);
+                future.get(5, TimeUnit.SECONDS);
+            });
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(localData, Files.readAllBytes(dataFile));
+    }
+
+    private MinecraftServer fileServer() throws ReflectiveOperationException {
+        MinecraftServer server = mock(MinecraftServer.class);
+        PlayerList players = mock(PlayerList.class);
+        PlayerDataStorage storage = mock(PlayerDataStorage.class);
+        when(server.getPlayerList()).thenReturn(players);
+        when(storage.getPlayerDir()).thenReturn(dataFile.getParent().toFile());
+        when(server.getWorldPath(LevelResource.PLAYER_STATS_DIR)).thenReturn(statsFile.getParent());
+        when(server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR)).thenReturn(advancementsFile.getParent());
+        Field playerIo = PlayerList.class.getField("playerIo");
+        playerIo.setAccessible(true);
+        playerIo.set(players, storage);
+        return server;
+    }
+
+    private static void installRuntime(PlayerSessionClient client, boolean fallbackEnabled) throws ReflectiveOperationException {
+        Constructor<LoomPlayerDataReplication> constructor = LoomPlayerDataReplication.class.getDeclaredConstructor(
+                String.class, PlayerSessionClient.class, ExecutorService.class, ExecutorService.class,
+                boolean.class, int.class);
+        constructor.setAccessible(true);
+        LoomPlayerDataReplication runtime = constructor.newInstance(NODE_A, client,
+                Executors.newSingleThreadExecutor(), Executors.newSingleThreadExecutor(), fallbackEnabled, 5);
+        Field instance = LoomPlayerDataReplication.class.getDeclaredField("instance");
+        instance.setAccessible(true);
+        instance.set(null, runtime);
+    }
+
+    private static void stubOwned(PlayerSessionClient client) {
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+    }
+
+    private static PlayerSessionView activeSession(String owner, long epoch) {
+        return new PlayerSessionView(1, PLAYER, epoch, owner, PlayerSessionView.State.ACTIVE,
+                "", "", "", 0, "", 0, false);
+    }
+
+    private static LoomPlayerDataReplication.MarkerCheck absentMarker() {
+        return new LoomPlayerDataReplication.MarkerCheck(
+                LoomPlayerDataReplication.MarkerState.ABSENT, null, "marker_missing");
+    }
+
+    private static LoomPlayerDataReplication.MarkerCheck validMarker(long version, String checksum,
+                                                                     String source, boolean pending) {
+        return new LoomPlayerDataReplication.MarkerCheck(
+                LoomPlayerDataReplication.MarkerState.VALID,
+                new LoomPlayerDataReplication.AppliedVersion(version, checksum, source, pending), "ok");
     }
 
     private static byte[] data(String text) {
