@@ -219,11 +219,20 @@ def run(args, root, children, clients, extra_processes):
 
         target_b = (12805, 101, 12806)
         client_b = run_client("LoomOnlinePlayer", port_b, (12805.5, 101.0, 12805.5), target_b, "client-b.log")
+        wait_until(lambda: "LOOM_PLAYER_DATA_PUBLISHED" in (b_dir / "server.log").read_text(errors="replace"), 30, "node-b player-data publish")
         b_log = (b_dir / "server.log").read_text(errors="replace")
         if "LOOM_PLAYER_DATA_RESTORED" not in b_log:
             raise RuntimeError("node-b did not restore replicated player data")
         if "LOOM_PLAYER_DATA_PUBLISHED" not in b_log:
             raise RuntimeError("node-b did not publish the reconnected player snapshot")
+        player_data_dir = b_dir / "world/players/data"
+        markers = list((player_data_dir / ".loom-player-replication").glob("*.properties"))
+        backups = list((player_data_dir / ".loom-player-backups").glob("*"))
+        if not markers or not backups:
+            raise RuntimeError(f"player-data safety state missing: markers={markers} backups={backups}")
+        if not any("version=2" in marker.read_text(errors="replace") for marker in markers):
+            raise RuntimeError("player-data marker was not advanced to version 2")
+        print("node-b restore marker and local backup present", flush=True)
         print("node-b restored player data and published a new snapshot", flush=True)
 
         b_fifo = b_dir / "console.in"
