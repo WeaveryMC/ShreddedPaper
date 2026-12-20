@@ -23,13 +23,18 @@ import java.util.concurrent.TimeUnit;
 /**
  * Minimal per-Region group commit for online WorldStore chunk writes.
  *
- * <p>The caller holds the per-chunk lock, so a lane never contains two pending writes for the
- * same (chunk, type). Entries are grouped only when world/Region/epoch and the WorldStoreClient
- * instance match. A leader sends one CommitBatch (up to 64 entries / 4 MiB, one bbolt transaction
- * and fsync), checks the receipt count, and completes each waiter. Failures stay fail-closed:
- * FAILED_PRECONDITION discards stale writes; ABORTED is handed back to each caller for the
- * existing single-chunk conflict-recovery path; UNAVAILABLE is retried once with the same
- * operation IDs (idempotent); every other result is an unconfirmed IOException.</p>
+ * <p>The caller holds a hash-stripe lock (shared by many chunk keys), so a lane normally never
+ * contains two pending writes for the same (chunk, type); drain also rejects duplicates as a
+ * defense-in-depth rule. Entries are grouped only when world/Region/epoch and the WorldStoreClient
+ * instance match. A leader collects entries for at most one batch window, sends one CommitBatch
+ * (up to 64 entries / 4 MiB, one bbolt transaction and fsync), checks the receipt count, and
+ * completes each waiter. The leader then releases leadership and hands remaining entries to a
+ * waiting caller instead of holding the caller's stripe lock and Region read fence across multiple
+ * batches. Failures stay fail-closed: FAILED_PRECONDITION discards stale writes; ABORTED is handed
+ * back to each caller for the existing single-chunk conflict-recovery path; UNAVAILABLE is retried
+ * once with the same operation IDs (idempotent); every other result, any Error during batch
+ * construction/execution, and any unexpected leader failure completes every affected waiter with
+ * an IOException and clears the lane.</p>
  */
 final class LoomWorldStoreBatchCommitter {
     private static final Logger LOGGER = LogUtils.getLogger();
@@ -37,6 +42,7 @@ final class LoomWorldStoreBatchCommitter {
     static final int MAX_BATCH_PAYLOAD_BYTES = 4 * 1024 * 1024;
     private static final int MAX_TRANSPORT_ATTEMPTS = 2;
     private static final ConcurrentHashMap<BatchKey, BatchLane> LANES = new ConcurrentHashMap<>();
+    private static volatile Error batchAssemblyFailureForTesting;
 
     private LoomWorldStoreBatchCommitter() {
     }
@@ -52,7 +58,6 @@ final class LoomWorldStoreBatchCommitter {
         PendingWrite entry = new PendingWrite(client, chunkX, chunkZ, type, operationId, previousSequence, payload);
         BatchKey key = new BatchKey(regionId, epoch);
         BatchLane lane;
-        boolean leader = false;
         while (true) {
             lane = LANES.computeIfAbsent(key, ignored -> new BatchLane());
             synchronized (lane) {
@@ -60,56 +65,121 @@ final class LoomWorldStoreBatchCommitter {
                     continue;
                 }
                 lane.pending.addLast(entry);
-                if (!lane.leaderActive) {
-                    lane.leaderActive = true;
-                    leader = true;
-                } else {
-                    lane.notifyAll();
-                }
+                // Wake a leader in its collection window, or waiters checking a released
+                // leadership slot. New entries still wait for their own future completion.
+                lane.notifyAll();
                 break;
             }
         }
+        boolean leader = false;
+        while (true) {
+            synchronized (lane) {
+                if (entry.result.isDone()) {
+                    break;
+                }
+                if (lane.retired) {
+                    // A leader completes drained waiters before retiring; await() reports the
+                    // completed result (or blocks only until the in-flight batch completes).
+                    break;
+                }
+                // Only the owner of the head entry may lead. This guarantees the leader's
+                // own entry is part of its single batch, so no waiter can be stranded after
+                // the leader returns to await() while its entry is still queued.
+                if (!lane.leaderActive && lane.pending.peekFirst() == entry) {
+                    lane.leaderActive = true;
+                    leader = true;
+                    break;
+                }
+                try {
+                    lane.wait();
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    if (lane.pending.remove(entry)) {
+                        entry.result.completeExceptionally(new IOException(
+                                "interrupted while waiting for WorldStore batch commit", exception));
+                        retireIfIdle(lane, key);
+                        // Removing a head entry promotes the next entry's owner. Wake all
+                        // waiters so the new head owner can take the leadership slot.
+                        lane.notifyAll();
+                    }
+                    break;
+                }
+            }
+        }
         if (leader) {
-            runLeader(lane, key, maxEntries, windowNanos);
+            runLeaderOnce(lane, key, maxEntries, windowNanos);
         }
         return await(entry);
     }
 
-    private static void runLeader(BatchLane lane, BatchKey key, int maxEntries, long windowNanos) {
+    /**
+     * Processes at most one batch, then either retires the lane or wakes another waiting caller
+     * to take over. This bounds how long one caller holds its stripe lock and Region read fence.
+     */
+    private static void runLeaderOnce(BatchLane lane, BatchKey key, int maxEntries, long windowNanos) {
+        List<PendingWrite> batch = null;
+        boolean completedNormally = false;
         try {
-            while (true) {
-                List<PendingWrite> batch;
-                synchronized (lane) {
-                    if (lane.pending.isEmpty()) {
-                        lane.leaderActive = false;
-                        lane.retired = true;
-                        LANES.remove(key, lane);
-                        lane.notifyAll();
-                        return;
-                    }
+            synchronized (lane) {
+                if (!lane.pending.isEmpty()) {
                     waitForWindow(lane, maxEntries, windowNanos);
+                    // Build the batch without mutating the queue first: an allocation/Error
+                    // during draining leaves every entry in lane.pending for the handler below.
                     batch = drain(lane.pending, maxEntries);
+                    for (int i = 0; i < batch.size(); i++) {
+                        lane.pending.removeFirst();
+                    }
                 }
+            }
+            if (batch != null && !batch.isEmpty()) {
                 executeBatch(key, batch);
             }
+            completedNormally = true;
         } catch (Throwable failure) {
-            List<PendingWrite> failed;
+            IOException error = new IOException("WorldStore batch committer failed", failure);
+            if (batch != null) {
+                completeAll(batch, error);
+            }
             synchronized (lane) {
-                failed = new ArrayList<>(lane.pending);
+                // Complete the remaining queue in place without allocating a copy; an Error
+                // (for example OOM during batch assembly) must not leave any waiter pending.
+                for (PendingWrite entry : lane.pending) {
+                    entry.result.completeExceptionally(error);
+                }
                 lane.pending.clear();
                 lane.leaderActive = false;
                 lane.retired = true;
                 LANES.remove(key, lane);
                 lane.notifyAll();
             }
-            IOException error = new IOException("WorldStore batch committer failed", failure);
-            for (PendingWrite entry : failed) {
-                entry.result.completeExceptionally(error);
-            }
             if (failure instanceof Error fatal) {
                 throw fatal;
             }
             throw new IllegalStateException("WorldStore batch committer failed", failure);
+        } finally {
+            if (completedNormally) {
+                relinquish(lane, key);
+            }
+        }
+    }
+
+    private static void relinquish(BatchLane lane, BatchKey key) {
+        synchronized (lane) {
+            lane.leaderActive = false;
+            if (lane.pending.isEmpty()) {
+                lane.retired = true;
+                LANES.remove(key, lane);
+            }
+            lane.notifyAll();
+        }
+    }
+
+    /** Caller must hold the lane monitor. */
+    private static void retireIfIdle(BatchLane lane, BatchKey key) {
+        if (lane.pending.isEmpty() && !lane.leaderActive) {
+            lane.retired = true;
+            LANES.remove(key, lane);
+            lane.notifyAll();
         }
     }
 
@@ -132,13 +202,16 @@ final class LoomWorldStoreBatchCommitter {
         }
     }
 
+    /** Reads a candidate prefix without changing the queue; the leader removes it only after success. */
     private static List<PendingWrite> drain(ArrayDeque<PendingWrite> pending, int maxEntries) {
         List<PendingWrite> batch = new ArrayList<>(Math.min(maxEntries, pending.size()));
         WorldStoreClient batchClient = null;
         Set<ChunkKey> seen = new HashSet<>();
         int payloadBytes = 0;
-        while (!pending.isEmpty() && batch.size() < maxEntries) {
-            PendingWrite candidate = pending.peekFirst();
+        for (PendingWrite candidate : pending) {
+            if (batch.size() >= maxEntries) {
+                break;
+            }
             if (batchClient == null) {
                 batchClient = candidate.client;
             }
@@ -151,7 +224,6 @@ final class LoomWorldStoreBatchCommitter {
             if (!batch.isEmpty() && payloadBytes + candidate.payload.length > MAX_BATCH_PAYLOAD_BYTES) {
                 break;
             }
-            pending.removeFirst();
             batch.add(candidate);
             payloadBytes += candidate.payload.length;
             if (payloadBytes >= MAX_BATCH_PAYLOAD_BYTES) {
@@ -162,17 +234,22 @@ final class LoomWorldStoreBatchCommitter {
     }
 
     private static void executeBatch(BatchKey key, List<PendingWrite> batch) {
-        PendingWrite first = batch.get(0);
-        List<WorldStoreClient.BatchWrite> writes = new ArrayList<>(batch.size());
-        int payloadBytes = 0;
-        for (PendingWrite entry : batch) {
-            writes.add(new WorldStoreClient.BatchWrite(entry.chunkX, entry.chunkZ, entry.type, entry.operationId,
-                    entry.previousSequence, entry.payload));
-            payloadBytes += entry.payload.length;
-        }
-        WorldStoreClient client = first.client;
-        int transportAttempts = 0;
         try {
+            if (batchAssemblyFailureForTesting != null) {
+                throw batchAssemblyFailureForTesting;
+            }
+            // Batch assembly (including BatchWrite payload copies) is inside this try so an
+            // Error/OOM here still completes every waiter of the already-drained batch.
+            PendingWrite first = batch.get(0);
+            List<WorldStoreClient.BatchWrite> writes = new ArrayList<>(batch.size());
+            int payloadBytes = 0;
+            for (PendingWrite entry : batch) {
+                writes.add(new WorldStoreClient.BatchWrite(entry.chunkX, entry.chunkZ, entry.type, entry.operationId,
+                        entry.previousSequence, entry.payload));
+                payloadBytes += entry.payload.length;
+            }
+            WorldStoreClient client = first.client;
+            int transportAttempts = 0;
             List<Long> sequences;
             while (true) {
                 try {
@@ -218,6 +295,15 @@ final class LoomWorldStoreBatchCommitter {
                 throw fatal;
             }
         }
+    }
+
+    /** Test-only fault injection for the batch assembly phase; production leaves this null. */
+    static void failBatchAssemblyForTesting(Error failure) {
+        batchAssemblyFailureForTesting = failure;
+    }
+
+    static void clearBatchAssemblyFailureForTesting() {
+        batchAssemblyFailureForTesting = null;
     }
 
     private static void completeAll(List<PendingWrite> batch, Throwable failure) {
@@ -286,7 +372,10 @@ final class LoomWorldStoreBatchCommitter {
             this.type = type;
             this.operationId = operationId;
             this.previousSequence = previousSequence;
-            this.payload = payload.clone();
+            // The online commit path owns this freshly encoded array and never mutates it after
+            // enqueueing. WorldStoreClient.BatchWrite takes its own copy before the RPC, so an
+            // additional clone here would only increase peak memory for 4 MiB payloads.
+            this.payload = payload;
         }
     }
 

@@ -128,7 +128,7 @@ public final class LoomWorldStoreOnline {
                         + " in config/paper-global.yml to at least 4 (and worker-threads for the host core count)"
                         + " to parallelize chunk save/shutdown writes", effective);
             }
-            if (config.worldStoreBatchCommitEnabled && effective < 2) {
+            if (shouldWarnBatchIoThreads(effective, config.worldStoreBatchCommitEnabled)) {
                 LOGGER.warn("Loom WorldStore batch commit is enabled but only {} Moonrise I/O thread is active;"
                         + " batching requires chunk-system.io-threads >= 2 (4+ recommended) to collect entries",
                         effective);
@@ -136,6 +136,11 @@ public final class LoomWorldStoreOnline {
         } catch (RuntimeException ignored) {
             // Global configuration is optional in focused tests; advice must never fail startup.
         }
+    }
+
+    /** Package-visible for focused configuration tests; the warning itself is logged at startup. */
+    static boolean shouldWarnBatchIoThreads(int effectiveIoThreads, boolean batchEnabled) {
+        return batchEnabled && effectiveIoThreads < 2;
     }
 
     private static Set<RegionPos> footprintCenters(Set<RegionPos> centers) {
@@ -150,7 +155,7 @@ public final class LoomWorldStoreOnline {
         return Set.copyOf(expanded);
     }
 
-    private static Set<RegionPos> validateConfig(ShreddedPaperConfiguration.Loom config) {
+    static Set<RegionPos> validateConfig(ShreddedPaperConfiguration.Loom config) {
         if (!config.worldStoreEnabled) {
             throw new IllegalStateException("online WorldStore is not enabled");
         }
@@ -181,15 +186,13 @@ public final class LoomWorldStoreOnline {
         if (config.rpcTimeoutMillis <= 0 || config.leaseDurationMillis <= 0) {
             throw new IllegalArgumentException("online WorldStore requires positive RPC and lease durations");
         }
-        if (config.worldStoreBatchCommitEnabled) {
-            if (config.worldStoreBatchMaxEntries < 1
-                    || config.worldStoreBatchMaxEntries > LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES) {
-                throw new IllegalArgumentException("loom.world-store-batch-max-entries must be 1.."
-                        + LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES);
-            }
-            if (config.worldStoreBatchMaxDelayMillis < 0 || config.worldStoreBatchMaxDelayMillis > 100) {
-                throw new IllegalArgumentException("loom.world-store-batch-max-delay-millis must be 0..100");
-            }
+        if (config.worldStoreBatchMaxEntries < 1
+                || config.worldStoreBatchMaxEntries > LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES) {
+            throw new IllegalArgumentException("loom.world-store-batch-max-entries must be 1.."
+                    + LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES);
+        }
+        if (config.worldStoreBatchMaxDelayMillis < 0 || config.worldStoreBatchMaxDelayMillis > 100) {
+            throw new IllegalArgumentException("loom.world-store-batch-max-delay-millis must be 0..100");
         }
         Set<RegionPos> centers = LoomWorldStoreAutoSave.parseRegions(config.ownedRegions, "loom.owned-regions");
         if (centers.isEmpty()) {

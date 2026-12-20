@@ -16,10 +16,17 @@ import org.junit.platform.suite.api.Suite;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -30,6 +37,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -357,6 +365,88 @@ final class LoomWorldStoreOnlineCommitTest {
         assertEquals(1, staticMap("UNCONFIRMED").size());
         assertTrue(staticMap("HEADS").isEmpty());
         assertTrue(staticMap("DIGESTS").isEmpty());
+    }
+
+    @Test
+    void batchKnownDigestWithUnconfirmedDoesNotShortCircuit() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenReturn(List.of(5L))
+                .thenReturn(List.of(7L));
+        staticSet("sharedClient", client);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-repeat")));
+        Object key = staticMap("HEADS").keySet().iterator().next();
+        staticMap("UNCONFIRMED").put(key, Boolean.TRUE);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-repeat")));
+
+        verify(client, times(2)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        verify(client, never()).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+        assertEquals(7L, staticMap("HEADS").get(key));
+    }
+
+    @Test
+    void batchDeadlineRetainsUnconfirmed() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("expired")));
+        staticSet("sharedClient", client);
+
+        assertThrows(IOException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-deadline")));
+
+        verify(client, times(1)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        assertEquals(1, staticMap("UNCONFIRMED").size());
+        assertTrue(staticMap("HEADS").isEmpty());
+        assertTrue(staticMap("DIGESTS").isEmpty());
+    }
+
+    @Test
+    void concurrentOnlineCallsUseCommitBatchAndUpdateEveryKey() throws Exception {
+        enableBatch(8, 100);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        AtomicInteger nextSequence = new AtomicInteger();
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList())).thenAnswer(invocation -> {
+            List<WorldStoreClient.BatchWrite> writes = invocation.getArgument(2);
+            List<Long> sequences = new ArrayList<>(writes.size());
+            for (int i = 0; i < writes.size(); i++) {
+                sequences.add((long) nextSequence.incrementAndGet());
+            }
+            return sequences;
+        });
+        staticSet("sharedClient", client);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Future<?> first = pool.submit(() -> {
+            start.await();
+            LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("online-concurrent-1"));
+            return null;
+        });
+        Future<?> second = pool.submit(() -> {
+            start.await();
+            LoomWorldStoreOnline.commitAtBoundary(WORLD, 9, -8, TYPE, 3L, payload("online-concurrent-2"));
+            return null;
+        });
+        start.countDown();
+        try {
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        verify(client, never()).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        verify(client, atLeastOnce()).commitBatch(any(RegionId.class), eq(3L), anyList());
+        assertEquals(2, staticMap("HEADS").size());
+        assertEquals(2, staticMap("DIGESTS").size());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
     }
 
     private static void resetBatchConfig() {
