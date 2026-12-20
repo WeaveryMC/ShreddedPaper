@@ -895,6 +895,7 @@ def server_properties(server_port, level_type):
         'server-ip=0.0.0.0',
         f'server-port={server_port}',
         'online-mode=false',
+        'connection-throttle=-1',
         'white-list=false',
         'enforce-secure-profile=false',
         'gamemode=creative',
