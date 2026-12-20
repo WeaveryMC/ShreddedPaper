@@ -11,6 +11,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.PlayerDataStorage;
 import org.slf4j.Logger;
+import org.spigotmc.SpigotConfig;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -28,6 +29,7 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,6 +38,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Replicates complete player-data snapshots for reconnect after a node failure. */
 public final class LoomPlayerDataReplication implements AutoCloseable {
@@ -47,6 +51,8 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
     private final PlayerSessionClient client;
     private final ExecutorService publishExecutor;
     private final ExecutorService restoreExecutor;
+    private final ConcurrentHashMap<UUID, ReentrantLock> playerLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, AtomicLong> playerGenerations = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
     private LoomPlayerDataReplication(String nodeId, PlayerSessionClient client,
@@ -116,6 +122,15 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         final UUID playerId = player.getUUID();
         final MinecraftServer server = player.level().getServer();
         final Path playerDataFile = playerDataFile(server, playerId);
+        if (SpigotConfig.disablePlayerDataSaving) {
+            LOGGER.warn("LOOM_PLAYER_DATA_CAPTURE_SKIPPED player={} reason=disable-player-data-saving", playerId);
+            return;
+        }
+        if (SpigotConfig.disableStatSaving || SpigotConfig.disableAdvancementSaving) {
+            LOGGER.warn("LOOM_PLAYER_DATA_CAPTURE_SKIPPED player={} reason=disable-stat-or-advancement-saving", playerId);
+            return;
+        }
+        final long generation = runtime.playerGeneration(playerId).get();
         final LoomPlayerSnapshot snapshot;
         final byte[] encoded;
         final String checksum;
@@ -130,7 +145,14 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
             return;
         }
         runtime.submitPublish(() -> {
+            ReentrantLock lock = runtime.playerLock(playerId);
+            lock.lock();
             try {
+                if (runtime.playerGeneration(playerId).get() != generation) {
+                    LOGGER.info("LOOM_PLAYER_DATA_PUBLISH_SKIPPED player={} reason=stale_capture generation={}",
+                            playerId, generation);
+                    return;
+                }
                 PlayerDataView published = runtime.client.putPlayerData(playerId, encoded, checksum);
                 try {
                     writeMarker(playerDataFile, playerId, published.version(), published.snapshotChecksum(),
@@ -143,6 +165,8 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                         playerId, published.version(), published.sourceNodeId(), encoded.length, checksum);
             } catch (RuntimeException failure) {
                 LOGGER.error("LOOM_PLAYER_DATA_PUBLISH_FAILED player={} error={}", playerId, failure.toString(), failure);
+            } finally {
+                lock.unlock();
             }
         });
     }
@@ -182,52 +206,59 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
             return CompletableFuture.failedFuture(new IllegalStateException("Loom player-data replication is closed"));
         }
         return runtime.submitRestore(() -> {
-            final PlayerDataView remote;
+            ReentrantLock lock = runtime.playerLock(playerId);
+            lock.lock();
             try {
-                remote = runtime.client.getPlayerData(playerId);
-            } catch (StatusRuntimeException failure) {
-                if (failure.getStatus().getCode() == Status.Code.NOT_FOUND) {
-                    LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=no_remote_snapshot", playerId);
+                final PlayerDataView remote;
+                try {
+                    remote = runtime.client.getPlayerData(playerId);
+                } catch (StatusRuntimeException failure) {
+                    if (failure.getStatus().getCode() == Status.Code.NOT_FOUND) {
+                        LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=no_remote_snapshot", playerId);
+                        return;
+                    }
+                    throw failure;
+                }
+                final Path dataFile = playerDataFile(server, playerId);
+                final Path statsFile = statsFile(server, playerId);
+                final Path advancementsFile = advancementsFile(server, playerId);
+                final AppliedVersion applied = readAppliedVersion(dataFile, playerId);
+                if (applied != null && applied.version() >= remote.version() && Files.isRegularFile(dataFile)) {
+                    LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=applied_version appliedVersion={} remoteVersion={}",
+                            playerId, applied.version(), remote.version());
                     return;
                 }
-                throw failure;
-            }
-            final Path dataFile = playerDataFile(server, playerId);
-            final Path statsFile = statsFile(server, playerId);
-            final Path advancementsFile = advancementsFile(server, playerId);
-            final AppliedVersion applied = readAppliedVersion(dataFile, playerId);
-            if (applied != null && applied.version() >= remote.version() && Files.isRegularFile(dataFile)) {
-                LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=applied_version appliedVersion={} remoteVersion={}",
-                        playerId, applied.version(), remote.version());
-                return;
-            }
-            if (remote.sourceNodeId().equals(runtime.nodeId) && Files.isRegularFile(dataFile)) {
-                LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=local_source version={}",
-                        playerId, remote.version());
-                return;
-            }
-            final LocalBackup backup;
-            try {
-                backup = backupLocalFiles(dataFile, statsFile, advancementsFile, playerId, remote.version());
-            } catch (IOException failure) {
-                throw new IllegalStateException("failed to back up local player data before restore", failure);
-            }
-            try {
-                LoomPlayerSnapshot snapshot = LoomPlayerSnapshot.decode(remote.snapshot(), playerId);
-                snapshot.restore(dataFile, statsFile, advancementsFile);
-                writeMarker(dataFile, playerId, remote.version(), remote.snapshotChecksum(), remote.sourceNodeId());
-            } catch (IOException | RuntimeException failure) {
-                try {
-                    restoreLocalBackup(backup, dataFile, statsFile, advancementsFile);
-                } catch (IOException rollbackFailure) {
-                    failure.addSuppressed(rollbackFailure);
-                    LOGGER.error("LOOM_PLAYER_DATA_RESTORE_ROLLBACK_FAILED player={} backup={} error={}",
-                            playerId, backup.directory(), rollbackFailure.toString(), rollbackFailure);
+                if (remote.sourceNodeId().equals(runtime.nodeId) && Files.isRegularFile(dataFile)) {
+                    LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=local_source version={}",
+                            playerId, remote.version());
+                    return;
                 }
-                throw new IllegalStateException("failed to restore replicated player data", failure);
+                final LocalBackup backup;
+                try {
+                    backup = backupLocalFiles(dataFile, statsFile, advancementsFile, playerId, remote.version());
+                } catch (IOException failure) {
+                    throw new IllegalStateException("failed to back up local player data before restore", failure);
+                }
+                try {
+                    LoomPlayerSnapshot snapshot = LoomPlayerSnapshot.decode(remote.snapshot(), playerId);
+                    snapshot.restore(dataFile, statsFile, advancementsFile);
+                    writeMarker(dataFile, playerId, remote.version(), remote.snapshotChecksum(), remote.sourceNodeId());
+                } catch (IOException | RuntimeException failure) {
+                    try {
+                        restoreLocalBackup(backup, dataFile, statsFile, advancementsFile);
+                    } catch (IOException rollbackFailure) {
+                        failure.addSuppressed(rollbackFailure);
+                        LOGGER.error("LOOM_PLAYER_DATA_RESTORE_ROLLBACK_FAILED player={} backup={} error={}",
+                                playerId, backup.directory(), rollbackFailure.toString(), rollbackFailure);
+                    }
+                    throw new IllegalStateException("failed to restore replicated player data", failure);
+                }
+                runtime.playerGeneration(playerId).incrementAndGet();
+                LOGGER.info("LOOM_PLAYER_DATA_RESTORED player={} version={} source={} size={} checksum={}",
+                        playerId, remote.version(), remote.sourceNodeId(), remote.snapshotSize(), remote.snapshotChecksum());
+            } finally {
+                lock.unlock();
             }
-            LOGGER.info("LOOM_PLAYER_DATA_RESTORED player={} version={} source={} size={} checksum={}",
-                    playerId, remote.version(), remote.sourceNodeId(), remote.snapshotSize(), remote.snapshotChecksum());
         });
     }
 
@@ -237,6 +268,14 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
 
     private CompletableFuture<Void> submitRestore(Runnable task) {
         return submit(restoreExecutor, task);
+    }
+
+    private ReentrantLock playerLock(UUID playerId) {
+        return playerLocks.computeIfAbsent(playerId, ignored -> new ReentrantLock());
+    }
+
+    private AtomicLong playerGeneration(UUID playerId) {
+        return playerGenerations.computeIfAbsent(playerId, ignored -> new AtomicLong());
     }
 
     private CompletableFuture<Void> submit(ExecutorService target, Runnable task) {
