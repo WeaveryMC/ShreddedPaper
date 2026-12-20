@@ -12,6 +12,7 @@ import mc.weavery.loom.region.PlayerDataView;
 import mc.weavery.loom.region.PlayerSessionClient;
 import mc.weavery.loom.region.PlayerSessionView;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.PlayerDataStorage;
@@ -379,6 +380,93 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         }
     }
 
+    /** Maps a decoded snapshot onto the target node's world identity and dimension. */
+    interface SnapshotMapper {
+        LoomPlayerSnapshot map(LoomPlayerSnapshot source) throws IOException;
+        SnapshotMapper IDENTITY = source -> source;
+    }
+
+    static final class WorldRemapException extends IOException {
+        WorldRemapException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    static SnapshotMapper targetWorldMapper(MinecraftServer server) {
+        Objects.requireNonNull(server, "server");
+        return source -> mapSnapshotForTarget(server, source);
+    }
+
+    /**
+     * Maps a restored snapshot from its source world UUID/dimension to the target node's matching
+     * dimension level. The player's saved position, rotation, stats, advancements and inventory are
+     * preserved; a source dimension without a target level is rejected instead of falling back to
+     * the overworld. Cross-world entity references use the same fail-closed policy as migration.
+     */
+    static LoomPlayerSnapshot mapSnapshotForTarget(MinecraftServer server, LoomPlayerSnapshot source)
+            throws IOException {
+        LoomPlayerDestination.SourceWorld sourceWorld = LoomPlayerDestination.sourceWorld(source);
+        ServerLevel targetLevel = findTargetLevel(server, sourceWorld.dimensionId());
+        if (targetLevel == null) {
+            LOGGER.error("LOOM_PLAYER_DATA_WORLD_REMAP_UNSUPPORTED player={} sourceDimension={} reason=no_target_level",
+                    source.playerId(), sourceWorld.dimensionId());
+            throw new IOException("no target level exists for player dimension " + sourceWorld.dimensionId()
+                    + "; refusing to restore into the wrong world");
+        }
+        final var targetWorld = targetLevel.getWorld();
+        if (targetWorld == null || targetLevel.dimension() == null) {
+            LOGGER.error("LOOM_PLAYER_DATA_WORLD_REMAP_UNSUPPORTED player={} sourceDimension={} reason=target_world_unavailable",
+                    source.playerId(), sourceWorld.dimensionId());
+            throw new IOException("target level has no Bukkit world identity for player " + source.playerId());
+        }
+        final UUID targetWorldId = targetWorld.getUID();
+        final String targetWorldName = targetWorld.getName();
+        final String targetDimension = targetLevel.dimension().identifier().toString();
+        if (sourceWorld.worldId().equals(targetWorldId)
+                && sourceWorld.dimensionId().equals(targetDimension)) {
+            return source;
+        }
+        LOGGER.info("LOOM_PLAYER_DATA_WORLD_REMAP player={} sourceWorld={} sourceDimension={} targetWorld={} targetDimension={}",
+                source.playerId(), sourceWorld.worldId(), sourceWorld.dimensionId(), targetWorldId, targetDimension);
+        return LoomPlayerDestination.applyPreservingPose(source, targetWorldId, targetWorldName, targetDimension);
+    }
+
+    private static ServerLevel findTargetLevel(MinecraftServer server, String dimensionId) {
+        if (server == null || dimensionId == null || dimensionId.isEmpty()) {
+            return null;
+        }
+        Iterable<ServerLevel> levels = server.getAllLevels();
+        if (levels == null) {
+            return null;
+        }
+        for (ServerLevel level : levels) {
+            if (level != null && level.dimension() != null
+                    && dimensionId.equals(level.dimension().identifier().toString())) {
+                return level;
+            }
+        }
+        return null;
+    }
+
+    private static LoomPlayerSnapshot remapSnapshot(SnapshotMapper mapper, LoomPlayerSnapshot source,
+                                                    UUID playerId) throws IOException {
+        if (mapper == null) {
+            return source;
+        }
+        try {
+            LoomPlayerSnapshot mapped = mapper.map(source);
+            if (mapped == null) {
+                throw new IOException("world remap returned no snapshot");
+            }
+            return mapped;
+        } catch (IOException | RuntimeException failure) {
+            LOGGER.error("LOOM_PLAYER_DATA_WORLD_REMAP_FAILED player={} error={}",
+                    playerId, failure.toString(), failure);
+            throw new WorldRemapException("failed to remap player snapshot to the target world: "
+                    + failure.getMessage(), failure);
+        }
+    }
+
     /** Restores a newer snapshot before the login reads player files. */
     static CompletableFuture<Void> restoreForLogin(MinecraftServer server, UUID playerId) {
         LoomPlayerDataReplication runtime = instance;
@@ -404,6 +492,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 final Path dataFile = playerDataFile(server, playerId);
                 final Path statsFile = statsFile(server, playerId);
                 final Path advancementsFile = advancementsFile(server, playerId);
+                final SnapshotMapper mapper = targetWorldMapper(server);
                 final PlayerDataView remote;
                 try {
                     remote = runtime.client.getPlayerData(playerId, sessionEpoch);
@@ -427,7 +516,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                     try {
                         outcome = handleInvalidRemoteSnapshot(runtime.client, runtime.nodeId, playerId, sessionEpoch,
                                 dataFile, statsFile, advancementsFile, runtime.restoreFallbackEnabled,
-                                runtime.backupRetention, failure);
+                                runtime.backupRetention, failure, mapper);
                     } catch (IOException | RuntimeException fallbackFailure) {
                         LOGGER.error("LOOM_PLAYER_DATA_RESTORE_FAILED player={} sessionEpoch={} error={}",
                                 playerId, sessionEpoch, fallbackFailure.toString(), fallbackFailure);
@@ -519,7 +608,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 try {
                     outcome = restoreRemoteSnapshot(playerId, runtime.client, runtime.nodeId, dataFile, statsFile,
                             advancementsFile, remote, marker, sessionEpoch, runtime.restoreFallbackEnabled,
-                            runtime.backupRetention);
+                            runtime.backupRetention, mapper);
                 } catch (IOException | RuntimeException failure) {
                     LOGGER.error("LOOM_PLAYER_DATA_RESTORE_FAILED player={} sessionEpoch={} version={} source={} error={}",
                             playerId, sessionEpoch, remote.version(), remote.sourceNodeId(), failure.toString(), failure);
@@ -553,6 +642,16 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                                                       long sessionEpoch, Path dataFile, Path statsFile,
                                                       Path advancementsFile, boolean fallbackEnabled,
                                                       int backupRetention, RuntimeException failure)
+            throws IOException {
+        return handleInvalidRemoteSnapshot(client, nodeId, playerId, sessionEpoch, dataFile, statsFile,
+                advancementsFile, fallbackEnabled, backupRetention, failure, SnapshotMapper.IDENTITY);
+    }
+
+    static RestoreOutcome handleInvalidRemoteSnapshot(PlayerSessionClient client, String nodeId, UUID playerId,
+                                                      long sessionEpoch, Path dataFile, Path statsFile,
+                                                      Path advancementsFile, boolean fallbackEnabled,
+                                                      int backupRetention, RuntimeException failure,
+                                                      SnapshotMapper mapper)
             throws IOException {
         LOGGER.error("LOOM_PLAYER_DATA_REMOTE_SNAPSHOT_INVALID player={} sessionEpoch={} error={}",
                 playerId, sessionEpoch, failure.toString(), failure);
@@ -602,7 +701,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                     sessionEpoch, backupRetention);
         }
         return restoreFallback(playerId, client, nodeId, dataFile, statsFile, advancementsFile, metadata,
-                localMarker, sessionEpoch, true, backupRetention, null, failure);
+                localMarker, sessionEpoch, true, backupRetention, null, failure, mapper);
     }
 
     /**
@@ -894,13 +993,15 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
             return new MarkerCheck(MarkerState.INVALID, null, "version_invalid");
         }
         final String checksum = properties.getProperty("checksum", "");
+        final String localChecksum = properties.getProperty("localChecksum", checksum);
         final String sourceNodeId = properties.getProperty("sourceNodeId", "");
         final Boolean pendingValue = parseOptionalBoolean(properties.getProperty("pending"));
         final boolean pending = pendingValue != null && pendingValue;
         if (version < 0 || (version == 0 && !pending)
-                || !MARKER_CHECKSUM_PATTERN.matcher(checksum).matches() || sourceNodeId.isEmpty()) {
-            LOGGER.warn("LOOM_PLAYER_DATA_MARKER_INVALID player={} reason=fields_invalid version={} checksum={} source={} pending={}",
-                    playerId, version, checksum, sourceNodeId, pending);
+                || !MARKER_CHECKSUM_PATTERN.matcher(checksum).matches()
+                || !MARKER_CHECKSUM_PATTERN.matcher(localChecksum).matches() || sourceNodeId.isEmpty()) {
+            LOGGER.warn("LOOM_PLAYER_DATA_MARKER_INVALID player={} reason=fields_invalid version={} checksum={} localChecksum={} source={} pending={}",
+                    playerId, version, checksum, localChecksum, sourceNodeId, pending);
             return new MarkerCheck(MarkerState.INVALID, null, "fields_invalid");
         }
         final AppliedVersion parsed = new AppliedVersion(version, checksum, sourceNodeId, pending);
@@ -931,14 +1032,14 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
             actualChecksum = sha256Hex(local.encode());
         } catch (IOException | RuntimeException failure) {
             LOGGER.warn("LOOM_PLAYER_DATA_MARKER_MISMATCH player={} reason=local_files_unreadable expectedVersion={} expectedChecksum={} expectedSource={} dataPresent={} statsPresent={} advancementsPresent={} error={}",
-                    playerId, version, checksum, sourceNodeId, true,
+                    playerId, version, localChecksum, sourceNodeId, true,
                     Files.isRegularFile(statsFile, LinkOption.NOFOLLOW_LINKS),
                     Files.isRegularFile(advancementsFile, LinkOption.NOFOLLOW_LINKS), failure.toString(), failure);
             return new MarkerCheck(MarkerState.INVALID, parsed, "local_files_unreadable");
         }
-        if (!checksum.equals(actualChecksum)) {
+        if (!localChecksum.equals(actualChecksum)) {
             LOGGER.warn("LOOM_PLAYER_DATA_MARKER_MISMATCH player={} reason=checksum_mismatch expectedVersion={} expectedChecksum={} expectedSource={} actualChecksum={} dataPresent={} statsPresent={} advancementsPresent={}",
-                    playerId, version, checksum, sourceNodeId, actualChecksum,
+                    playerId, version, localChecksum, sourceNodeId, actualChecksum,
                     Files.isRegularFile(playerDataFile, LinkOption.NOFOLLOW_LINKS),
                     Files.isRegularFile(statsFile, LinkOption.NOFOLLOW_LINKS),
                     Files.isRegularFile(advancementsFile, LinkOption.NOFOLLOW_LINKS));
@@ -970,14 +1071,14 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         if (marker.state() == MarkerState.VALID) {
             AppliedVersion applied = marker.applied();
             if (applied.pending()) {
-                if (remote.version() < applied.version()) {
+                if (remote.version() <= applied.version()) {
                     return RestoreDecision.SKIP_PENDING_LOCAL_AHEAD;
                 }
                 if (applied.checksum().equals(remote.snapshotChecksum())) {
                     return RestoreDecision.UPDATE_MARKER_AND_SKIP;
                 }
-                // A pending capture based on the same (or a missing/zero) authority version cannot
-                // prove it is newer than remote content published by another owner; fail closed.
+                // A remote record newer than the pending capture's real base version with different
+                // content cannot be proven older than the local pending save; fail closed.
                 return RestoreDecision.LOCAL_PENDING_CONFLICT;
             }
             if (applied.version() > remote.version()) {
@@ -1026,10 +1127,25 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
     static void writeMarker(Path playerDataFile, UUID playerId, long version, String checksum,
                             String sourceNodeId, boolean statsPresent, boolean advancementsPresent,
                             boolean pending) throws IOException {
+        writeMarker(playerDataFile, playerId, version, checksum, sourceNodeId, statsPresent, advancementsPresent,
+                pending, null);
+    }
+
+    /**
+     * Writes the marker with separate authority and local checksums. The authority checksum is used
+     * for authority-version decisions; the local checksum validates the actual restored files when
+     * a world-identity remap changed the player-data bytes.
+     */
+    static void writeMarker(Path playerDataFile, UUID playerId, long version, String checksum,
+                            String sourceNodeId, boolean statsPresent, boolean advancementsPresent,
+                            boolean pending, String localChecksum) throws IOException {
         Path marker = markerPath(playerDataFile, playerId);
         Properties properties = new Properties();
         properties.setProperty("version", Long.toString(version));
         properties.setProperty("checksum", checksum);
+        if (localChecksum != null && !localChecksum.equals(checksum)) {
+            properties.setProperty("localChecksum", localChecksum);
+        }
         properties.setProperty("sourceNodeId", sourceNodeId);
         properties.setProperty("statsPresent", Boolean.toString(statsPresent));
         properties.setProperty("advancementsPresent", Boolean.toString(advancementsPresent));
@@ -1155,10 +1271,19 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                                                 Path dataFile, Path statsFile, Path advancementsFile,
                                                 PlayerDataView remote, MarkerCheck localMarker, long sessionEpoch,
                                                 boolean fallbackEnabled, int backupRetention) throws IOException {
+        return restoreRemoteSnapshot(playerId, client, nodeId, dataFile, statsFile, advancementsFile, remote,
+                localMarker, sessionEpoch, fallbackEnabled, backupRetention, SnapshotMapper.IDENTITY);
+    }
+
+    static RestoreOutcome restoreRemoteSnapshot(UUID playerId, PlayerSessionClient client, String nodeId,
+                                                Path dataFile, Path statsFile, Path advancementsFile,
+                                                PlayerDataView remote, MarkerCheck localMarker, long sessionEpoch,
+                                                boolean fallbackEnabled, int backupRetention,
+                                                SnapshotMapper mapper) throws IOException {
         final int retention = sanitizeBackupRetention(backupRetention);
-        final LoomPlayerSnapshot snapshot;
+        final LoomPlayerSnapshot decoded;
         try {
-            snapshot = LoomPlayerSnapshot.decode(remote.snapshot(), playerId);
+            decoded = LoomPlayerSnapshot.decode(remote.snapshot(), playerId);
         } catch (IOException | RuntimeException decodeFailure) {
             if (isSnapshotFormatIncompatible(decodeFailure)) {
                 LOGGER.error("LOOM_PLAYER_DATA_SNAPSHOT_INCOMPATIBLE player={} version={} source={} error={}",
@@ -1172,7 +1297,16 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                     playerId, remote.version(), remote.sourceNodeId(), decodeFailure.toString(), decodeFailure);
             quarantineSnapshot(dataFile, playerId, remote, "decode_failed", retention);
             return restoreFallback(playerId, client, nodeId, dataFile, statsFile, advancementsFile, remote,
-                    localMarker, sessionEpoch, fallbackEnabled, retention, null, decodeFailure);
+                    localMarker, sessionEpoch, fallbackEnabled, retention, null, decodeFailure, mapper);
+        }
+        final LoomPlayerSnapshot snapshot = remapSnapshot(mapper, decoded, playerId);
+        final String localChecksum;
+        try {
+            localChecksum = sha256Hex(snapshot.encode());
+        } catch (IOException | RuntimeException encodeFailure) {
+            LOGGER.error("LOOM_PLAYER_DATA_WORLD_REMAP_FAILED player={} reason=encode_failed error={}",
+                    playerId, encodeFailure.toString(), encodeFailure);
+            throw new IOException("failed to encode the mapped player snapshot for its marker", encodeFailure);
         }
         final LocalBackup backup;
         try {
@@ -1201,11 +1335,11 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 throw new IOException("failed to restore replicated player data after rollback failure", restoreFailure);
             }
             return restoreFallback(playerId, client, nodeId, dataFile, statsFile, advancementsFile, remote,
-                    localMarker, sessionEpoch, fallbackEnabled, retention, backup, restoreFailure);
+                    localMarker, sessionEpoch, fallbackEnabled, retention, backup, restoreFailure, mapper);
         }
         try {
             writeMarker(dataFile, playerId, remote.version(), remote.snapshotChecksum(), remote.sourceNodeId(),
-                    snapshot.stats() != null, snapshot.advancements() != null, false);
+                    snapshot.stats() != null, snapshot.advancements() != null, false, localChecksum);
         } catch (IOException markerFailure) {
             LOGGER.warn("LOOM_PLAYER_DATA_MARKER_WRITE_FAILED player={} version={} error={}", playerId,
                     remote.version(), markerFailure.toString(), markerFailure);
@@ -1221,7 +1355,8 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                                                   Path dataFile, Path statsFile, Path advancementsFile,
                                                   PlayerDataView remote, MarkerCheck localMarker, long sessionEpoch,
                                                   boolean fallbackEnabled, int retention,
-                                                  LocalBackup existingBackup, Throwable primaryFailure)
+                                                  LocalBackup existingBackup, Throwable primaryFailure,
+                                                  SnapshotMapper mapper)
             throws IOException {
         if (!fallbackEnabled) {
             if (primaryFailure instanceof IOException ioFailure) {
@@ -1281,12 +1416,14 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 if (backup != null) {
                     try {
                         requireCurrentOwnership(client, nodeId, playerId, sessionEpoch);
-                        LoomPlayerSnapshot previousSnapshot = LoomPlayerSnapshot.decode(previous.snapshot(), playerId);
+                        LoomPlayerSnapshot decodedPrevious = LoomPlayerSnapshot.decode(previous.snapshot(), playerId);
+                        LoomPlayerSnapshot previousSnapshot = remapSnapshot(mapper, decodedPrevious, playerId);
+                        final String previousLocalChecksum = sha256Hex(previousSnapshot.encode());
                         previousSnapshot.restore(dataFile, statsFile, advancementsFile);
                         try {
                             writeMarker(dataFile, playerId, previous.version(), previous.snapshotChecksum(),
                                     previous.sourceNodeId(), previousSnapshot.stats() != null,
-                                    previousSnapshot.advancements() != null, false);
+                                    previousSnapshot.advancements() != null, false, previousLocalChecksum);
                         } catch (IOException markerFailure) {
                             LOGGER.warn("LOOM_PLAYER_DATA_MARKER_WRITE_FAILED player={} version={} error={}",
                                     playerId, previous.version(), markerFailure.toString(), markerFailure);
@@ -1306,6 +1443,12 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                                 previousRestoreFailure)) {
                             throw new IOException("failed to roll back local player data after previous-version restore failure",
                                     previousRestoreFailure);
+                        }
+                        if (previousRestoreFailure instanceof WorldRemapException worldRemapFailure) {
+                            LOGGER.error("LOOM_PLAYER_DATA_RESTORE_PREVIOUS_WORLD_REMAP_FAILED player={} version={} error={}",
+                                    playerId, previous.version(), previousRestoreFailure.toString(),
+                                    previousRestoreFailure);
+                            throw worldRemapFailure;
                         }
                         if (isSnapshotFormatIncompatible(previousRestoreFailure)) {
                             LOGGER.error("LOOM_PLAYER_DATA_RESTORE_PREVIOUS_INCOMPATIBLE player={} version={} error={}",

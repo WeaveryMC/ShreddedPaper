@@ -7,10 +7,22 @@ import mc.weavery.loom.region.PlayerDataRecordView;
 import mc.weavery.loom.region.PlayerDataView;
 import mc.weavery.loom.region.PlayerSessionClient;
 import mc.weavery.loom.region.PlayerSessionView;
+import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.players.PlayerList;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.storage.PlayerDataStorage;
+import net.minecraft.world.phys.Vec2;
+import net.minecraft.world.phys.Vec3;
+import org.bukkit.craftbukkit.CraftWorld;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -19,6 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.platform.suite.api.SelectClasses;
 import org.junit.platform.suite.api.Suite;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -58,6 +71,10 @@ final class LoomPlayerDataRestoreSafetyTest {
     private static final String NODE_B = "node-b";
     private static final String REGION_WORLD = "minecraft:overworld";
     private static final long SESSION_EPOCH = 7L;
+    private static final UUID SOURCE_WORLD_ID = UUID.fromString("11111111-2222-3333-4444-555555555555");
+    private static final UUID TARGET_WORLD_ID = UUID.fromString("99999999-8888-7777-6666-555555555555");
+    private static final UUID TARGET_NETHER_WORLD_ID = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    private static final UUID TARGET_END_WORLD_ID = UUID.fromString("12121212-3434-5656-7878-909090909090");
 
     @TempDir
     Path root;
@@ -539,7 +556,7 @@ final class LoomPlayerDataRestoreSafetyTest {
         assertTrue(marker.applied().pending());
 
         byte[] oldEncoded = LoomPlayerSnapshot.of(PLAYER, data("old-data"), data("old-stats"), null).encode();
-        PlayerDataView remote = view(4L, NODE_A, LoomPlayerDataReplication.sha256Hex(oldEncoded), oldEncoded);
+        PlayerDataView remote = view(5L, NODE_A, LoomPlayerDataReplication.sha256Hex(oldEncoded), oldEncoded);
         assertEquals(LoomPlayerDataReplication.RestoreDecision.SKIP_PENDING_LOCAL_AHEAD,
                 LoomPlayerDataReplication.decideRestore(marker, remote));
         assertArrayEquals(newData, Files.readAllBytes(dataFile));
@@ -785,7 +802,7 @@ final class LoomPlayerDataRestoreSafetyTest {
         String localChecksum = snapshotChecksum(newData, null, null);
         LoomPlayerDataReplication.writeMarker(dataFile, PLAYER, 5L, localChecksum, NODE_A, false, false, true);
         byte[] oldEncoded = LoomPlayerSnapshot.of(PLAYER, data("old-data"), null, null).encode();
-        PlayerDataView remote = view(4L, NODE_A, LoomPlayerDataReplication.sha256Hex(oldEncoded), oldEncoded);
+        PlayerDataView remote = view(5L, NODE_A, LoomPlayerDataReplication.sha256Hex(oldEncoded), oldEncoded);
         PlayerSessionClient client = mock(PlayerSessionClient.class);
         when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
         when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
@@ -801,31 +818,36 @@ final class LoomPlayerDataRestoreSafetyTest {
 
     @Test
     void restoreForLoginRestoresGoodRemoteAndWritesMarker() throws Exception {
-        byte[] oldData = data("old-data");
-        writeLocal(oldData, null, null);
-        byte[] newData = data("new-data");
-        byte[] newStats = data("new-stats");
-        byte[] newAdvancements = data("new-adv");
-        byte[] encoded = LoomPlayerSnapshot.of(PLAYER, newData, newStats, newAdvancements).encode();
-        PlayerDataView remote = view(2L, NODE_A, LoomPlayerDataReplication.sha256Hex(encoded), encoded);
+        writeLocal(data("old-data"), null, null);
+        Vec3 pos = new Vec3(1600.5, 70.0, 1600.5);
+        Vec2 rotation = new Vec2(12.0F, 34.0F);
+        LoomPlayerSnapshot source = sourceSnapshot("minecraft:overworld", SOURCE_WORLD_ID,
+                "source-world", pos, rotation);
+        PlayerDataView remote = viewOfSnapshot(2L, NODE_A, source);
         PlayerSessionClient client = mock(PlayerSessionClient.class);
         when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
         when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        ServerLevel target = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
         installRuntime(client, false);
         try {
-            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(fileServer(), PLAYER);
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(fileServer(target), PLAYER);
             future.get(5, TimeUnit.SECONDS);
         } finally {
             LoomPlayerDataReplication.closeRuntime();
         }
-        assertArrayEquals(newData, Files.readAllBytes(dataFile));
-        assertArrayEquals(newStats, Files.readAllBytes(statsFile));
-        assertArrayEquals(newAdvancements, Files.readAllBytes(advancementsFile));
+        assertMappedPlayer("minecraft:overworld", TARGET_WORLD_ID, "world", pos, rotation);
         LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
                 dataFile, statsFile, advancementsFile, PLAYER);
         assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
         assertEquals(2L, marker.applied().version());
+        assertEquals(remote.snapshotChecksum(), marker.applied().checksum());
         assertFalse(marker.applied().pending());
+        Properties properties = new Properties();
+        try (var reader = Files.newBufferedReader(LoomPlayerDataReplication.markerPath(dataFile, PLAYER), StandardCharsets.UTF_8)) {
+            properties.load(reader);
+        }
+        assertNotNull(properties.getProperty("localChecksum"));
+        assertFalse(remote.snapshotChecksum().equals(properties.getProperty("localChecksum")));
     }
 
     @Test
@@ -1052,6 +1074,320 @@ final class LoomPlayerDataRestoreSafetyTest {
         assertFalse(Files.exists(LoomPlayerDataReplication.backupDirectory(dataFile)));
     }
 
+    private static ServerLevel testLevel(String dimensionId, UUID worldId, String worldName) {
+        ServerLevel level = mock(ServerLevel.class);
+        ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, Identifier.parse(dimensionId));
+        when(level.dimension()).thenReturn(key);
+        CraftWorld world = mock(CraftWorld.class);
+        when(world.getUID()).thenReturn(worldId);
+        when(world.getName()).thenReturn(worldName);
+        when(level.getWorld()).thenReturn(world);
+        return level;
+    }
+
+    private static CompoundTag sourcePlayerNbt(String dimension, UUID worldId, String worldName,
+                                                Vec3 pos, Vec2 rotation) {
+        CompoundTag root = new CompoundTag();
+        root.putInt("DataVersion", 4700);
+        root.store("UUID", UUIDUtil.CODEC, PLAYER);
+        root.store("Pos", Vec3.CODEC, pos);
+        root.store("Rotation", Vec2.CODEC, rotation);
+        root.putString("Dimension", dimension);
+        root.putString("world", worldName);
+        root.putLong("WorldUUIDMost", worldId.getMostSignificantBits());
+        root.putLong("WorldUUIDLeast", worldId.getLeastSignificantBits());
+        root.putFloat("Health", 17.5F);
+        root.putInt("XpLevel", 42);
+        ListTag inventory = new ListTag();
+        CompoundTag pickaxe = new CompoundTag();
+        pickaxe.putByte("Slot", (byte) 0);
+        pickaxe.putString("id", "minecraft:diamond_pickaxe");
+        pickaxe.putInt("count", 1);
+        inventory.add(pickaxe);
+        root.put("Inventory", inventory);
+        root.put("EnderItems", new ListTag());
+        CompoundTag respawn = new CompoundTag();
+        respawn.putString("dimension", dimension);
+        respawn.putIntArray("pos", new int[] { 10, 64, 10 });
+        respawn.putFloat("yaw", 0.0F);
+        respawn.putFloat("pitch", 0.0F);
+        respawn.putBoolean("forced", false);
+        root.put("respawn", respawn);
+        return root;
+    }
+
+    private static byte[] encodePlayerNbt(CompoundTag root) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        NbtIo.writeCompressed(root, output);
+        return output.toByteArray();
+    }
+
+    private static LoomPlayerSnapshot sourceSnapshot(String dimension, UUID worldId, String worldName,
+                                                    Vec3 pos, Vec2 rotation) throws IOException {
+        return LoomPlayerSnapshot.of(PLAYER, encodePlayerNbt(sourcePlayerNbt(dimension, worldId, worldName, pos, rotation)),
+                data("stats-payload"), data("adv-payload"));
+    }
+
+    private static PlayerDataView viewOfSnapshot(long version, String sourceNodeId, LoomPlayerSnapshot snapshot)
+            throws IOException {
+        byte[] encoded = snapshot.encode();
+        return view(version, sourceNodeId, LoomPlayerDataReplication.sha256Hex(encoded), encoded);
+    }
+
+    private void assertMappedPlayer(String expectedDimension, UUID expectedWorldId, String expectedWorldName,
+                                    Vec3 expectedPos, Vec2 expectedRotation) throws IOException {
+        CompoundTag restored = LoomPlayerDestination.decodePlayerData(Files.readAllBytes(dataFile));
+        assertEquals(expectedDimension, restored.getStringOr("Dimension", ""));
+        assertEquals(expectedWorldName, restored.getStringOr("world", ""));
+        assertEquals(expectedWorldId.getMostSignificantBits(), restored.getLongOr("WorldUUIDMost", 0L));
+        assertEquals(expectedWorldId.getLeastSignificantBits(), restored.getLongOr("WorldUUIDLeast", 0L));
+        assertEquals(expectedPos, restored.read("Pos", Vec3.CODEC).orElseThrow());
+        assertEquals(expectedRotation, restored.read("Rotation", Vec2.CODEC).orElseThrow());
+        assertFalse(restored.contains("respawn"));
+        assertEquals(sourcePlayerNbt(expectedDimension, expectedWorldId, expectedWorldName,
+                expectedPos, expectedRotation).get("Inventory"), restored.get("Inventory"));
+        assertArrayEquals(data("stats-payload"), Files.readAllBytes(statsFile));
+        assertArrayEquals(data("adv-payload"), Files.readAllBytes(advancementsFile));
+    }
+
+    @Test
+    void restoreForLoginRemapsNetherPlayerToTargetNetherLevel() throws Exception {
+        writeLocal(data("old-data"), null, null);
+        Vec3 pos = new Vec3(8.5, 64.0, 8.5);
+        Vec2 rotation = new Vec2(90.0F, 0.0F);
+        LoomPlayerSnapshot source = sourceSnapshot("minecraft:the_nether", SOURCE_WORLD_ID,
+                "source-world", pos, rotation);
+        PlayerDataView remote = viewOfSnapshot(3L, NODE_A, source);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        ServerLevel overworld = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
+        ServerLevel nether = testLevel("minecraft:the_nether", TARGET_NETHER_WORLD_ID, "world_nether");
+        installRuntime(client, false);
+        try {
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                    fileServer(overworld, nether), PLAYER);
+            future.get(5, TimeUnit.SECONDS);
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertMappedPlayer("minecraft:the_nether", TARGET_NETHER_WORLD_ID, "world_nether", pos, rotation);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
+        assertEquals(remote.snapshotChecksum(), marker.applied().checksum());
+    }
+
+    @Test
+    void restoreForLoginRemapsEndPlayerToTargetEndLevel() throws Exception {
+        writeLocal(data("old-data"), null, null);
+        Vec3 pos = new Vec3(100.5, 80.0, -200.5);
+        Vec2 rotation = new Vec2(-45.0F, 10.0F);
+        LoomPlayerSnapshot source = sourceSnapshot("minecraft:the_end", SOURCE_WORLD_ID,
+                "source-world", pos, rotation);
+        PlayerDataView remote = viewOfSnapshot(4L, NODE_A, source);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        ServerLevel overworld = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
+        ServerLevel end = testLevel("minecraft:the_end", TARGET_END_WORLD_ID, "world_the_end");
+        installRuntime(client, false);
+        try {
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                    fileServer(overworld, end), PLAYER);
+            future.get(5, TimeUnit.SECONDS);
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertMappedPlayer("minecraft:the_end", TARGET_END_WORLD_ID, "world_the_end", pos, rotation);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
+        assertEquals(4L, marker.applied().version());
+    }
+
+    @Test
+    void restoreForLoginFailsClosedWhenTargetDimensionLevelIsMissing() throws Exception {
+        byte[] oldLocal = data("old-local-data");
+        ServerLevel overworld = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
+        for (String dimension : List.of("minecraft:the_nether", "custom:void")) {
+            writeLocal(oldLocal, null, null);
+            LoomPlayerSnapshot source = sourceSnapshot(dimension, SOURCE_WORLD_ID, "source-world",
+                    new Vec3(8.5, 64.0, 8.5), new Vec2(0.0F, 0.0F));
+            PlayerDataView remote = viewOfSnapshot(3L, NODE_A, source);
+            PlayerSessionClient client = mock(PlayerSessionClient.class);
+            when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+            when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+            installRuntime(client, true);
+            try {
+                assertThrows(ExecutionException.class, () -> {
+                    CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                            fileServer(overworld), PLAYER);
+                    future.get(5, TimeUnit.SECONDS);
+                });
+            } finally {
+                LoomPlayerDataReplication.closeRuntime();
+            }
+            assertArrayEquals(oldLocal, Files.readAllBytes(dataFile));
+            verify(client, never()).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+            assertFalse(Files.exists(LoomPlayerDataReplication.markerPath(dataFile, PLAYER)));
+        }
+    }
+
+    @Test
+    void restoreForLoginRejectsDangerousEntityReferencesWithoutFallback() throws Exception {
+        byte[] oldLocal = data("old-local-data");
+        writeLocal(oldLocal, null, null);
+        CompoundTag root = sourcePlayerNbt("minecraft:overworld", SOURCE_WORLD_ID, "source-world",
+                new Vec3(100.5, 70.0, 100.5), new Vec2(0.0F, 0.0F));
+        CompoundTag vehicle = new CompoundTag();
+        vehicle.putString("id", "minecraft:horse");
+        root.put("RootVehicle", vehicle);
+        LoomPlayerSnapshot source = LoomPlayerSnapshot.of(PLAYER, encodePlayerNbt(root),
+                data("stats-payload"), data("adv-payload"));
+        PlayerDataView remote = viewOfSnapshot(3L, NODE_A, source);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        installRuntime(client, true);
+        try {
+            assertThrows(ExecutionException.class, () -> {
+                CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                        fileServer(testLevel("minecraft:overworld", TARGET_WORLD_ID, "world")), PLAYER);
+                future.get(5, TimeUnit.SECONDS);
+            });
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(oldLocal, Files.readAllBytes(dataFile));
+        verify(client, never()).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+        assertFalse(Files.exists(LoomPlayerDataReplication.markerPath(dataFile, PLAYER)));
+    }
+
+    @Test
+    void restoreForLoginPreviousFallbackAlsoRemapsSourceWorld() throws Exception {
+        writeLocal(data("old-local-data"), null, null);
+        Vec3 pos = new Vec3(7.5, 66.0, -9.5);
+        Vec2 rotation = new Vec2(15.0F, -5.0F);
+        LoomPlayerSnapshot previous = sourceSnapshot("minecraft:the_nether", SOURCE_WORLD_ID,
+                "source-world", pos, rotation);
+        PlayerDataView previousView = viewOfSnapshot(2L, NODE_B, previous);
+        PlayerDataView remote = view(3L, NODE_A, "e".repeat(64), data("bad-current-snapshot"));
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(previousView);
+        ServerLevel overworld = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
+        ServerLevel nether = testLevel("minecraft:the_nether", TARGET_NETHER_WORLD_ID, "world_nether");
+        installRuntime(client, true);
+        try {
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                    fileServer(overworld, nether), PLAYER);
+            future.get(5, TimeUnit.SECONDS);
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertMappedPlayer("minecraft:the_nether", TARGET_NETHER_WORLD_ID, "world_nether", pos, rotation);
+        LoomPlayerDataReplication.MarkerCheck marker = LoomPlayerDataReplication.inspectMarker(
+                dataFile, statsFile, advancementsFile, PLAYER);
+        assertEquals(LoomPlayerDataReplication.MarkerState.VALID, marker.state());
+        assertEquals(2L, marker.applied().version());
+        assertEquals(previousView.snapshotChecksum(), marker.applied().checksum());
+        verify(client).getPreviousPlayerData(PLAYER, SESSION_EPOCH);
+    }
+
+    @Test
+    void restoreForLoginSameWorldIdentityKeepsSnapshotBytesAndRespawn() throws Exception {
+        writeLocal(data("old-data"), null, null);
+        Vec3 pos = new Vec3(1600.5, 70.0, 1600.5);
+        Vec2 rotation = new Vec2(12.0F, 34.0F);
+        LoomPlayerSnapshot source = sourceSnapshot("minecraft:overworld", TARGET_WORLD_ID,
+                "world", pos, rotation);
+        PlayerDataView remote = viewOfSnapshot(2L, NODE_A, source);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        installRuntime(client, false);
+        try {
+            CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                    fileServer(testLevel("minecraft:overworld", TARGET_WORLD_ID, "world")), PLAYER);
+            future.get(5, TimeUnit.SECONDS);
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(source.playerData(), Files.readAllBytes(dataFile));
+        CompoundTag restored = LoomPlayerDestination.decodePlayerData(Files.readAllBytes(dataFile));
+        assertTrue(restored.contains("respawn"));
+        assertArrayEquals(source.stats(), Files.readAllBytes(statsFile));
+        assertArrayEquals(source.advancements(), Files.readAllBytes(advancementsFile));
+        assertTrue(LoomPlayerDataReplication.markerPath(dataFile, PLAYER).toFile().isFile());
+    }
+
+    @Test
+    void restoreForLoginSecondLoginSkipsMappedLocalUsingAuthorityChecksum() throws Exception {
+        writeLocal(data("old-data"), null, null);
+        Vec3 pos = new Vec3(1600.5, 70.0, 1600.5);
+        Vec2 rotation = new Vec2(12.0F, 34.0F);
+        LoomPlayerSnapshot source = sourceSnapshot("minecraft:overworld", SOURCE_WORLD_ID,
+                "source-world", pos, rotation);
+        PlayerDataView remote = viewOfSnapshot(2L, NODE_A, source);
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        when(client.query(PLAYER)).thenReturn(activeSession(NODE_A, SESSION_EPOCH));
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        ServerLevel target = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
+        installRuntime(client, false);
+        try {
+            CompletableFuture<Void> first = LoomPlayerDataReplication.restoreForLogin(
+                    fileServer(target), PLAYER);
+            first.get(5, TimeUnit.SECONDS);
+            byte[] mappedData = Files.readAllBytes(dataFile);
+            LoomPlayerDataReplication.MarkerCheck before = LoomPlayerDataReplication.inspectMarker(
+                    dataFile, statsFile, advancementsFile, PLAYER);
+            assertEquals(LoomPlayerDataReplication.MarkerState.VALID, before.state());
+            CompletableFuture<Void> second = LoomPlayerDataReplication.restoreForLogin(
+                    fileServer(target), PLAYER);
+            second.get(5, TimeUnit.SECONDS);
+            assertArrayEquals(mappedData, Files.readAllBytes(dataFile));
+            assertEquals(LoomPlayerDataReplication.MarkerState.VALID, LoomPlayerDataReplication.inspectMarker(
+                    dataFile, statsFile, advancementsFile, PLAYER).state());
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+    }
+
+    @Test
+    void restoreForLoginPreviousWorldRemapFailureFailsClosedInsteadOfLocalFallback() throws Exception {
+        byte[] oldLocal = data("old-local-data");
+        writeLocal(oldLocal, null, null);
+        CompoundTag root = sourcePlayerNbt("minecraft:the_nether", SOURCE_WORLD_ID, "source-world",
+                new Vec3(7.5, 66.0, -9.5), new Vec2(0.0F, 0.0F));
+        CompoundTag vehicle = new CompoundTag();
+        vehicle.putString("id", "minecraft:strider");
+        root.put("RootVehicle", vehicle);
+        LoomPlayerSnapshot previous = LoomPlayerSnapshot.of(PLAYER, encodePlayerNbt(root),
+                data("stats-payload"), data("adv-payload"));
+        PlayerDataView previousView = viewOfSnapshot(2L, NODE_B, previous);
+        PlayerDataView remote = view(3L, NODE_A, "f".repeat(64), data("bad-current-snapshot"));
+        PlayerSessionClient client = mock(PlayerSessionClient.class);
+        stubOwned(client);
+        when(client.getPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(remote);
+        when(client.getPreviousPlayerData(PLAYER, SESSION_EPOCH)).thenReturn(previousView);
+        ServerLevel overworld = testLevel("minecraft:overworld", TARGET_WORLD_ID, "world");
+        ServerLevel nether = testLevel("minecraft:the_nether", TARGET_NETHER_WORLD_ID, "world_nether");
+        installRuntime(client, true);
+        try {
+            assertThrows(ExecutionException.class, () -> {
+                CompletableFuture<Void> future = LoomPlayerDataReplication.restoreForLogin(
+                        fileServer(overworld, nether), PLAYER);
+                future.get(5, TimeUnit.SECONDS);
+            });
+        } finally {
+            LoomPlayerDataReplication.closeRuntime();
+        }
+        assertArrayEquals(oldLocal, Files.readAllBytes(dataFile));
+        assertFalse(Files.exists(LoomPlayerDataReplication.markerPath(dataFile, PLAYER)));
+    }
+
     private static byte[] withFormatVersion(byte[] encoded, int version) throws Exception {
         byte[] copy = encoded.clone();
         copy[4] = (byte) version;
@@ -1060,11 +1396,12 @@ final class LoomPlayerDataRestoreSafetyTest {
         return copy;
     }
 
-    private MinecraftServer fileServer() throws ReflectiveOperationException {
+    private MinecraftServer fileServer(ServerLevel... levels) throws ReflectiveOperationException {
         MinecraftServer server = mock(MinecraftServer.class);
         PlayerList players = mock(PlayerList.class);
         PlayerDataStorage storage = mock(PlayerDataStorage.class);
         when(server.getPlayerList()).thenReturn(players);
+        when(server.getAllLevels()).thenReturn(Arrays.asList(levels));
         when(storage.getPlayerDir()).thenReturn(dataFile.getParent().toFile());
         when(server.getWorldPath(LevelResource.PLAYER_STATS_DIR)).thenReturn(statsFile.getParent());
         when(server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR)).thenReturn(advancementsFile.getParent());
