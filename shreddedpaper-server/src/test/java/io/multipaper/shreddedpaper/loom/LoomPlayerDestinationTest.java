@@ -356,6 +356,76 @@ final class LoomPlayerDestinationTest {
         assertFalse(after.contains("Paper.OriginWorld"));
     }
 
+    @Test
+    void sourceWorldReadsValidatedIdentityAndDimension() throws Exception {
+        LoomPlayerDestination.SourceWorld world = LoomPlayerDestination.sourceWorld(snapshot(sourcePlayerData()));
+        assertEquals(SOURCE_WORLD_ID, world.worldId());
+        assertEquals(SOURCE_WORLD_NAME, world.bukkitWorldName());
+        assertEquals("minecraft:overworld", world.dimensionId());
+
+        CompoundTag noUuid = sourcePlayerData();
+        noUuid.remove("WorldUUIDMost");
+        assertThrows(IOException.class, () -> LoomPlayerDestination.sourceWorld(snapshot(noUuid)));
+        CompoundTag badDimension = sourcePlayerData();
+        badDimension.putString("Dimension", "bad dimension");
+        assertThrows(IOException.class, () -> LoomPlayerDestination.sourceWorld(snapshot(badDimension)));
+    }
+
+    @Test
+    void preservingPoseRemapsWorldIdentityAndKeepsPositionInventory() throws Exception {
+        LoomPlayerSnapshot source = snapshot(sourcePlayerData());
+        CompoundTag before = LoomPlayerDestination.decodePlayerData(source.playerData());
+        LoomPlayerSnapshot mapped = LoomPlayerDestination.applyPreservingPose(source, TARGET_WORLD_ID,
+                TARGET_WORLD_NAME, "minecraft:the_nether");
+        CompoundTag after = LoomPlayerDestination.decodePlayerData(mapped.playerData());
+
+        assertEquals(PLAYER_ID, mapped.playerId());
+        assertArrayEquals(STATS, mapped.stats());
+        assertArrayEquals(ADVANCEMENTS, mapped.advancements());
+        assertEquals(before.read("Pos", Vec3.CODEC).orElseThrow(), after.read("Pos", Vec3.CODEC).orElseThrow());
+        assertEquals(before.read("Rotation", Vec2.CODEC).orElseThrow(),
+                after.read("Rotation", Vec2.CODEC).orElseThrow());
+        assertEquals("minecraft:the_nether", after.getStringOr("Dimension", ""));
+        assertEquals(TARGET_WORLD_NAME, after.getStringOr("world", ""));
+        assertEquals(TARGET_WORLD_ID.getMostSignificantBits(), after.getLongOr("WorldUUIDMost", 0L));
+        assertEquals(TARGET_WORLD_ID.getLeastSignificantBits(), after.getLongOr("WorldUUIDLeast", 0L));
+        for (String field : DROPPED_FIELDS) {
+            assertFalse(after.contains(field), "source-world reference " + field + " must be cleared");
+        }
+        assertEquals(before.get("Inventory"), after.get("Inventory"));
+        assertEquals(before.get("EnderItems"), after.get("EnderItems"));
+        assertEquals(before.getIntOr("XpLevel", -1), after.getIntOr("XpLevel", -1));
+        assertEquals(before.getFloatOr("Health", -1.0F), after.getFloatOr("Health", -1.0F), 0.0F);
+        assertEquals(before.getIntOr("DataVersion", -1), after.getIntOr("DataVersion", -1));
+        assertEquals(mapped, LoomPlayerSnapshot.decode(mapped.encode()));
+        assertFalse(Arrays.equals(source.checksum(), mapped.checksum()));
+    }
+
+    @Test
+    void preservingPoseRejectsDangerousEntityReferences() {
+        CompoundTag root = sourcePlayerData();
+        CompoundTag rootVehicle = new CompoundTag();
+        rootVehicle.store("Attach", UUIDUtil.CODEC, PLAYER_ID);
+        CompoundTag entity = new CompoundTag();
+        entity.putString("id", "minecraft:horse");
+        rootVehicle.put("Entity", entity);
+        root.put("RootVehicle", rootVehicle);
+        assertThrows(LoomPlayerDestination.UnsupportedPlayerDataException.class,
+                () -> LoomPlayerDestination.applyPreservingPose(snapshot(root), TARGET_WORLD_ID,
+                        TARGET_WORLD_NAME, "minecraft:overworld"));
+
+        CompoundTag pearlsRoot = sourcePlayerData();
+        ListTag pearls = new ListTag();
+        CompoundTag pearl = new CompoundTag();
+        pearl.putString("id", "minecraft:ender_pearl");
+        pearl.putString("ender_pearl_dimension", "minecraft:overworld");
+        pearls.add(pearl);
+        pearlsRoot.put("ender_pearls", pearls);
+        assertThrows(LoomPlayerDestination.UnsupportedPlayerDataException.class,
+                () -> LoomPlayerDestination.applyPreservingPose(snapshot(pearlsRoot), TARGET_WORLD_ID,
+                        TARGET_WORLD_NAME, "minecraft:overworld"));
+    }
+
     private static void assertInvalid(TagMutator mutator, String expectedMessage) throws Exception {
         CompoundTag root = sourcePlayerData();
         mutator.mutate(root);
