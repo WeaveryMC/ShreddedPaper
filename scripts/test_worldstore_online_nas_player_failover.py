@@ -15,6 +15,17 @@ worker-threads to config/paper-global.yml on every server, and
 at the coordinator loopback direct address while node-a/node-c/node-d sidecars
 stay on the relay circuit and node-b still registers with the relay.
 
+Multi-player extension (t21): --player-count N defaults to 3 (1 keeps the
+legacy single-player path; max 4 = server max-players).  Each player has a
+unique offline name/UUID, spawn block, saved position and two gold-block
+targets (A on node-a, B on node-b).  node-b failover reconnects the same UUIDs
+in parallel and checks per-player TAKEOVER/TAKEOVER_START/RESTORED, restored
+position, the three data/stats/advancements SHA-256 files and PUBLISHED v2.
+--soak-seconds optionally holds all reconnected clients online on node-b after
+restore verification and before final disconnect/republish while checking
+client/node-b liveness and fencing events (minimal soak path; no extra
+reconnect cycles or node-b fault/partition injection).
+
 Flow (node-a and node-b own Region 100,100; node-c owns 112,100 and node-d
 owns 124,100, all three dimensions; Loom PR #49/#50 a4c2954f + ShreddedPaper
 PR #42 JVM fencing):
@@ -41,27 +52,32 @@ PR #42 JVM fencing):
      relay registration; node-a/node-c/node-d stay on the relay circuit), run
      with --player-sessions --relay --hole-punch --wait-for-relay 30s, and
      node-a/node-c/node-d start online WorldStore servers; node-b stays standby;
-  3. a real LoomRealPlayerClient JVM joins node-a through an SSH loopback
-     tunnel, places a gold block at 12806,101,12806 and disconnects; node-a logs
+  3. --player-count real LoomRealPlayerClient JVMs (default 3; player 0 keeps
+     12806,101,12806; additional players use 5-block-offset zones in the same
+     forceloaded chunk/platform) join node-a through one SSH loopback tunnel;
+     each new player's world spawn is set before its login, then PLACED
+     and DISCONNECTED are awaited in parallel; node-a logs per-player
      LOOM_PLAYER_DATA_SESSION_ACQUIRED epoch=1 node=node-a and
      LOOM_PLAYER_DATA_PUBLISHED version=1 source=node-a owner=node-a
-     sessionEpoch=1 region=minecraft:overworld,100,100;
+     sessionEpoch=1 region=minecraft:overworld,100,100 with distinct
+     checksums/sizes and three player files each;
   4. node-a is killed with SIGKILL; the loom-failover supervisor on node-b
      detects the failed SSH health check, moves the 3x3x3 placement footprint
      to node-b (verified active through status) and starts node-b, which
      ForceHandoffs the leases and becomes READY;
-  5. the same offline UUID joins node-b; node-b logs
-     LOOM_PLAYER_DATA_TAKEOVER_START ... previousOwner=node-a previousEpoch=1,
-     LOOM_PLAYER_DATA_TAKEOVER owner=node-b epoch=2,
-     LOOM_PLAYER_DATA_RESTORED version=1 source=node-a ... sessionEpoch=2; the
-     client verifies its restored position and the .dat/stats/advancements
-     files match node-a byte-for-byte;
-  6. after disconnect node-b publishes version=2 source=node-b owner=node-b
-     sessionEpoch=2 region=minecraft:overworld,100,100; the script asserts no
+  5. the same offline names/UUIDs reconnect to node-b in parallel; for each
+     player node-b logs LOOM_PLAYER_DATA_TAKEOVER_START ... previousOwner=node-a
+     previousEpoch=1, LOOM_PLAYER_DATA_TAKEOVER owner=node-b epoch=2,
+     LOOM_PLAYER_DATA_RESTORED version=1 source=node-a ... sessionEpoch=2; each
+     client verifies its own restored position and its three .dat/stats/
+     advancements files match that player's node-a files byte-for-byte;
+  6. after optional --soak-seconds hold and parallel disconnect, node-b
+     publishes version=2 source=node-b owner=node-b sessionEpoch=2
+     region=minecraft:overworld,100,100 for every player; the script asserts no
      LOOM_PLAYER_DATA_FENCED/LOGIN_FENCED/TAKEOVER_FAILED/CLAIM_FAILED/
      CAPTURE_FAILED/PUBLISH_FAILED events, console checks prove the platform
-     stone and both player-placed gold blocks survive, and node-c/node-d still
-     answer console commands while keeping their placement ownership.
+     stone and each player's two player-placed gold blocks survive, and
+     node-c/node-d still answer console commands while keeping placement.
 
 Known boundaries (agreed with t1 world-meta and t4 verifier):
   * only player data is replicated: world/players/.../<uuid>.dat plus stats
@@ -104,7 +120,23 @@ Known boundaries (agreed with t1 world-meta and t4 verifier):
     validated against ShreddedPaper 26.3 / Paper _version 31: Paper fills the
     missing defaults, rewrites the file and logs "Paper is using N worker
     threads, N I/O threads"; each server's READY path asserts that log line
-    matches --paper-io-threads.
+    matches --paper-io-threads;
+  * multi-player mode (--player-count 1..4, default 3; 1 = legacy single
+    player) is bounded by server max-players=4 and places each player's zone
+    at a 5-block offset inside the same forceloaded 16x16 platform/chunk.
+    Because LoomRealPlayerClient requires the initial teleport to equal its
+    configured spawn, node-a changes setworldspawn (with a say confirmation)
+    before each new player's login; READY is awaited sequentially while
+    earlier clients stay online, then PLACED and DISCONNECTED are awaited in
+    parallel.  node-b reconnects all UUIDs concurrently with parallel READY/
+    PLACED/DISCONNECTED.  Per-player checks require unique offline name/UUID,
+    distinct target-A/target-B/saved positions, distinct published checksums,
+    per-player TAKEOVER/RESTORED/PUBLISHED v2 and exact data/stats/
+    advancements three-file SHA-256 sets; --soak-seconds is a minimal
+    post-restore hold on node-b (no extra reconnect cycles or node-b fault/
+    partition injection yet).  Up to 4 real client JVMs plus 4 Paper servers
+    run concurrently, so workstation memory/Gradle resources can bound a
+    4-player run; use --player-count 1/2 first if resources are tight.
 
 Usage:
   python3 -B scripts/test_worldstore_online_nas_player_failover.py
@@ -116,6 +148,7 @@ Usage:
       [--tunnel-relay-host <VPS_HOST> --tunnel-relay-key <key>]  # VPS game-port tunnel
       [--vanilla-jar /path/to/mojang_26.3.jar]
       [--evidence-dir logs/m2-nas-player-failover-evidence-YYYYMMDD-HHMMSS]
+      [--player-count 3] [--soak-seconds 0]
       [--paper-io-threads 4] [--node-b-local-authority]
       [--fail-on-watchdog] [--skip-deploy] [--check-stale-node-a]
 
@@ -136,10 +169,14 @@ and the PR #42 paperclip jar at <remote-root>/common/paperclip.jar.  For strict
 watchdog reruns pair --paper-io-threads (default 4) with a ShreddedPaper build
 containing PR #44 (remove per-write AuthorizeWrite) and --fail-on-watchdog;
 --node-b-local-authority is optional and isolates the same-host node-b path
-without disabling relay fallback coverage for node-a/node-c/node-d.
+without disabling relay fallback coverage for node-a/node-c/node-d.  Multi-
+player runs need enough workstation memory/Gradle capacity for --player-count
+client JVMs (default 3, max 4); --player-count 1 preserves the legacy single-
+player acceptance, and --soak-seconds 0 leaves the optional soak hold off.
 '''
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -153,6 +190,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid as uuidlib
 from pathlib import Path
 
 
@@ -190,12 +228,17 @@ WORLDS = ('minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end')
 MAIN_CENTER = (100, 100)
 NODE_C_CENTER = (112, 100)
 NODE_D_CENTER = (124, 100)
+MAX_PLAYERS = 4
 PLAYER_NAME = 'LoomOnlinePlayer'
 PLAYER_SPAWN_A = (12804.5, 101.0, 12804.5)
 PLAYER_TARGET_A = (12806, 101, 12806)
 PLAYER_SAVED_POSITION = (12805.5, 101.0, 12805.5)
 PLAYER_TARGET_B = (12805, 101, 12806)
 PLATFORM_BLOCK = (12804, 100, 12804)
+MULTI_ZONE_OFFSETS = ((0, 0), (5, 0), (0, 5), (5, 5))
+MULTI_PLATFORM_MIN = 12800
+MULTI_PLATFORM_MAX = 12815
+RPO_NOTE = 'RPO is the last successfully PUBLISHED snapshot before the node-a kill; login/publication is fenced by session owner/epoch, expected-version CAS and Region placement/lease (Loom PR #50 / ShreddedPaper PR #42)'
 NODE_C_BLOCK = (14336, 100, 12800)
 NODE_D_BLOCK = (15872, 100, 12800)
 
@@ -348,6 +391,270 @@ def parse_player_failures(text, player):
         if any(marker in line for marker in FORBIDDEN_PLAYER_MARKERS):
             events.append(line)
     return events
+
+
+def offline_player_uuid(name):
+    digest = hashlib.md5(('OfflinePlayer:' + name).encode('utf-8')).digest()
+    return str(uuidlib.UUID(bytes=digest, version=3))
+
+
+def build_player_specs(player_count):
+    if not (1 <= player_count <= MAX_PLAYERS):
+        raise RuntimeError('--player-count must be between 1 and ' + str(MAX_PLAYERS) + ' (server max-players=' + str(MAX_PLAYERS) + '), got ' + str(player_count))
+    specs = []
+    for index in range(player_count):
+        name = PLAYER_NAME if player_count == 1 else 'LoomOnlineP' + str(index + 1)
+        if index == 0:
+            spawn = PLAYER_SPAWN_A
+            target_a = PLAYER_TARGET_A
+            target_b = PLAYER_TARGET_B
+            saved_position = PLAYER_SAVED_POSITION
+        else:
+            offset_x, offset_z = MULTI_ZONE_OFFSETS[index]
+            base_x = 12804 + offset_x
+            base_z = 12804 + offset_z
+            spawn = (base_x + 0.5, 101.0, base_z + 0.5)
+            target_a = (base_x + 2, 101, base_z + 2)
+            target_b = (base_x + 1, 101, base_z + 2)
+            saved_position = (target_a[0] - 0.5, 101.0, target_a[2] - 0.5)
+        spawn_block = (int(spawn[0] - 0.5), int(spawn[1]), int(spawn[2] - 0.5))
+        for coord in (spawn_block[0], spawn_block[2], target_a[0], target_a[2], target_b[0], target_b[2]):
+            if not (MULTI_PLATFORM_MIN <= coord <= MULTI_PLATFORM_MAX):
+                raise RuntimeError('player spec coordinates fall outside the prepared platform for ' + name + ': ' + str(coord))
+        specs.append({'index': index, 'name': name, 'uuid': offline_player_uuid(name),
+                      'spawn_block': spawn_block, 'spawn': spawn, 'target_a': target_a, 'target_b': target_b,
+                      'saved_position': saved_position, 'support_block': (spawn_block[0], 100, spawn_block[2])})
+    if len({spec['name'] for spec in specs}) != len(specs) or len({spec['uuid'] for spec in specs}) != len(specs):
+        raise RuntimeError('player names and offline UUIDs must be unique')
+    seen = {}
+    for spec in specs:
+        for key in ('spawn_block', 'spawn', 'target_a', 'target_b', 'saved_position', 'support_block'):
+            value = spec[key]
+            if value in seen:
+                raise RuntimeError(f'player coordinates collide at {value}: {seen[value]} vs {spec["name"]}:{key}')
+            seen[value] = spec['name'] + ':' + key
+    return specs
+
+
+def prepare_players(args, ctx):
+    specs = build_player_specs(args.player_count)
+    ctx.player_specs = specs
+    ctx.players = []
+    for spec in specs:
+        ctx.players.append({
+            'index': spec['index'], 'name': spec['name'], 'uuid': spec['uuid'],
+            'spawn': list(spec['spawn']), 'spawn_block': list(spec['spawn_block']),
+            'target_a': list(spec['target_a']), 'target_b': list(spec['target_b']),
+            'saved_position': list(spec['saved_position']), 'support_block': list(spec['support_block']),
+            'client_a': None, 'client_b': None, 'session_ownership': None,
+            'node_a_publish': None, 'node_a_restore_skipped_reasons': [], 'node_a_files': None,
+            'takeover_start': None, 'takeover': None, 'restored': None,
+            'node_b_files': None, 'files_match': None, 'republished': None,
+            'blocks_verified': [], 'world_spawn_set': None,
+        })
+    ctx.summary['player_count'] = args.player_count
+    ctx.summary['max_players'] = MAX_PLAYERS
+    ctx.summary['player_plan'] = [
+        {key: (list(spec[key]) if isinstance(spec[key], tuple) else spec[key])
+         for key in ('index', 'name', 'uuid', 'spawn_block', 'spawn', 'target_a', 'target_b', 'saved_position', 'support_block')}
+        for spec in specs
+    ]
+    ctx.summary['players'] = ctx.players
+    if args.player_count == 1:
+        ctx.player_uuid = specs[0]['uuid']
+    return specs
+
+
+def player_tag(player):
+    return player['name'] + ' (' + player['uuid'] + ')'
+
+
+def validate_player_files(files, player, label):
+    expected = {
+        'world/players/data/' + player + '.dat',
+        'world/players/stats/' + player + '.json',
+        'world/players/advancements/' + player + '.json',
+    }
+    if set(files) != expected:
+        raise RuntimeError(f'{label} player files for {player} are not exactly the three expected files (data/stats/advancements): ' + str(sorted(files)))
+    if not all(re.fullmatch(r'[0-9a-f]{64}', digest) for digest in files.values()):
+        raise RuntimeError(f'{label} player files for {player} contain a non-SHA-256 digest')
+    return files
+
+
+def client_log_name(phase, index, name, player_count):
+    if player_count == 1:
+        return 'client-' + phase + '.log'
+    safe = re.sub(r'[^A-Za-z0-9_.-]', '_', name)
+    return f'client-{phase}-p{index + 1}-{safe}.log'
+
+
+def parallel_map(label, function, items):
+    items = list(items)
+    if not items:
+        return []
+    if len(items) == 1:
+        return [function(items[0])]
+    results = [None] * len(items)
+    errors = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(items)) as pool:
+        future_map = {pool.submit(function, item): index for index, item in enumerate(items)}
+        for future in concurrent.futures.as_completed(future_map):
+            index = future_map[future]
+            try:
+                results[index] = future.result()
+            except Exception as exception:
+                errors.append((index, exception))
+    if errors:
+        errors.sort(key=lambda item: item[0])
+        raise RuntimeError(label + ' failed: ' + '; '.join(f'item {index}: {exception}' for index, exception in errors))
+    return results
+
+
+def validate_node_a_published_event(event, player):
+    tag = player_tag(player)
+    if event['version'] != 1:
+        raise RuntimeError(f'node-a PUBLISHED version={event["version"]}, expected 1 on clean authority for {tag}: {event["line"]}')
+    if event['source'] != 'node-a' or event['owner'] != 'node-a':
+        raise RuntimeError(f'node-a PUBLISHED source/owner unexpected for {tag}: {event["line"]}')
+    if event['sessionEpoch'] != 1:
+        raise RuntimeError(f'node-a PUBLISHED sessionEpoch={event["sessionEpoch"]}, expected 1 for {tag}: {event["line"]}')
+    if event['region'] != PLAYER_REGION:
+        raise RuntimeError(f'node-a PUBLISHED region={event["region"]}, expected {PLAYER_REGION} for {tag}: {event["line"]}')
+    if event['retry'] != 'false':
+        raise RuntimeError(f'node-a PUBLISHED retry={event["retry"]}, expected false on happy path for {tag}: {event["line"]}')
+    if not re.fullmatch(r'[0-9a-f]{64}', event['checksum']):
+        raise RuntimeError(f'node-a PUBLISHED checksum is not a SHA-256 hex digest for {tag}: {event["line"]}')
+    return event
+
+
+def collect_takeover_restore(text, player):
+    uuid = player['uuid']
+    tag = player_tag(player)
+    failures = parse_player_failures(text, uuid)
+    if failures:
+        raise RuntimeError(f'node-b reported a fencing/failure event for {tag} before restore: {failures[-1]}')
+    takeovers = [event for event in parse_takeover(text, uuid) if event['owner'] == 'node-b' and event['epoch'] == 2]
+    restores = parse_restored(text, uuid)
+    if not takeovers or not restores:
+        return None
+    takeover = takeovers[-1]
+    if takeover['region'] != PLAYER_REGION:
+        raise RuntimeError(f'node-b TAKEOVER region={takeover["region"]}, expected {PLAYER_REGION} for {tag}: {takeover["line"]}')
+    starts = parse_takeover_start(text, uuid)
+    if not starts:
+        raise RuntimeError(f'node-b TAKEOVER logged without TAKEOVER_START for {tag}: {takeover["line"]}')
+    start = starts[-1]
+    if start['previousOwner'] != 'node-a' or start['previousEpoch'] != 1 or start['region'] != PLAYER_REGION:
+        raise RuntimeError(f'node-b TAKEOVER_START unexpected previous owner/epoch/region for {tag}: {start["line"]}')
+    skipped = parse_restore_skipped(text, uuid)
+    if skipped:
+        raise RuntimeError(f'node-b skipped restoring player data for {tag}: ' + str(skipped[-1]))
+    restored = restores[-1]
+    published = player['node_a_publish']
+    if restored['source'] != published['source']:
+        raise RuntimeError(f'node-b restored player data from source {restored["source"]}, expected {published["source"]} for {tag}')
+    if restored['version'] != published['version'] or restored['size'] != published['size'] or restored['checksum'] != published['checksum']:
+        raise RuntimeError(f'node-b restored a different snapshot for {tag}: restored={restored} published={published}')
+    if restored['sessionEpoch'] != 2:
+        raise RuntimeError(f'node-b RESTORED sessionEpoch={restored["sessionEpoch"]}, expected 2 for {tag}: {restored["line"]}')
+    return start, takeover, restored
+
+
+def validate_node_b_republished_event(event, player, restored):
+    tag = player_tag(player)
+    if event['version'] != 2:
+        raise RuntimeError(f'node-b PUBLISHED version={event["version"]}, expected 2 for {tag}: {event["line"]}')
+    if event['source'] != 'node-b' or event['owner'] != 'node-b':
+        raise RuntimeError(f'node-b PUBLISHED source/owner unexpected for {tag}: {event["line"]}')
+    if event['sessionEpoch'] != 2:
+        raise RuntimeError(f'node-b PUBLISHED sessionEpoch={event["sessionEpoch"]}, expected 2 for {tag}: {event["line"]}')
+    if event['region'] != PLAYER_REGION:
+        raise RuntimeError(f'node-b PUBLISHED region={event["region"]}, expected {PLAYER_REGION} for {tag}: {event["line"]}')
+    if event['retry'] != 'false':
+        raise RuntimeError(f'node-b PUBLISHED retry={event["retry"]}, expected false on happy path for {tag}: {event["line"]}')
+    if not re.fullmatch(r'[0-9a-f]{64}', event['checksum']):
+        raise RuntimeError(f'node-b PUBLISHED checksum is not a SHA-256 hex digest for {tag}: {event["line"]}')
+    if event['version'] <= restored['version']:
+        raise RuntimeError(f'node-b republished version did not advance for {tag}: {event["line"]}')
+    return event
+
+
+def legacy_player_data_summary(player):
+    published = player['node_a_publish']
+    data = {
+        'player': player['uuid'],
+        'published_version': published['version'],
+        'published_source': published['source'],
+        'published_owner': published['owner'],
+        'published_session_epoch': published['sessionEpoch'],
+        'published_size': published['size'],
+        'published_checksum': published['checksum'],
+        'published_retry': published['retry'],
+        'published_region': published['region'],
+        'node_a_restore_skipped_reasons': list(player['node_a_restore_skipped_reasons']),
+        'rpo_note': RPO_NOTE,
+        'node_a_files': player['node_a_files'],
+    }
+    if player['takeover_start'] is not None:
+        start = player['takeover_start']
+        takeover = player['takeover']
+        restored = player['restored']
+        data.update({
+            'takeover_previous_owner': start['previousOwner'],
+            'takeover_previous_epoch': start['previousEpoch'],
+            'takeover_owner': takeover['owner'],
+            'takeover_epoch': takeover['epoch'],
+            'takeover_region': takeover['region'],
+            'restored_version': restored['version'],
+            'restored_source': restored['source'],
+            'restored_size': restored['size'],
+            'restored_checksum': restored['checksum'],
+            'restored_session_epoch': restored['sessionEpoch'],
+            'node_b_files': player['node_b_files'],
+            'files_match': player['files_match'],
+        })
+    if player['republished'] is not None:
+        event = player['republished']
+        data.update({
+            'republished_version': event['version'],
+            'republished_source': event['source'],
+            'republished_owner': event['owner'],
+            'republished_session_epoch': event['sessionEpoch'],
+            'republished_size': event['size'],
+            'republished_checksum': event['checksum'],
+            'republished_region': event['region'],
+            'republished_retry': event['retry'],
+        })
+    return data
+
+
+def update_legacy_single_summary(ctx):
+    if len(ctx.players) != 1:
+        return
+    player = ctx.players[0]
+    ctx.player_uuid = player['uuid']
+    if player['client_a'] is not None:
+        ctx.summary['client_a'] = player['client_a']
+    if player['session_ownership'] is not None:
+        ctx.summary['session_ownership_node_a'] = player['session_ownership']
+        ctx.session_branch = player['session_ownership']['branch']
+        ctx.node_a_session_event = player['session_ownership']
+    if player['node_a_publish'] is not None:
+        ctx.published = player['node_a_publish']
+        ctx.player_files_a = player['node_a_files']
+    if player['takeover_start'] is not None:
+        ctx.takeover_start_event = player['takeover_start']
+        ctx.takeover_event = player['takeover']
+        ctx.restored_event = player['restored']
+    if player['node_b_files'] is not None:
+        ctx.player_files_b = player['node_b_files']
+    if player['republished'] is not None:
+        ctx.republished_event = player['republished']
+    if player['client_b'] is not None:
+        ctx.summary['client_b'] = player['client_b']
+    if player['node_a_publish'] is not None:
+        ctx.summary['player_data'] = legacy_player_data_summary(player)
 
 
 IDENTITY_KEY_NAMES = ('relay', 'coordinator') + NODE_NAMES
@@ -591,7 +898,7 @@ def server_properties(server_port, level_type):
         'white-list=false',
         'enforce-secure-profile=false',
         'gamemode=creative',
-        'max-players=4',
+        f'max-players={MAX_PLAYERS}',
         'view-distance=2',
         'simulation-distance=2',
         'spawn-protection=0',
@@ -866,6 +1173,10 @@ class Context:
         self.tunnels = []
         self.saved_logs = {}
         self.stale_checked = False
+        self.player_specs = []
+        self.players = []
+        self.client_logs = []
+        self.soak = None
         self.player_uuid = None
         self.published = None
         self.restored_event = None
@@ -1352,16 +1663,33 @@ def start_initial_servers(args, nas, ctx):
     print('node-a, node-c and node-d servers are READY', flush=True)
 
 
+def set_world_spawn_point(nas, args, node, directory, spawn_block, token):
+    log_path = args.remote_root + '/' + directory + '/server.log'
+    mark = nas.log_mark(node, log_path)
+    send_console(nas, node, args, directory,
+                 f'execute in minecraft:overworld run setworldspawn {spawn_block[0]} {spawn_block[1]} {spawn_block[2]}')
+    send_console(nas, node, args, directory, f'say {token}')
+    nas.wait_log(node, log_path, re.compile(re.escape(token) + r'\b'), 30, f'{token} world spawn confirmation', offset=mark)
+
+
 def setup_node_a_world(args, nas, ctx):
     root = args.remote_root
     log_path = root + '/server-a/server.log'
+    if args.player_count > 1:
+        platform_commands = (
+            'execute in minecraft:overworld run fill 12800 100 12800 12815 100 12815 minecraft:stone',
+            'execute in minecraft:overworld run fill 12800 101 12800 12815 103 12815 minecraft:air',
+        )
+    else:
+        platform_commands = (
+            'execute in minecraft:overworld run fill 12802 100 12802 12806 100 12806 minecraft:stone',
+            'execute in minecraft:overworld run fill 12802 101 12802 12806 103 12806 minecraft:air',
+        )
     commands = (
         'execute in minecraft:overworld run gamerule respawn_radius 0',
         'execute in minecraft:overworld run forceload add 12800 12800 12815 12815',
         'execute in minecraft:overworld run setworldspawn 12804 101 12804',
-        'execute in minecraft:overworld run fill 12802 100 12802 12806 100 12806 minecraft:stone',
-        'execute in minecraft:overworld run fill 12802 101 12802 12806 103 12806 minecraft:air',
-    )
+    ) + platform_commands
     for command in commands:
         send_console(nas, 'node-a', args, 'server-a', command)
         time.sleep(0.8)
@@ -1399,146 +1727,222 @@ def setup_node_cd(args, nas, ctx):
     print('node-c and node-d committed their own Regions', flush=True)
 
 
-def run_client(args, ctx, name, port, spawn, target, log_name, on_placed=None):
+def create_client(args, ctx, name, port, spawn, target, log_name):
     gradle = GAMEPLAY.gradle_prefix()
     log_path = ctx.local_root / log_name
     client = GAMEPLAY.ClientProcess(GAMEPLAY.client_command(gradle, port, name, spawn, target),
                                     GAMEPLAY.REPO_ROOT, log_path, name)
     ctx.clients.append(client)
-    info = {'name': name}
-    ready_line = client.wait_for_text('LOOM_REAL_PLAYER READY', 900)
-    print('client: ' + ready_line.strip(), flush=True)
-    match = CLIENT_READY_RE.search(ready_line)
+    ctx.client_logs.append(log_name)
+    return client
+
+
+def client_wait_ready(client, spec, timeout=900):
+    line = client.wait_for_text('LOOM_REAL_PLAYER READY', timeout)
+    match = CLIENT_READY_RE.search(line)
     if not match:
-        raise RuntimeError('could not parse client READY line: ' + ready_line.strip())
-    info['name'] = match.group(1)
-    info['uuid'] = match.group(2)
-    placed_line = client.wait_for_text('LOOM_REAL_PLAYER PLACED', 300)
-    print('client: ' + placed_line.strip(), flush=True)
-    match = CLIENT_PLACED_RE.search(placed_line)
+        raise RuntimeError(f'{spec["name"]}: could not parse client READY line: ' + line.strip())
+    name = match.group(1)
+    uuid = match.group(2)
+    if name != spec['name']:
+        raise RuntimeError(f'client READY name {name!r} != expected {spec["name"]!r}: ' + line.strip())
+    if uuid.lower() != spec['uuid'].lower():
+        raise RuntimeError(f'client {name} READY UUID {uuid} != expected offline UUID {spec["uuid"]}: ' + line.strip())
+    return {'line': line, 'name': name, 'uuid': uuid}
+
+
+def client_wait_placed(client, spec, target, timeout=300):
+    line = client.wait_for_text('LOOM_REAL_PLAYER PLACED', timeout)
+    print('client: ' + line.strip(), flush=True)
+    match = CLIENT_PLACED_RE.search(line)
     if not match:
-        raise RuntimeError('could not parse client PLACED line: ' + placed_line.strip())
-    info['placed'] = (int(match.group(2)), int(match.group(3)), int(match.group(4)))
-    if on_placed is not None:
-        on_placed(info)
+        raise RuntimeError(f'{spec["name"]}: could not parse client PLACED line: ' + line.strip())
+    name = match.group(1)
+    placed = (int(match.group(2)), int(match.group(3)), int(match.group(4)))
+    if name != spec['name']:
+        raise RuntimeError(f'client {spec["name"]} PLACED with unexpected name {name}: ' + line.strip())
+    if placed != tuple(target):
+        raise RuntimeError(f'client {name} placed {placed} != {tuple(target)}')
+    return {'line': line, 'placed': placed, 'name': name}
+
+
+def client_disconnect(client, spec, timeout=120):
     client.assert_no_token('LOOM_REAL_PLAYER ERROR', 'active session')
     client.send_line('')
-    disconnected_line = client.wait_for_text('LOOM_REAL_PLAYER DISCONNECTED', 120)
-    print('client: ' + disconnected_line.strip(), flush=True)
-    code = client.wait_exit(120)
+    line = client.wait_for_text('LOOM_REAL_PLAYER DISCONNECTED', timeout)
+    print('client: ' + line.strip(), flush=True)
+    match = re.search(r'LOOM_REAL_PLAYER DISCONNECTED\b.*?\bname=(\S+)', line)
+    if not match or match.group(1) != spec['name']:
+        raise RuntimeError(f'client {spec["name"]} DISCONNECTED with unexpected name: ' + line.strip())
+    code = client.wait_exit(timeout)
     if code != 0:
-        raise RuntimeError(f'client {name} failed with exit code {code}')
+        raise RuntimeError(f'client {spec["name"]} failed with exit code {code}')
     client.assert_no_token('LOOM_REAL_PLAYER ERROR', 'completed session')
-    return info
+    return {'line': line, 'name': spec['name']}
 
 
 def run_client_a(args, nas, ctx):
+    if not ctx.players:
+        prepare_players(args, ctx)
     tunnel = Tunnel(nas, 'node-a', free_port(), args.server_port, ctx.local_root / 'tunnel-node-a.log')
     ctx.tunnels.append(tunnel)
     wait_tunnel_ready(tunnel)
     started = time.monotonic()
-    info = run_client(args, ctx, PLAYER_NAME, tunnel.local_port, PLAYER_SPAWN_A, PLAYER_TARGET_A, 'client-a.log')
+    clients = []
+    if args.player_count == 1:
+        ctx.players[0]['world_spawn_set'] = True
+    for spec, player in zip(ctx.player_specs, ctx.players):
+        if args.player_count > 1:
+            token = f'NAS_MULTI_WORLD_SPAWN_P{spec["index"] + 1}'
+            set_world_spawn_point(nas, args, 'node-a', 'server-a', spec['spawn_block'], token)
+            player['world_spawn_set'] = True
+        log_name = client_log_name('a', spec['index'], spec['name'], args.player_count)
+        client = create_client(args, ctx, spec['name'], tunnel.local_port, spec['spawn'], spec['target_a'], log_name)
+        ready = client_wait_ready(client, spec, 900)
+        print('client: ' + ready['line'].strip(), flush=True)
+        clients.append(client)
+    placed_results = parallel_map(
+        'node-a client PLACED',
+        lambda pair: client_wait_placed(pair[0], pair[1], pair[2]['target_a'], 300),
+        list(zip(clients, ctx.player_specs, ctx.players)),
+    )
+    for spec, player, result in zip(ctx.player_specs, ctx.players, placed_results):
+        player['client_a'] = {'name': spec['name'], 'uuid': spec['uuid'],
+                              'placed': list(result['placed']), 'expected_spawn': list(spec['spawn'])}
+    parallel_map(
+        'node-a client DISCONNECTED',
+        lambda pair: client_disconnect(pair[0], pair[1], 120),
+        list(zip(clients, ctx.player_specs)),
+    )
     ctx.summary['timings']['client_a_seconds'] = round(time.monotonic() - started, 1)
-    if info.get('name') != PLAYER_NAME:
-        raise RuntimeError('client A joined with unexpected name: ' + str(info))
-    placed = info.get('placed')
-    if placed != PLAYER_TARGET_A:
-        raise RuntimeError(f'client A placed {placed} != {PLAYER_TARGET_A}')
-    ctx.player_uuid = info['uuid']
-    ctx.summary['client_a'] = {'name': info['name'], 'uuid': info['uuid'], 'placed': list(placed),
-                               'expected_spawn': list(PLAYER_SPAWN_A)}
-    print(f'client A uuid={info["uuid"]} placed={placed}', flush=True)
+    update_legacy_single_summary(ctx)
+    for player in ctx.players:
+        placed = tuple(player['client_a']['placed'])
+        if args.player_count == 1:
+            print(f'client A uuid={player["uuid"]} placed={placed}', flush=True)
+        else:
+            print(f'client A {player["name"]} uuid={player["uuid"]} placed={placed}', flush=True)
 
 
 def verify_node_a_session_ownership(args, nas, ctx):
     root = args.remote_root
     log_path = root + '/server-a/server.log'
-    player = ctx.player_uuid
     deadline = time.monotonic() + 60
-    while True:
+    pending = {player['uuid']: player for player in ctx.players}
+    while pending:
         text = nas.read_log('node-a', log_path)
-        owned = parse_session_owned(text, player)
-        if owned:
-            raise RuntimeError('node-a logged SESSION_OWNED although the authority was supposed to be clean; player session pre-existed: ' + owned[-1]['line'])
-        acquired = parse_session_acquired(text, player)
-        if acquired:
+        for uuid, player in list(pending.items()):
+            tag = player_tag(player)
+            failures = parse_player_failures(text, uuid)
+            if failures:
+                raise RuntimeError(f'node-a reported a fencing/failure event for {tag}: {failures[-1]}')
+            owned = parse_session_owned(text, uuid)
+            if owned:
+                raise RuntimeError(f'node-a logged SESSION_OWNED for {tag} although the authority was supposed to be clean; player session pre-existed: ' + owned[-1]['line'])
+            claimed = parse_claimed(text, uuid)
+            if claimed:
+                raise RuntimeError(f'node-a logged LOOM_PLAYER_DATA_CLAIMED for {tag} instead of SESSION_ACQUIRED. CLAIMED is only the branch for an existing player_data record without a session; a clean sessions.db acceptance must produce SESSION_ACQUIRED epoch=1: ' + claimed[-1]['line'])
+            acquired = parse_session_acquired(text, uuid)
+            if not acquired:
+                continue
             event = acquired[-1]
             if event['epoch'] != 1 or event['node'] != 'node-a':
-                raise RuntimeError('node-a SESSION_ACQUIRED has unexpected epoch/node: ' + event['line'])
-            break
-        claimed = parse_claimed(text, player)
+                raise RuntimeError(f'node-a SESSION_ACQUIRED has unexpected epoch/node for {tag}: ' + event['line'])
+            player['session_ownership'] = {
+                'branch': 'acquired',
+                'epoch': event['epoch'],
+                'node': event['node'],
+                'line': event['line'],
+                'note': 'new player on clean sessions.db: Query NOT_FOUND -> QueryPlayerData NOT_FOUND -> Acquire(epoch=1); CLAIMED is the stale-data branch and is rejected for this clean-run acceptance',
+            }
+            pending.pop(uuid)
+        if pending:
+            if time.monotonic() >= deadline:
+                names = ', '.join(player['name'] for player in pending.values())
+                raise RuntimeError(f'timed out waiting for node-a SESSION_ACQUIRED for: {names}; log tail:\n' + text[-4000:])
+            time.sleep(0.5)
+    text = nas.read_log('node-a', log_path)
+    for player in ctx.players:
+        tag = player_tag(player)
+        owned = parse_session_owned(text, player['uuid'])
+        if owned:
+            raise RuntimeError(f'node-a logged SESSION_OWNED for {tag} despite a clean sessions.db: ' + owned[-1]['line'])
+        claimed = parse_claimed(text, player['uuid'])
         if claimed:
-            raise RuntimeError('node-a logged LOOM_PLAYER_DATA_CLAIMED instead of SESSION_ACQUIRED. CLAIMED is only the branch for an existing player_data record without a session; a clean sessions.db acceptance must produce SESSION_ACQUIRED epoch=1: ' + claimed[-1]['line'])
-        if time.monotonic() >= deadline:
-            raise RuntimeError('timed out waiting for node-a SESSION_ACQUIRED (or CLAIMED diagnostics); log tail:\n' + text[-4000:])
-        time.sleep(0.5)
-    ctx.session_branch = 'acquired'
-    ctx.node_a_session_event = event
-    ctx.summary['session_ownership_node_a'] = {
-        'branch': 'acquired',
-        'epoch': event['epoch'],
-        'node': event['node'],
-        'line': event['line'],
-        'note': 'new player on clean sessions.db: Query NOT_FOUND -> QueryPlayerData NOT_FOUND -> Acquire(epoch=1); CLAIMED is the stale-data branch and is rejected for this clean-run acceptance',
-    }
-    ctx.summary['checks'].append('node-a:session:acquired:epoch=1')
-    print('node-a session ownership acquired epoch=1 node=node-a', flush=True)
+            raise RuntimeError(f'node-a logged CLAIMED for {tag} despite a clean sessions.db: ' + claimed[-1]['line'])
+    update_legacy_single_summary(ctx)
+    if len(ctx.players) == 1:
+        ctx.summary['checks'].append('node-a:session:acquired:epoch=1')
+        print('node-a session ownership acquired epoch=1 node=node-a for ' + player_tag(ctx.players[0]), flush=True)
+    else:
+        for player in ctx.players:
+            ctx.summary['checks'].append('node-a:session:acquired:epoch=1:' + player['name'])
+        print(f'node-a session ownership acquired epoch=1 node=node-a for {len(ctx.players)} players', flush=True)
 
 
 def wait_player_data_published(args, nas, ctx):
     root = args.remote_root
     log_path = root + '/server-a/server.log'
-    player = ctx.player_uuid
     mark = nas.log_mark('node-a', log_path)
     started = time.monotonic()
     send_console(nas, 'node-a', args, 'server-a', 'save-all flush')
     nas.wait_log('node-a', log_path, re.compile(r'Saved the game'), 180, 'node-a player save completion', offset=mark)
     nas.wait_log('node-a', log_path, commit_pattern(MAIN_CENTER, 800, 800), 120, 'node-a player chunk commit', offset=mark)
-    event, text = wait_player_event(nas, 'node-a', log_path, parse_published, player,
-                                    lambda item: item['source'] == 'node-a', 120, 'node-a player-data publication')
-    failures = parse_player_failures(text, player)
-    if failures:
-        raise RuntimeError('node-a reported a fencing/failure event: ' + failures[-1])
-    version = event['version']
-    size = event['size']
-    source = event['source']
-    owner = event['owner']
-    epoch = event['sessionEpoch']
-    region = event['region']
-    checksum = event['checksum']
-    retry = event['retry']
-    if version != 1:
-        raise RuntimeError('node-a PUBLISHED version=' + str(version) + ', expected 1 on clean authority: ' + event['line'])
-    if source != 'node-a' or owner != 'node-a':
-        raise RuntimeError('node-a PUBLISHED source/owner unexpected: ' + event['line'])
-    if epoch != 1:
-        raise RuntimeError('node-a PUBLISHED sessionEpoch=' + str(epoch) + ', expected 1: ' + event['line'])
-    if region != PLAYER_REGION:
-        raise RuntimeError('node-a PUBLISHED region=' + str(region) + ', expected ' + PLAYER_REGION + ': ' + event['line'])
-    if retry != 'false':
-        raise RuntimeError('node-a PUBLISHED retry=' + str(retry) + ', expected false on happy path: ' + event['line'])
-    if not re.fullmatch(r'[0-9a-f]{64}', checksum):
-        raise RuntimeError('node-a PUBLISHED checksum is not a SHA-256 hex digest: ' + event['line'])
-    skips = parse_restore_skipped(text, player)
-    ctx.published = event
-    ctx.summary['player_data'] = {
-        'player': player,
-        'published_version': version,
-        'published_source': source,
-        'published_owner': owner,
-        'published_session_epoch': epoch,
-        'published_size': size,
-        'published_checksum': checksum,
-        'published_retry': retry,
-        'published_region': region,
-        'node_a_restore_skipped_reasons': [skip['reason'] for skip in skips],
-        'rpo_note': 'RPO is the last successfully PUBLISHED snapshot before the node-a kill; login/publication is fenced by session owner/epoch, expected-version CAS and Region placement/lease (Loom PR #50 / ShreddedPaper PR #42)',
-    }
-    files = hash_player_files(nas, 'node-a', args, 'server-a', player)
-    ctx.player_files_a = files
-    ctx.summary['player_data']['node_a_files'] = files
+    deadline = time.monotonic() + 120
+    pending = {player['uuid']: player for player in ctx.players}
+    while pending:
+        text = nas.read_log('node-a', log_path)
+        for uuid, player in list(pending.items()):
+            tag = player_tag(player)
+            failures = parse_player_failures(text, uuid)
+            if failures:
+                raise RuntimeError(f'node-a reported a fencing/failure event for {tag}: {failures[-1]}')
+            events = [event for event in parse_published(text, uuid) if event['source'] == 'node-a']
+            if not events:
+                continue
+            event = validate_node_a_published_event(events[0], player)
+            skips = parse_restore_skipped(text, uuid)
+            player['node_a_publish'] = event
+            player['node_a_restore_skipped_reasons'] = [skip['reason'] for skip in skips]
+            player.update({
+                'published_version': event['version'],
+                'published_source': event['source'],
+                'published_owner': event['owner'],
+                'published_session_epoch': event['sessionEpoch'],
+                'published_size': event['size'],
+                'published_checksum': event['checksum'],
+                'published_retry': event['retry'],
+                'published_region': event['region'],
+            })
+            pending.pop(uuid)
+        if pending:
+            if time.monotonic() >= deadline:
+                names = ', '.join(player['name'] for player in pending.values())
+                raise RuntimeError(f'timed out waiting for node-a player-data publication for: {names}; log tail:\n' + text[-4000:])
+            time.sleep(0.5)
+    text = nas.read_log('node-a', log_path)
+    checksums = [player['node_a_publish']['checksum'] for player in ctx.players]
+    if len(set(checksums)) != len(checksums):
+        raise RuntimeError('two players published the same node-a snapshot checksum; player snapshots are not independent: ' + str(checksums))
+    for player in ctx.players:
+        tag = player_tag(player)
+        failures = parse_player_failures(text, player['uuid'])
+        if failures:
+            raise RuntimeError(f'node-a reported a fencing/failure event for {tag}: {failures[-1]}')
+        files = hash_player_files(nas, 'node-a', args, 'server-a', player['uuid'])
+        validate_player_files(files, player['uuid'], 'node-a')
+        player['node_a_files'] = files
+    file_key_sets = [(player['name'], set(player['node_a_files'])) for player in ctx.players]
+    for left in range(len(file_key_sets)):
+        for right in range(left + 1, len(file_key_sets)):
+            overlap = file_key_sets[left][1] & file_key_sets[right][1]
+            if overlap:
+                raise RuntimeError(f'player file sets overlap between {file_key_sets[left][0]} and {file_key_sets[right][0]}: ' + str(sorted(overlap)))
     ctx.summary['timings']['node_a_save_publish_seconds'] = round(time.monotonic() - started, 1)
-    print(f'node-a published player snapshot version={version} source={source} owner={owner} sessionEpoch={epoch} region={region}', flush=True)
+    update_legacy_single_summary(ctx)
+    for player in ctx.players:
+        event = player['node_a_publish']
+        print(f'node-a published player {player["name"]} snapshot version={event["version"]} source={event["source"]} owner={event["owner"]} sessionEpoch={event["sessionEpoch"]} region={event["region"]} checksum={event["checksum"]}', flush=True)
 
 
 def start_supervisor(args, nas, ctx):
@@ -1614,190 +2018,278 @@ def kill_node_a_and_wait_failover(args, nas, ctx):
     print(f'node-b READY with {len(handoffs)} ForceHandoff records', flush=True)
 
 
+def run_soak_hold(args, nas, ctx, clients_by_uuid):
+    requested = float(getattr(args, 'soak_seconds', 0.0) or 0.0)
+    if requested <= 0:
+        ctx.summary['soak'] = {'enabled': False, 'requested_seconds': 0.0,
+                               'phase': 'node-b post-restore pre-disconnect',
+                               'note': '--soak-seconds 0; optional soak hold skipped'}
+        return
+    root = args.remote_root
+    log_path = root + '/server-b/server.log'
+    pid_file = root + '/server-b/server.pid'
+    started = time.monotonic()
+    deadline = started + requested
+    checks = 0
+    print(f'soak: holding {len(ctx.players)} player(s) online on node-b for {requested:g}s before disconnect/republish', flush=True)
+    while True:
+        for player in ctx.players:
+            clients_by_uuid[player['uuid']].assert_alive('soak hold on node-b')
+        if not nas.pid_alive('node-b', pid_file):
+            raise RuntimeError('node-b server died during soak hold')
+        text = nas.read_log('node-b', log_path)
+        if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
+            raise RuntimeError('node-b logged STARTUP_FAILED during soak hold')
+        if 'Stopping server' in text:
+            raise RuntimeError('node-b logged Stopping server during soak hold')
+        for player in ctx.players:
+            failures = parse_player_failures(text, player['uuid'])
+            if failures:
+                raise RuntimeError(f'node-b reported a fencing/failure event during soak for {player_tag(player)}: {failures[-1]}')
+        checks += 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(5.0, remaining))
+    elapsed = round(time.monotonic() - started, 1)
+    ctx.summary['soak'] = {
+        'enabled': True, 'requested_seconds': requested, 'elapsed_seconds': elapsed,
+        'checks': checks, 'players': len(ctx.players), 'node': 'node-b',
+        'phase': 'node-b post-restore pre-disconnect',
+        'note': 'clients held online after takeover/restore verification and before disconnect/republish; minimal soak path only (no extra reconnect cycles or node-b fault/partition injection)',
+    }
+    ctx.summary['checks'].append(f'soak:node-b:{elapsed}s:players={len(ctx.players)}')
+    print(f'soak completed: elapsed={elapsed}s checks={checks}', flush=True)
+
+
 def run_client_b_and_verify(args, nas, ctx):
     root = args.remote_root
     server_b_log = root + '/server-b/server.log'
-    player = ctx.player_uuid
-    published = ctx.published
     tunnel = Tunnel(nas, 'node-b', free_port(), args.server_port, ctx.local_root / 'tunnel-node-b.log')
     ctx.tunnels.append(tunnel)
     wait_tunnel_ready(tunnel)
-    def on_placed(info):
-        takeover, text = wait_player_event(nas, 'node-b', server_b_log, parse_takeover, player,
-                                           lambda item: item['owner'] == 'node-b' and item['epoch'] == 2,
-                                           60, 'node-b player-session takeover')
-        if takeover['region'] != PLAYER_REGION:
-            raise RuntimeError('node-b TAKEOVER region=' + str(takeover['region']) + ', expected ' + PLAYER_REGION + ': ' + takeover['line'])
-        starts = parse_takeover_start(text, player)
-        if not starts:
-            raise RuntimeError('node-b TAKEOVER logged without TAKEOVER_START: ' + takeover['line'])
-        start = starts[-1]
-        if start['previousOwner'] != 'node-a' or start['previousEpoch'] != 1 or start['region'] != PLAYER_REGION:
-            raise RuntimeError('node-b TAKEOVER_START unexpected previous owner/epoch/region: ' + start['line'])
-        failures = parse_player_failures(text, player)
+    started = time.monotonic()
+    clients = []
+    for spec, player in zip(ctx.player_specs, ctx.players):
+        log_name = client_log_name('b', spec['index'], spec['name'], args.player_count)
+        client = create_client(args, ctx, spec['name'], tunnel.local_port, spec['saved_position'], spec['target_b'], log_name)
+        clients.append(client)
+    ready_results = parallel_map(
+        'node-b client READY',
+        lambda pair: client_wait_ready(pair[0], pair[1], 900),
+        list(zip(clients, ctx.player_specs)),
+    )
+    for result in ready_results:
+        print('client: ' + result['line'].strip(), flush=True)
+    placed_results = parallel_map(
+        'node-b client PLACED',
+        lambda pair: client_wait_placed(pair[0], pair[1], pair[1]['target_b'], 300),
+        list(zip(clients, ctx.player_specs)),
+    )
+    for spec, player, result in zip(ctx.player_specs, ctx.players, placed_results):
+        player['client_b'] = {'name': spec['name'], 'uuid': spec['uuid'],
+                              'placed': list(result['placed']), 'expected_spawn': list(spec['saved_position'])}
+    deadline = time.monotonic() + 60
+    pending = {player['uuid']: player for player in ctx.players}
+    while pending:
+        text = nas.read_log('node-b', server_b_log)
+        for uuid, player in list(pending.items()):
+            result = collect_takeover_restore(text, player)
+            if result is None:
+                continue
+            start, takeover, restored = result
+            player['takeover_start'] = start
+            player['takeover'] = takeover
+            player['restored'] = restored
+            pending.pop(uuid)
+        if pending:
+            if time.monotonic() >= deadline:
+                names = ', '.join(player['name'] for player in pending.values())
+                raise RuntimeError(f'timed out waiting for node-b TAKEOVER/RESTORED for: {names}; log tail:\n' + text[-4000:])
+            time.sleep(0.5)
+    text = nas.read_log('node-b', server_b_log)
+    for player in ctx.players:
+        tag = player_tag(player)
+        failures = parse_player_failures(text, player['uuid'])
         if failures:
-            raise RuntimeError('node-b reported a fencing/failure event before restore: ' + failures[-1])
-        event, text = wait_player_event(nas, 'node-b', server_b_log, parse_restored, player,
-                                        lambda item: True, 60, 'node-b player-data restore')
-        skipped = parse_restore_skipped(text, player)
-        if skipped:
-            raise RuntimeError('node-b skipped restoring player data: ' + str(skipped[-1]))
-        if event['source'] != published['source']:
-            raise RuntimeError('node-b restored player data from source ' + str(event['source']) + ', expected ' + str(published['source']))
-        if (event['version'] != published['version'] or event['size'] != published['size']
-                or event['checksum'] != published['checksum']):
-            raise RuntimeError('node-b restored a different snapshot: restored=' + str(event) + ' published=' + str(published))
-        if event['sessionEpoch'] != 2:
-            raise RuntimeError('node-b RESTORED sessionEpoch=' + str(event['sessionEpoch']) + ', expected 2: ' + event['line'])
-        ctx.takeover_start_event = start
-        ctx.takeover_event = takeover
-        ctx.restored_event = event
-        files_b = hash_player_files(nas, 'node-b', args, 'server-b', player)
-        assert_player_files_match(ctx.player_files_a, files_b, player)
-        ctx.player_files_b = files_b
-        restored_version = event['version']
-        restored_source = event['source']
-        restored_epoch = event['sessionEpoch']
-        print(f'node-b restored player snapshot version={restored_version} source={restored_source} sessionEpoch={restored_epoch} and files match node-a', flush=True)
-    started = time.monotonic()
-    info = run_client(args, ctx, PLAYER_NAME, tunnel.local_port, PLAYER_SAVED_POSITION, PLAYER_TARGET_B,
-                      'client-b.log', on_placed=on_placed)
+            raise RuntimeError(f'node-b reported a fencing/failure event before restore for {tag}: {failures[-1]}')
+        files_b = hash_player_files(nas, 'node-b', args, 'server-b', player['uuid'])
+        validate_player_files(files_b, player['uuid'], 'node-b')
+        assert_player_files_match(player['node_a_files'], files_b, player['uuid'])
+        player['node_b_files'] = files_b
+        player['files_match'] = True
+        start = player['takeover_start']
+        takeover = player['takeover']
+        restored = player['restored']
+        player.update({
+            'takeover_previous_owner': start['previousOwner'],
+            'takeover_previous_epoch': start['previousEpoch'],
+            'takeover_owner': takeover['owner'],
+            'takeover_epoch': takeover['epoch'],
+            'takeover_region': takeover['region'],
+            'restored_version': restored['version'],
+            'restored_source': restored['source'],
+            'restored_size': restored['size'],
+            'restored_checksum': restored['checksum'],
+            'restored_session_epoch': restored['sessionEpoch'],
+        })
+        print(f'node-b restored player {player["name"]} snapshot version={restored["version"]} source={restored["source"]} sessionEpoch={restored["sessionEpoch"]} and files match node-a', flush=True)
+    update_legacy_single_summary(ctx)
+    run_soak_hold(args, nas, ctx, {player['uuid']: client for player, client in zip(ctx.players, clients)})
+    parallel_map(
+        'node-b client DISCONNECTED',
+        lambda pair: client_disconnect(pair[0], pair[1], 120),
+        list(zip(clients, ctx.player_specs)),
+    )
     ctx.summary['timings']['client_b_seconds'] = round(time.monotonic() - started, 1)
-    uuid_b = info.get('uuid', '')
-    if uuid_b.lower() != player.lower():
-        raise RuntimeError(f'client B UUID {uuid_b} != client A UUID {player}')
-    placed_b = info.get('placed')
-    if placed_b != PLAYER_TARGET_B:
-        raise RuntimeError(f'client B placed {placed_b} != {PLAYER_TARGET_B}')
-    if ctx.restored_event is None or ctx.takeover_event is None or ctx.takeover_start_event is None:
-        raise RuntimeError('client B did not verify restored player data and takeover')
-    ctx.summary['client_b'] = {'name': info['name'], 'uuid': info['uuid'], 'placed': list(placed_b),
-                               'expected_spawn': list(PLAYER_SAVED_POSITION)}
+    update_legacy_single_summary(ctx)
     mark = nas.log_mark('node-b', server_b_log)
-    started = time.monotonic()
+    save_started = time.monotonic()
     send_console(nas, 'node-b', args, 'server-b', 'save-all flush')
     nas.wait_log('node-b', server_b_log, re.compile(r'Saved the game'), 180, 'node-b player save completion', offset=mark)
-    ctx.summary['timings']['node_b_save_all_seconds'] = round(time.monotonic() - started, 1)
+    ctx.summary['timings']['node_b_save_all_seconds'] = round(time.monotonic() - save_started, 1)
     nas.wait_log('node-b', server_b_log, commit_pattern(MAIN_CENTER, 800, 800), 120, 'node-b player chunk commit', offset=mark)
-    restored = ctx.restored_event
-    restored_version = restored['version']
-    new_event, text = wait_player_event(nas, 'node-b', server_b_log, parse_published, player,
-                                        lambda item: item['source'] == 'node-b' and item['version'] > restored_version,
-                                        120, 'node-b player-data republish')
-    failures = parse_player_failures(text, player)
-    if failures:
-        raise RuntimeError('node-b reported a fencing/failure event: ' + failures[-1])
-    if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
-        raise RuntimeError('node-b logged STARTUP_FAILED')
-    new_version = new_event['version']
-    new_source = new_event['source']
-    new_owner = new_event['owner']
-    new_epoch = new_event['sessionEpoch']
-    new_size = new_event['size']
-    new_checksum = new_event['checksum']
-    new_region = new_event['region']
-    new_retry = new_event['retry']
-    if new_version != 2:
-        raise RuntimeError('node-b PUBLISHED version=' + str(new_version) + ', expected 2: ' + new_event['line'])
-    if new_source != 'node-b' or new_owner != 'node-b':
-        raise RuntimeError('node-b PUBLISHED source/owner unexpected: ' + new_event['line'])
-    if new_epoch != 2:
-        raise RuntimeError('node-b PUBLISHED sessionEpoch=' + str(new_epoch) + ', expected 2: ' + new_event['line'])
-    if new_region != PLAYER_REGION:
-        raise RuntimeError('node-b PUBLISHED region=' + str(new_region) + ', expected ' + PLAYER_REGION + ': ' + new_event['line'])
-    if new_retry != 'false':
-        raise RuntimeError('node-b PUBLISHED retry=' + str(new_retry) + ', expected false on happy path: ' + new_event['line'])
-    if not re.fullmatch(r'[0-9a-f]{64}', new_checksum):
-        raise RuntimeError('node-b PUBLISHED checksum is not a SHA-256 hex digest: ' + new_event['line'])
+    deadline = time.monotonic() + 120
+    pending = {player['uuid']: player for player in ctx.players}
+    while pending:
+        text = nas.read_log('node-b', server_b_log)
+        if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
+            raise RuntimeError('node-b logged STARTUP_FAILED')
+        for uuid, player in list(pending.items()):
+            tag = player_tag(player)
+            failures = parse_player_failures(text, uuid)
+            if failures:
+                raise RuntimeError(f'node-b reported a fencing/failure event for {tag}: {failures[-1]}')
+            restored = player['restored']
+            events = [event for event in parse_published(text, uuid)
+                      if event['source'] == 'node-b' and event['version'] > restored['version']]
+            if not events:
+                continue
+            event = validate_node_b_republished_event(events[-1], player, restored)
+            player['republished'] = event
+            player.update({
+                'republished_version': event['version'],
+                'republished_source': event['source'],
+                'republished_owner': event['owner'],
+                'republished_session_epoch': event['sessionEpoch'],
+                'republished_size': event['size'],
+                'republished_checksum': event['checksum'],
+                'republished_region': event['region'],
+                'republished_retry': event['retry'],
+            })
+            pending.pop(uuid)
+        if pending:
+            if time.monotonic() >= deadline:
+                names = ', '.join(player['name'] for player in pending.values())
+                raise RuntimeError(f'timed out waiting for node-b player-data republish for: {names}; log tail:\n' + text[-4000:])
+            time.sleep(0.5)
+    republished_checksums = [player['republished']['checksum'] for player in ctx.players]
+    if len(set(republished_checksums)) != len(republished_checksums):
+        raise RuntimeError('two players republished the same node-b snapshot checksum; player snapshots are not independent: ' + str(republished_checksums))
+    text = nas.read_log('node-b', server_b_log)
     ready_pos = text.find('LOOM_WORLDSTORE_ONLINE_READY')
-    takeover_start_pos = text.find(ctx.takeover_start_event['line'])
-    takeover_pos = text.find(ctx.takeover_event['line'])
-    restored_pos = text.find(restored['line'])
-    published_pos = text.find(new_event['line'])
-    if min(ready_pos, takeover_start_pos, takeover_pos, restored_pos, published_pos) < 0:
-        raise RuntimeError('node-b log is missing READY, TAKEOVER or player-data lines')
-    if not (ready_pos < takeover_start_pos < takeover_pos < restored_pos < published_pos):
-        raise RuntimeError('node-b ordering invalid: ready=' + str(ready_pos) + ' takeover_start=' + str(takeover_start_pos)
-                           + ' takeover=' + str(takeover_pos) + ' restored=' + str(restored_pos) + ' published=' + str(published_pos))
-    data = ctx.summary['player_data']
-    start = ctx.takeover_start_event
-    takeover = ctx.takeover_event
-    data.update({
-        'takeover_previous_owner': start['previousOwner'],
-        'takeover_previous_epoch': start['previousEpoch'],
-        'takeover_owner': takeover['owner'],
-        'takeover_epoch': takeover['epoch'],
-        'takeover_region': takeover['region'],
-        'restored_version': restored['version'],
-        'restored_source': restored['source'],
-        'restored_size': restored['size'],
-        'restored_checksum': restored['checksum'],
-        'restored_session_epoch': restored['sessionEpoch'],
-        'node_b_files': ctx.player_files_b,
-        'files_match': True,
-        'republished_version': new_version,
-        'republished_source': new_source,
-        'republished_owner': new_owner,
-        'republished_session_epoch': new_epoch,
-        'republished_size': new_size,
-        'republished_checksum': new_checksum,
-        'republished_region': new_region,
-        'republished_retry': new_retry,
-    })
-    ctx.republished_event = new_event
-    print(f'node-b republished snapshot version={new_version} source={new_source} owner={new_owner} sessionEpoch={new_epoch} region={new_region}', flush=True)
+    for player in ctx.players:
+        tag = player_tag(player)
+        event = player['republished']
+        start = player['takeover_start']
+        takeover = player['takeover']
+        restored = player['restored']
+        positions = [ready_pos, text.find(start['line']), text.find(takeover['line']),
+                     text.find(restored['line']), text.find(event['line'])]
+        if min(positions) < 0:
+            raise RuntimeError(f'node-b log is missing READY, TAKEOVER or player-data lines for {tag}')
+        if not (positions[0] < positions[1] < positions[2] < positions[3] < positions[4]):
+            raise RuntimeError(f'node-b ordering invalid for {tag}: ready={positions[0]} takeover_start={positions[1]} takeover={positions[2]} restored={positions[3]} published={positions[4]}')
+        print(f'node-b republished player {player["name"]} snapshot version={event["version"]} source={event["source"]} owner={event["owner"]} sessionEpoch={event["sessionEpoch"]} region={event["region"]}', flush=True)
+    update_legacy_single_summary(ctx)
 
 
 def verify_fencing_invariants(args, nas, ctx):
     root = args.remote_root
-    player = ctx.player_uuid
+    texts = {node: nas.read_log(node, root + '/' + relative)
+             for node, relative in (('node-a', 'server-a/server.log'), ('node-b', 'server-b/server.log'))}
     violations = []
-    for node, relative in (('node-a', 'server-a/server.log'), ('node-b', 'server-b/server.log')):
-        text = nas.read_log(node, root + '/' + relative)
-        for line in parse_player_failures(text, player):
-            violations.append(node + ': ' + line)
+    for player in ctx.players:
+        tag = player_tag(player)
+        for node, text in texts.items():
+            for line in parse_player_failures(text, player['uuid']):
+                violations.append(f'{node}:{tag}: {line}')
+        skipped = parse_restore_skipped(texts['node-b'], player['uuid'])
+        if skipped:
+            raise RuntimeError(f'node-b logged RESTORE_SKIPPED for {tag} on the happy path: ' + str(skipped[-1]))
     if violations:
         raise RuntimeError('fencing/failure events on the happy path: ' + ' | '.join(violations[:5]))
-    node_b_text = nas.read_log('node-b', root + '/server-b/server.log')
-    skipped = parse_restore_skipped(node_b_text, player)
-    if skipped:
-        raise RuntimeError('node-b logged RESTORE_SKIPPED for the reconnected player on the happy path: ' + str(skipped[-1]))
-    if not ctx.republished_event or not ctx.restored_event or not ctx.takeover_event:
-        raise RuntimeError('fencing invariants require completed takeover/restore/republish')
-    if ctx.republished_event['version'] <= ctx.restored_event['version']:
-        raise RuntimeError('node-b republished version did not advance: ' + str(ctx.republished_event))
+    per_player_checks = []
+    for player in ctx.players:
+        tag = player_tag(player)
+        if not player['takeover'] or not player['restored'] or not player['republished']:
+            raise RuntimeError(f'fencing invariants require completed takeover/restore/republish for {tag}')
+        if player['republished']['version'] <= player['restored']['version']:
+            raise RuntimeError(f'node-b republished version did not advance for {tag}: ' + str(player['republished']))
+        per_player_checks.append({
+            'name': player['name'], 'uuid': player['uuid'],
+            'node_a_session_acquired_epoch': player['session_ownership']['epoch'],
+            'node_b_takeover_epoch': player['takeover']['epoch'],
+            'node_b_restored_session_epoch': player['restored']['sessionEpoch'],
+            'node_b_republished_version': player['republished']['version'],
+        })
     ctx.summary['forbidden_player_events'] = []
-    ctx.summary['fencing_checks'] = {
+    fencing = {
         'session_owner_epoch_fenced': True,
         'expected_version_cas': True,
         'region_authorized': True,
-        'node_a_session_acquired_epoch': ctx.node_a_session_event['epoch'],
-        'node_b_takeover_epoch': ctx.takeover_event['epoch'],
-        'node_b_restored_session_epoch': ctx.restored_event['sessionEpoch'],
-        'node_b_republished_version': ctx.republished_event['version'],
         'forbidden_events_absent_on': ['node-a', 'node-b'],
+        'players': per_player_checks,
     }
+    if len(ctx.players) == 1:
+        only = per_player_checks[0]
+        fencing.update({
+            'node_a_session_acquired_epoch': only['node_a_session_acquired_epoch'],
+            'node_b_takeover_epoch': only['node_b_takeover_epoch'],
+            'node_b_restored_session_epoch': only['node_b_restored_session_epoch'],
+            'node_b_republished_version': only['node_b_republished_version'],
+        })
+    ctx.summary['fencing_checks'] = fencing
     ctx.summary['checks'].append('fencing:no-forbidden-events')
-    print('no LOOM_PLAYER_DATA_FENCED/LOGIN_FENCED/TAKEOVER_FAILED/CLAIM_FAILED/PUBLISH_FAILED events on the happy path', flush=True)
+    if len(ctx.players) > 1:
+        for player in ctx.players:
+            ctx.summary['checks'].append('fencing:no-forbidden-events:' + player['name'])
+    update_legacy_single_summary(ctx)
+    print(f'no LOOM_PLAYER_DATA_FENCED/LOGIN_FENCED/TAKEOVER_FAILED/CLAIM_FAILED/PUBLISH_FAILED events on the happy path ({len(ctx.players)} players)', flush=True)
 
 
 def verify_blocks_on_node_b(args, nas, ctx):
     log_path = args.remote_root + '/server-b/server.log'
     send_console(nas, 'node-b', args, 'server-b', 'forceload add 12800 12800')
     time.sleep(1)
-    checks = (
-        ('NAS_PLAYER_FAILOVER_PLATFORM_STONE', f'execute in minecraft:overworld if block {PLATFORM_BLOCK[0]} {PLATFORM_BLOCK[1]} {PLATFORM_BLOCK[2]} minecraft:stone run say NAS_PLAYER_FAILOVER_PLATFORM_STONE'),
-        ('NAS_PLAYER_FAILOVER_GOLD_A', f'execute in minecraft:overworld if block {PLAYER_TARGET_A[0]} {PLAYER_TARGET_A[1]} {PLAYER_TARGET_A[2]} minecraft:gold_block run say NAS_PLAYER_FAILOVER_GOLD_A'),
-        ('NAS_PLAYER_FAILOVER_GOLD_B', f'execute in minecraft:overworld if block {PLAYER_TARGET_B[0]} {PLAYER_TARGET_B[1]} {PLAYER_TARGET_B[2]} minecraft:gold_block run say NAS_PLAYER_FAILOVER_GOLD_B'),
-    )
     verified = []
-    for token, command in checks:
-        mark = nas.log_mark('node-b', log_path)
-        send_console(nas, 'node-b', args, 'server-b', command)
-        nas.wait_log('node-b', log_path, re.compile(re.escape(token) + r'\b'), 60, f'node-b block check {token}', offset=mark)
-        verified.append(token)
+    platform_token = 'NAS_PLAYER_FAILOVER_PLATFORM_STONE'
+    mark = nas.log_mark('node-b', log_path)
+    command = (f'execute in minecraft:overworld if block {PLATFORM_BLOCK[0]} {PLATFORM_BLOCK[1]} {PLATFORM_BLOCK[2]} '
+               f'minecraft:stone run say {platform_token}')
+    send_console(nas, 'node-b', args, 'server-b', command)
+    nas.wait_log('node-b', log_path, re.compile(re.escape(platform_token) + r'\b'), 60, f'node-b block check {platform_token}', offset=mark)
+    verified.append(platform_token)
+    for spec, player in zip(ctx.player_specs, ctx.players):
+        if len(ctx.players) == 1:
+            token_a = 'NAS_PLAYER_FAILOVER_GOLD_A'
+            token_b = 'NAS_PLAYER_FAILOVER_GOLD_B'
+        else:
+            token_a = f'NAS_PLAYER_FAILOVER_GOLD_A_P{spec["index"] + 1}'
+            token_b = f'NAS_PLAYER_FAILOVER_GOLD_B_P{spec["index"] + 1}'
+        tokens = []
+        for token, coord in ((token_a, spec['target_a']), (token_b, spec['target_b'])):
+            mark = nas.log_mark('node-b', log_path)
+            command = (f'execute in minecraft:overworld if block {coord[0]} {coord[1]} {coord[2]} '
+                       f'minecraft:gold_block run say {token}')
+            send_console(nas, 'node-b', args, 'server-b', command)
+            nas.wait_log('node-b', log_path, re.compile(re.escape(token) + r'\b'), 60, f'node-b block check {token}', offset=mark)
+            verified.append(token)
+            tokens.append(token)
+        player['blocks_verified'] = tokens
     ctx.summary['blocks_verified'] = verified
-    print('node-b verified platform stone, gold block A and gold block B', flush=True)
+    update_legacy_single_summary(ctx)
+    print(f'node-b verified platform stone and {2 * len(ctx.players)} gold block(s) for {len(ctx.players)} player(s)', flush=True)
 
 
 def verify_node_cd_alive(args, nas, ctx):
@@ -1910,15 +2402,21 @@ def maybe_check_stale_node_a(args, nas, ctx):
         time.sleep(0.5)
     if outcome is None:
         raise RuntimeError('stale node-a did not fail startup within 300s: ' + nas.tail_log('node-a', log_path, 3000))
-    stale_published = parse_published(outcome, ctx.player_uuid) if ctx.player_uuid else []
+    stale_published = []
+    for player in ctx.players:
+        events = parse_published(outcome, player['uuid'])
+        for event in events:
+            stale_published.append((player, event))
     if stale_published:
-        raise RuntimeError('stale node-a published player data after failover: ' + str(stale_published[-1]))
+        player, event = stale_published[0]
+        raise RuntimeError(f'stale node-a published player data for {player_tag(player)} after failover: {event}')
     seconds = round(time.monotonic() - started, 1)
     ctx.stale_checked = True
     ctx.summary['stale_node_a'] = {
         'rejected': True,
         'ready': False,
         'seconds': seconds,
+        'players_checked': [player['name'] for player in ctx.players],
         'note': 'startup failed before READY; placement and lease rejection are implicit in the authority retry loop, no explicit denial log line is emitted; player-data publication is additionally session-owner/epoch and Region fenced by PR #42/#50',
     }
     print(f'stale node-a was not READY and failed startup in {seconds}s', flush=True)
@@ -1930,6 +2428,12 @@ def record_versions(args, ctx):
     ctx.summary['paperclip_sha256'] = sha256_file(args.paperclip)
     ctx.summary['relay_multiaddr'] = args.relay_multiaddr
     ctx.summary['relay_peer_id'] = args.relay_peer_id
+    ctx.summary['player_count'] = args.player_count
+    ctx.summary['max_players'] = MAX_PLAYERS
+    ctx.summary['soak_seconds_requested'] = args.soak_seconds
+    ctx.summary['paper_io_threads_requested'] = args.paper_io_threads
+    ctx.summary['node_b_local_authority_requested'] = args.node_b_local_authority
+    ctx.summary['fail_on_watchdog_requested'] = args.fail_on_watchdog
     ctx.summary['identity_source'] = 'identity_dir' if args.identity_dir is not None else 'generated'
     if args.identity_dir is not None:
         ctx.summary['identity_dir'] = str(args.identity_dir)
@@ -1987,6 +2491,7 @@ def validate_loom_fencing_source(args, ctx):
 
 
 def run(args, nas, ctx):
+    prepare_players(args, ctx)
     record_versions(args, ctx)
     validate_loom_fencing_source(args, ctx)
     preflight(args, nas, ctx)
@@ -2114,7 +2619,11 @@ def collect_evidence(args, nas, ctx):
     errors = []
     evidence = args.evidence_dir
     evidence.mkdir(parents=True, exist_ok=True)
-    for name in ('client-a.log', 'client-b.log', 'tunnel-node-a.log', 'tunnel-node-b.log'):
+    local_names = []
+    for name in list(getattr(ctx, 'client_logs', [])) + [tunnel.log_path.name for tunnel in ctx.tunnels] + ['tunnel-node-a.log', 'tunnel-node-b.log']:
+        if name and name not in local_names:
+            local_names.append(name)
+    for name in local_names:
         source = ctx.local_root / name
         if source.exists():
             try:
@@ -2167,7 +2676,11 @@ def write_summary(args, ctx):
 
 
 def print_diagnostics(args, nas, ctx):
-    for name in ('client-a.log', 'client-b.log', 'tunnel-node-a.log', 'tunnel-node-b.log'):
+    local_names = []
+    for name in list(getattr(ctx, 'client_logs', [])) + [tunnel.log_path.name for tunnel in ctx.tunnels] + ['tunnel-node-a.log', 'tunnel-node-b.log']:
+        if name and name not in local_names:
+            local_names.append(name)
+    for name in local_names:
         path = ctx.local_root / name
         if path.exists():
             lines = path.read_text(errors='replace').splitlines()
@@ -2214,6 +2727,10 @@ def parse_args():
     parser.add_argument('--supervisor-key', default=None,
                         help='remote path on node-b of the SSH key used by loom-failover; default <remote-root>/keys/node-b-supervisor')
     parser.add_argument('--server-port', type=int, default=25575)
+    parser.add_argument('--player-count', type=int, default=3,
+                        help=f'number of concurrent real client players (default: 3; 1 keeps the legacy single-player flow; max: {MAX_PLAYERS}, matching server max-players)')
+    parser.add_argument('--soak-seconds', type=float, default=0.0,
+                        help='optional soak hold: after all players reconnect/restore on node-b and before disconnect/republish, hold clients online this many seconds while checking node-b/client liveness and fencing (default: 0 = off)')
     parser.add_argument('--paper-io-threads', type=int, default=4,
                         help='write config/paper-global.yml chunk-system.io-threads and worker-threads for every server before startup (default: 4)')
     parser.add_argument('--node-b-local-authority', action='store_true',
@@ -2267,6 +2784,10 @@ def parse_args():
         parser.error('--ssh-port must be between 1 and 65535')
     if not (1 <= args.server_port <= 65535):
         parser.error('--server-port must be between 1 and 65535')
+    if not (1 <= args.player_count <= MAX_PLAYERS):
+        parser.error(f'--player-count must be between 1 and {MAX_PLAYERS} (server max-players={MAX_PLAYERS})')
+    if args.soak_seconds < 0:
+        parser.error('--soak-seconds must be non-negative')
     if args.paper_io_threads <= 0:
         parser.error('--paper-io-threads must be positive')
     if args.restore_timeout_ms <= 0:
@@ -2338,7 +2859,7 @@ def main():
         suffix = ''
         if watchdog_count:
             suffix = f'; WARNING: {watchdog_count} watchdog lines recorded in the test and stop window, strict M3 gate requires --fail-on-watchdog'
-        print(f'PASS: 4-node NAS real-client player-data fencing failover and reconnect verified over loom relay circuit; evidence={args.evidence_dir}{suffix}', flush=True)
+        print(f'PASS: 4-node NAS real-client player-data fencing failover and reconnect verified over loom relay circuit (players={args.player_count}); evidence={args.evidence_dir}{suffix}', flush=True)
         shutil.rmtree(local_root, ignore_errors=True)
         return
     ctx.summary['result'] = 'FAIL'
