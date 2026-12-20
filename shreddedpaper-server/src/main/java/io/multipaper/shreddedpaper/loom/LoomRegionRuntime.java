@@ -12,6 +12,7 @@ import mc.weavery.loom.region.TickLeaseGate;
 import org.slf4j.Logger;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -281,9 +282,10 @@ public final class LoomRegionRuntime implements AutoCloseable {
      * authorization failure (retain the write and mark it UNCONFIRMED), never a stale discard and
      * never a silent local commit.
      *
-     * <p>Expiry is deliberately not checked here: the authority's lease expiry is authoritative
-     * and a locally expired lease must still fail closed at the storage commit rather than being
-     * treated as a superseded epoch.</p>
+     * <p>Expiry is checked locally as defense-in-depth so an already-expired lease cannot reach
+     * any local confirmation (including the unchanged-payload shortcut). The authority's lease
+     * expiry remains authoritative and is rechecked inside WithWritableLease at the storage
+     * commit boundary.</p>
      */
     static void requireLocalWriteLease(LeaseTable leases, String nodeId, RegionId region, long expectedEpoch) {
         Lease lease = leases.get(region);
@@ -291,6 +293,11 @@ public final class LoomRegionRuntime implements AutoCloseable {
                 || lease.state() != Lease.State.LEADER) {
             throw new LoomWriteFence.AuthorizationFailureException(
                     "local lease does not authorize write epoch " + expectedEpoch + " for Region " + region,
+                    null, "LOCAL_LEASE");
+        }
+        if (!lease.expiresAt().isAfter(Instant.now())) {
+            throw new LoomWriteFence.AuthorizationFailureException(
+                    "local lease for Region " + region + " expired before write epoch " + expectedEpoch,
                     null, "LOCAL_LEASE");
         }
     }

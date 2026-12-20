@@ -483,16 +483,32 @@ public final class LoomWorldStoreOnline {
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         RegionId regionId = new RegionId(world, region.x, region.z);
         try {
+        WorldStoreClient client = client(config);
         byte[] payload = LoomWorldStoreCodec.encode(data);
         byte[] payloadDigest = digest(payload);
         byte[] knownDigest = DIGESTS.get(key);
-        if (knownDigest != null && Arrays.equals(knownDigest, payloadDigest)) {
-            // The journal already holds this exact payload; unchanged shutdown/auto-save writes
-            // do not need a new network round trip or head version.
+        if (knownDigest != null && Arrays.equals(knownDigest, payloadDigest)
+                && !UNCONFIRMED.containsKey(key)) {
+            // The journal already holds this exact payload, so no CommitChunk is needed and no
+            // new head version is allocated. The removed per-chunk AuthorizeWrite RPC used to
+            // validate lease/epoch/expiry even on this unchanged path; keep an authoritative
+            // read-only lease/epoch/expiry check before Moonrise finishes the local write.
+            try {
+                client.readRegionHead(regionId, epoch);
+            } catch (StatusRuntimeException exception) {
+                Status.Code code = exception.getStatus().getCode();
+                if (code == Status.Code.FAILED_PRECONDITION) {
+                    throw new LoomEpochTable.StaleWriteException(
+                            "shared authority rejected stale unchanged online WorldStore write epoch "
+                                    + epoch + " region " + regionId + ": " + exception.getStatus());
+                }
+                throw new IOException("WorldStore authority check failed: " + code, exception);
+            } catch (RuntimeException exception) {
+                throw new IOException("WorldStore authority check failed", exception);
+            }
             UNCONFIRMED.remove(key);
             return;
         }
-        WorldStoreClient client = client(config);
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
             for (int attempt = 0; attempt < 4; attempt++) {

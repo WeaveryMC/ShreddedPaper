@@ -139,6 +139,7 @@ chunk-system:
 
 - `io-threads` 影响 chunk 保存/加载的 I/O 并发；`worker-threads` 影响压缩/生成等 worker 任务；两者都应按节点核数与共享磁盘能力调整。
 - 提高并发不会放宽租约、epoch fencing、stale discard 或 UNCONFIRMED 失败语义；调整前应确认 authority/WorldStore 的 bbolt fsync 容量与 RPC 超时。
+- 未变化 payload 的 digest 短路只有在通过一次权威 `ReadRegionHead` 的 lease/epoch/过期校验后才会跳过 CommitChunk；旧 owner、过期 lease 或 sidecar 不可达不会变成静默本地提交。本地 authorizer 也会作为纵深防御拒绝已过期 lease。
 - 原始基线中每组 1232–1236 个 chunk 的停服保存受“单 I/O 线程 + 每变更 chunk 两次顺序 RPC”限制；现在每 chunk 仅保留一次 CommitChunk，但仍是一次 bbolt 事务/fsync。JVM 侧 `CommitBatch` 落地是下一步吞吐优化。
 - 启动日志会打印 `Paper is using X worker threads, Y I/O threads`；在线 WorldStore READY 时会额外提醒 Moonrise I/O 线程数过低（<4）。
 

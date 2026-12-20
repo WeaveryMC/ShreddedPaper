@@ -54,6 +54,12 @@ final class LoomRegionRuntimeLocalAuthorizationTest {
                 () -> LoomRegionRuntime.requireLocalWriteLease(leases, "node-b", region, 7));
         assertEquals("LOCAL_LEASE", wrongOwner.status());
 
+        leases.update(region, new Lease(7, NODE, Lease.State.LEADER, Instant.now().minusSeconds(1), 0));
+        LoomWriteFence.AuthorizationFailureException expired = assertThrows(
+                LoomWriteFence.AuthorizationFailureException.class,
+                () -> LoomRegionRuntime.requireLocalWriteLease(leases, NODE, region, 7));
+        assertEquals("LOCAL_LEASE", expired.status());
+
         leases.update(region, new Lease(7, NODE, Lease.State.FOLLOWER, Instant.now().plusSeconds(300), 0));
         assertThrows(LoomWriteFence.AuthorizationFailureException.class,
                 () -> LoomRegionRuntime.requireLocalWriteLease(leases, NODE, region, 7));

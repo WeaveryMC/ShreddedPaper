@@ -139,6 +139,7 @@ chunk-system:
 
 - `io-threads` controls chunk save/load I/O concurrency; `worker-threads` controls compression/generation worker tasks. Size both to the host cores and shared-disk capability.
 - Raising concurrency does not relax leases, epoch fencing, stale discard, or UNCONFIRMED failure semantics. Check the authority/WorldStore bbolt fsync capacity and RPC timeouts before raising it.
+- Unchanged payloads take the local digest shortcut only after an authoritative `ReadRegionHead` lease/epoch/expiry check; an old owner, expired lease, or unreachable sidecar cannot become a silent local commit. The local authorizer also rejects expired leases as defense-in-depth.
 - In the original baseline, a 1232–1236-chunk shutdown save was limited by one I/O thread plus two ordered RPCs per changed chunk. Each chunk now has one CommitChunk, but still pays one bbolt transaction/fsync. JVM-side `CommitBatch` is the next throughput step.
 - The startup log prints `Paper is using X worker threads, Y I/O threads`; online WorldStore READY also warns when the Moonrise I/O-thread count is below 4.
 

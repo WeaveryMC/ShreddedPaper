@@ -29,6 +29,9 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 final class LoomWorldStoreOnlineCommitTest {
@@ -110,6 +113,156 @@ final class LoomWorldStoreOnlineCommitTest {
         assertEquals(1, staticMap("HEADS").size());
         assertEquals(1, staticMap("DIGESTS").size());
         assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void unchangedPayloadStillRequiresAuthorityLeaseCheck() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class))).thenReturn(11L);
+        when(client.readRegionHead(any(RegionId.class), eq(3L)))
+                .thenReturn(new WorldStoreClient.RegionHead(11L, 0L, 3L, "node-a"));
+        staticSet("sharedClient", client);
+        CompoundTag data = payload("unchanged");
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data));
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data));
+
+        verify(client, times(1)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        verify(client, times(1)).readRegionHead(any(RegionId.class), eq(3L));
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+        assertEquals(1, staticMap("HEADS").size());
+        assertEquals(1, staticMap("DIGESTS").size());
+    }
+
+    @Test
+    void unchangedPayloadWithStaleAuthorityIsDiscardedAsStale() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class))).thenReturn(11L);
+        when(client.readRegionHead(any(RegionId.class), eq(3L)))
+                .thenThrow(new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("not owner")));
+        staticSet("sharedClient", client);
+        CompoundTag data = payload("unchanged-stale");
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data));
+        LoomEpochTable.StaleWriteException stale = assertThrows(LoomEpochTable.StaleWriteException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data));
+
+        assertTrue(stale.getMessage().contains("stale"));
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+        assertEquals(1, staticMap("HEADS").size());
+        assertEquals(1, staticMap("DIGESTS").size());
+        verify(client, times(1)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+    }
+
+    @Test
+    void unchangedPayloadWithExpiredOrUnavailableAuthorityIsRetainedAsUnconfirmed() throws Exception {
+        for (Status status : List.of(
+                Status.DEADLINE_EXCEEDED.withDescription("region lease expired"),
+                Status.UNAVAILABLE.withDescription("connection error"))) {
+            clearMaps();
+            WorldStoreClient client = mock(WorldStoreClient.class);
+            when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                    anyLong(), any(UUID.class), anyLong(), any(byte[].class))).thenReturn(11L);
+            when(client.readRegionHead(any(RegionId.class), eq(3L)))
+                    .thenThrow(new StatusRuntimeException(status));
+            staticSet("sharedClient", client);
+            CompoundTag data = payload("unchanged-retry-" + status.getCode());
+
+            assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data),
+                    status.toString());
+            assertThrows(IOException.class,
+                    () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data),
+                    status.toString());
+            assertEquals(1, staticMap("UNCONFIRMED").size(), status.toString());
+            assertEquals(1, staticMap("HEADS").size(), status.toString());
+            assertEquals(1, staticMap("DIGESTS").size(), status.toString());
+            verify(client, times(1)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                    any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        }
+    }
+
+    @Test
+    void unconfirmedKnownDigestIsNotClearedByShortCircuit() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class))).thenReturn(11L, 12L);
+        when(client.readRegionHead(any(RegionId.class), eq(3L)))
+                .thenReturn(new WorldStoreClient.RegionHead(11L, 0L, 3L, "node-a"));
+        staticSet("sharedClient", client);
+        CompoundTag data = payload("unconfirmed-known");
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data));
+        Object key = staticMap("DIGESTS").keySet().iterator().next();
+        staticMap("UNCONFIRMED").put(key, Boolean.TRUE);
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, data));
+
+        verify(client, times(2)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        verify(client, never()).readRegionHead(any(RegionId.class), anyLong());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+        assertEquals(12L, (Long) staticMap("HEADS").values().iterator().next());
+    }
+
+    @Test
+    void abortedConflictReadUpdatesHeadBeforeALaterStaleRejection() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class)))
+                .thenThrow(new StatusRuntimeException(Status.ABORTED.withDescription("conflict")))
+                .thenThrow(new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("stale epoch")));
+        byte[] otherPayload = LoomWorldStoreCodec.encode(payload("other"));
+        when(client.readChunk(any(RegionId.class), eq(8), eq(-8), eq(CHUNK_TYPE), eq(3L)))
+                .thenReturn(new WorldStoreClient.StoredChunk(7L, 3L, otherPayload));
+        staticSet("sharedClient", client);
+
+        LoomEpochTable.StaleWriteException stale = assertThrows(LoomEpochTable.StaleWriteException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("current")));
+
+        assertTrue(stale.getMessage().contains("stale"));
+        assertEquals(7L, (Long) staticMap("HEADS").values().iterator().next(),
+                "ABORTED recovery keeps the server-observed head for the next attempt");
+        assertTrue(staticMap("DIGESTS").isEmpty(), "the current payload was never confirmed");
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void abortedConflictReadFailureRetainsUnconfirmed() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class)))
+                .thenThrow(new StatusRuntimeException(Status.ABORTED.withDescription("conflict")));
+        when(client.readChunk(any(RegionId.class), eq(8), eq(-8), eq(CHUNK_TYPE), eq(3L)))
+                .thenThrow(new StatusRuntimeException(Status.UNAVAILABLE.withDescription("sidecar down")));
+        staticSet("sharedClient", client);
+
+        assertThrows(IOException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("conflict-read-fail")));
+        assertEquals(1, staticMap("UNCONFIRMED").size());
+        assertTrue(staticMap("DIGESTS").isEmpty());
+    }
+
+    @Test
+    void conflictingRetriesExhaustAndRetainUnconfirmed() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class)))
+                .thenThrow(new StatusRuntimeException(Status.ABORTED.withDescription("conflict")));
+        byte[] otherPayload = LoomWorldStoreCodec.encode(payload("other"));
+        when(client.readChunk(any(RegionId.class), eq(8), eq(-8), eq(CHUNK_TYPE), eq(3L)))
+                .thenReturn(new WorldStoreClient.StoredChunk(7L, 3L, otherPayload));
+        staticSet("sharedClient", client);
+
+        assertThrows(IOException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("exhaust")));
+        assertEquals(1, staticMap("UNCONFIRMED").size());
+        assertEquals(7L, (Long) staticMap("HEADS").values().iterator().next());
+        assertTrue(staticMap("DIGESTS").isEmpty());
+        verify(client, times(4)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
     }
 
     private static CompoundTag payload(String marker) {
