@@ -21,9 +21,13 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Replicates complete player-data snapshots for reconnect after a node failure. */
@@ -115,6 +119,31 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 LOGGER.error("LOOM_PLAYER_DATA_PUBLISH_FAILED player={} error={}", playerId, failure.toString(), failure);
             }
         });
+    }
+
+    /** Waits until snapshots queued before this call have completed their publish attempt. */
+    public static void awaitPublished(long timeoutMillis) {
+        LoomPlayerDataReplication runtime = instance;
+        if (runtime == null || runtime.closed) {
+            return;
+        }
+        final Future<?> barrier;
+        try {
+            barrier = runtime.executor.submit(() -> { });
+        } catch (RejectedExecutionException ignored) {
+            return;
+        }
+        try {
+            barrier.get(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while waiting for replicated player data publication", exception);
+        } catch (TimeoutException exception) {
+            barrier.cancel(false);
+            throw new IllegalStateException("timed out waiting for replicated player data publication", exception);
+        } catch (ExecutionException exception) {
+            throw new IllegalStateException("failed while waiting for replicated player data publication", exception.getCause());
+        }
     }
 
     /** Restores a newer snapshot from another node before the login reads player files. */

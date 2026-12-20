@@ -1,0 +1,13 @@
+--- a/net/minecraft/server/commands/SaveAllCommand.java
++++ b/net/minecraft/server/commands/SaveAllCommand.java
+@@ -27,6 +27,9 @@
+         boolean success = server.saveEverything(true, flush, true);
+         if (!success) {
+             throw ERROR_FAILED.create();
+         }
++        if (flush) { // ShreddedPaper - wait for replicated player data publication
++            io.multipaper.shreddedpaper.loom.LoomPlayerDataReplication.awaitPublished(10000L);
++        }
+ 
+         source.sendSuccess(() -> Component.translatable("commands.save.success"), true);
+         return Command.SINGLE_SUCCESS;
