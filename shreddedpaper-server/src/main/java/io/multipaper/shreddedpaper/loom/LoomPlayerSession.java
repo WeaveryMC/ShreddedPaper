@@ -299,6 +299,18 @@ public final class LoomPlayerSession implements AutoCloseable {
         JOINS.remove(playerId);
     }
 
+    /** Asynchronous login admission for replicated player-data restore; no session ownership moves. */
+    public static JoinAdmission beginReplicationJoin(MinecraftServer server, UUID playerId) {
+        Objects.requireNonNull(server, "server");
+        Objects.requireNonNull(playerId, "playerId");
+        if (!LoomPlayerDataReplication.enabled()) {
+            return null;
+        }
+        return new JoinAdmission(playerId, false,
+                LoomPlayerDataReplication.restoreForLogin(server, playerId)
+                        .thenApply(ignored -> new JoinContext(null, false, false)));
+    }
+
     public static void cancelJoin(UUID playerId, JoinAdmission admission) {
         JOINS.remove(playerId, admission);
     }

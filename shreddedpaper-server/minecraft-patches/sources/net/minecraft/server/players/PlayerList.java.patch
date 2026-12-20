@@ -26,6 +26,15 @@
          if (!player.getBukkitEntity().isPersistent()) return; // CraftBukkit
          player.lastSave = MinecraftServer.currentTick; // Paper - Incremental chunk and player saving
          this.playerIo.save(player);
+@@ -430,7 +_,8 @@
+         }
+ 
+         PlayerAdvancements advancements = player.getAdvancements(); // CraftBukkit
+         if (advancements != null) {
+             advancements.save();
+         }
++        io.multipaper.shreddedpaper.loom.LoomPlayerDataReplication.onPlayerSaved(player); // ShreddedPaper - replicate player data
+     }
 @@ -441,7 +_,7 @@
          ServerLevel level = player.level();
          player.awardStat(Stats.LEAVE_GAME);

@@ -17,7 +17,7 @@
  
      public PrepareSpawnTask(final MinecraftServer server, final com.mojang.authlib.GameProfile profile, final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener) {
          this.profile = profile;
-@@ -52,6 +55,16 @@
+@@ -52,6 +55,24 @@
  
      @Override
      public void start(final Consumer<Packet<?>> connection) {
@@ -27,6 +27,14 @@
 +            this.state = new PrepareSpawnTask.AwaitingPlayerSession(); // ShreddedPaper - never block the configuration thread
 +            return; // ShreddedPaper
 +        } // ShreddedPaper
++        if (io.multipaper.shreddedpaper.loom.LoomPlayerDataReplication.enabled()) { // ShreddedPaper
++            this.loomJoinAdmission = io.multipaper.shreddedpaper.loom.LoomPlayerSession.beginReplicationJoin( // ShreddedPaper
++                this.server, this.nameAndId.id()); // ShreddedPaper - never block the configuration thread
++            if (this.loomJoinAdmission != null) { // ShreddedPaper
++                this.state = new PrepareSpawnTask.AwaitingPlayerSession(); // ShreddedPaper
++                return; // ShreddedPaper
++            } // ShreddedPaper
++        } // ShreddedPaper
 +        this.startAfterAdmission(); // ShreddedPaper
 +    }
 +
@@ -34,7 +42,7 @@
          try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
              Optional<ValueInput> loadedData = this.server
                  .getPlayerList()
-@@ -116,6 +129,17 @@
+@@ -116,6 +137,17 @@
  
      @Override
      public boolean tick() {
@@ -52,7 +60,7 @@
          return switch (this.state) {
              case null -> false;
              case PrepareSpawnTask.Preparing preparing -> {
-@@ -128,13 +152,14 @@
+@@ -128,13 +160,14 @@
                  }
              }
              case PrepareSpawnTask.Ready ignored -> true;
@@ -69,7 +77,7 @@
          } else {
              throw new IllegalStateException("Player spawn was not ready");
          }
-@@ -147,6 +172,7 @@
+@@ -147,6 +180,7 @@
      }
  
      public void close() {
@@ -77,7 +85,7 @@
          if (this.state instanceof PrepareSpawnTask.Preparing preparing) {
              preparing.cancel();
          }
-@@ -264,7 +290,14 @@
+@@ -264,7 +298,14 @@
              this.spawnLevel.getChunkSource().addTicketWithRadius(TicketType.PLAYER_SPAWN, ChunkPos.containing(BlockPos.containing(this.spawnPosition)), 3);
          }
  
@@ -93,7 +101,7 @@
              ChunkPos spawnChunk = ChunkPos.containing(BlockPos.containing(this.spawnPosition));
              this.spawnLevel.waitForEntities(spawnChunk, 3);
              // Paper start - configuration api - possibly use legacy saved server player instance
-@@ -310,16 +343,33 @@
+@@ -310,16 +351,33 @@
                  }
                  // Paper end - Entity#getEntitySpawnReason
                  player.snapTo(this.spawnPosition, this.spawnAngle.x, this.spawnAngle.y);

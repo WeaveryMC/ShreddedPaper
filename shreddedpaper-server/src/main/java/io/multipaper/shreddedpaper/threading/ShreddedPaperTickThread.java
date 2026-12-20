@@ -100,6 +100,15 @@ public class ShreddedPaperTickThread extends TickThread {
                 failure.addSuppressed(throwable);
             }
         }
+        try {
+            io.multipaper.shreddedpaper.loom.LoomPlayerDataReplication.closeRuntime();
+        } catch (Throwable throwable) {
+            if (failure == null) {
+                failure = throwable;
+            } else {
+                failure.addSuppressed(throwable);
+            }
+        }
         io.multipaper.shreddedpaper.loom.LoomRegionRuntime runtime = io.multipaper.shreddedpaper.loom.LoomRegionRuntime.get();
         try {
             if (runtime != null) {
