@@ -3,6 +3,7 @@ package io.multipaper.shreddedpaper.loom;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import mc.weavery.loom.region.RegionId;
 import mc.weavery.loom.region.WorldStoreClient;
 import net.minecraft.nbt.CompoundTag;
@@ -26,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -49,6 +51,7 @@ final class LoomWorldStoreOnlineCommitTest {
         staticSet("sharedClient", null);
         ((AtomicBoolean) staticField("ENABLED")).set(true);
         ((AtomicBoolean) staticField("RESTORING")).set(false);
+        resetBatchConfig();
         clearMaps();
     }
 
@@ -56,6 +59,7 @@ final class LoomWorldStoreOnlineCommitTest {
     void disableOnlineWorldStore() throws Exception {
         staticSet("sharedClient", null);
         ((AtomicBoolean) staticField("ENABLED")).set(false);
+        resetBatchConfig();
         clearMaps();
     }
 
@@ -263,6 +267,110 @@ final class LoomWorldStoreOnlineCommitTest {
         assertTrue(staticMap("DIGESTS").isEmpty());
         verify(client, times(4)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
                 any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+    }
+
+    @Test
+    void batchPathCommitsThroughCommitBatch() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList())).thenReturn(List.of(7L));
+        staticSet("sharedClient", client);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch")));
+
+        verify(client, times(1)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        verify(client, never()).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        assertEquals(7L, (Long) staticMap("HEADS").values().iterator().next());
+        assertEquals(1, staticMap("DIGESTS").size());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void batchStaleIsDiscardedAsStale() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("not owner")));
+        staticSet("sharedClient", client);
+
+        assertThrows(LoomEpochTable.StaleWriteException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-stale")));
+
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+        assertTrue(staticMap("HEADS").isEmpty());
+        assertTrue(staticMap("DIGESTS").isEmpty());
+        verify(client, never()).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+    }
+
+    @Test
+    void batchConflictFallsBackToSingleChunkRecovery() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.ABORTED.withDescription("conflict")));
+        when(client.commitChunk(any(RegionId.class), anyInt(), anyInt(), any(WorldStoreClient.ChunkType.class),
+                anyLong(), any(UUID.class), anyLong(), any(byte[].class))).thenReturn(9L);
+        staticSet("sharedClient", client);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-conflict")));
+
+        verify(client, times(1)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        verify(client, times(1)).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        assertEquals(9L, (Long) staticMap("HEADS").values().iterator().next());
+        assertEquals(1, staticMap("DIGESTS").size());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void batchUnavailableRetriesThenSucceeds() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.UNAVAILABLE.withDescription("connection error")))
+                .thenReturn(List.of(5L));
+        staticSet("sharedClient", client);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-retry")));
+
+        verify(client, times(2)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        verify(client, never()).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        assertEquals(5L, (Long) staticMap("HEADS").values().iterator().next());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void batchUnavailableTwiceRetainsUnconfirmed() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.UNAVAILABLE.withDescription("connection error")));
+        staticSet("sharedClient", client);
+
+        assertThrows(IOException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-unavailable")));
+
+        verify(client, times(2)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        assertEquals(1, staticMap("UNCONFIRMED").size());
+        assertTrue(staticMap("HEADS").isEmpty());
+        assertTrue(staticMap("DIGESTS").isEmpty());
+    }
+
+    private static void resetBatchConfig() {
+        ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
+        config.worldStoreBatchCommitEnabled = false;
+        config.worldStoreBatchMaxEntries = 32;
+        config.worldStoreBatchMaxDelayMillis = 2;
+    }
+
+    private static void enableBatch(int maxEntries, int delayMillis) {
+        ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
+        config.worldStoreBatchCommitEnabled = true;
+        config.worldStoreBatchMaxEntries = maxEntries;
+        config.worldStoreBatchMaxDelayMillis = delayMillis;
     }
 
     private static CompoundTag payload(String marker) {

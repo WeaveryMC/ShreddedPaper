@@ -104,7 +104,7 @@ public final class LoomWorldStoreOnline {
             }
             ENABLED.set(true);
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_READY targets={} chunkHeads={}", targets.size(), HEADS.size());
-            logMoonriseIoThreadAdvice();
+            logMoonriseIoThreadAdvice(config);
         } catch (RuntimeException failure) {
             ENABLED.set(false);
             server.abnormalExit = true;
@@ -118,8 +118,8 @@ public final class LoomWorldStoreOnline {
         }
     }
 
-    /** Logs a one-time configuration hint without changing Moonrise defaults or failing startup. */
-    private static void logMoonriseIoThreadAdvice() {
+    /** Logs one-time configuration hints without changing Moonrise defaults or failing startup. */
+    private static void logMoonriseIoThreadAdvice(ShreddedPaperConfiguration.Loom config) {
         try {
             int configured = GlobalConfiguration.get().chunkSystem.ioThreads;
             int effective = Math.max(1, configured);
@@ -127,6 +127,11 @@ public final class LoomWorldStoreOnline {
                 LOGGER.warn("Loom online WorldStore is using {} Moonrise I/O thread(s); set chunk-system.io-threads"
                         + " in config/paper-global.yml to at least 4 (and worker-threads for the host core count)"
                         + " to parallelize chunk save/shutdown writes", effective);
+            }
+            if (config.worldStoreBatchCommitEnabled && effective < 2) {
+                LOGGER.warn("Loom WorldStore batch commit is enabled but only {} Moonrise I/O thread is active;"
+                        + " batching requires chunk-system.io-threads >= 2 (4+ recommended) to collect entries",
+                        effective);
             }
         } catch (RuntimeException ignored) {
             // Global configuration is optional in focused tests; advice must never fail startup.
@@ -175,6 +180,16 @@ public final class LoomWorldStoreOnline {
         }
         if (config.rpcTimeoutMillis <= 0 || config.leaseDurationMillis <= 0) {
             throw new IllegalArgumentException("online WorldStore requires positive RPC and lease durations");
+        }
+        if (config.worldStoreBatchCommitEnabled) {
+            if (config.worldStoreBatchMaxEntries < 1
+                    || config.worldStoreBatchMaxEntries > LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES) {
+                throw new IllegalArgumentException("loom.world-store-batch-max-entries must be 1.."
+                        + LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES);
+            }
+            if (config.worldStoreBatchMaxDelayMillis < 0 || config.worldStoreBatchMaxDelayMillis > 100) {
+                throw new IllegalArgumentException("loom.world-store-batch-max-delay-millis must be 0..100");
+            }
         }
         Set<RegionPos> centers = LoomWorldStoreAutoSave.parseRegions(config.ownedRegions, "loom.owned-regions");
         if (centers.isEmpty()) {
@@ -511,6 +526,24 @@ public final class LoomWorldStoreOnline {
         }
         synchronized (LOCKS[(key.hashCode() & Integer.MAX_VALUE) % LOCKS.length]) {
             long previous = HEADS.getOrDefault(key, 0L);
+            if (config.worldStoreBatchCommitEnabled) {
+                int maxEntries = Math.max(1, Math.min(config.worldStoreBatchMaxEntries,
+                        LoomWorldStoreBatchCommitter.MAX_BATCH_ENTRIES));
+                long windowNanos = TimeUnit.MILLISECONDS.toNanos(
+                        Math.max(0L, Math.min(config.worldStoreBatchMaxDelayMillis, 100L)));
+                try {
+                    long sequence = LoomWorldStoreBatchCommitter.commit(client, regionId, epoch,
+                            chunkX, chunkZ, type, UUID.randomUUID(), previous, payload, maxEntries, windowNanos);
+                    if (sequence <= previous) {
+                        throw new IOException("WorldStore batch returned a non-advancing sequence " + sequence);
+                    }
+                    recordOnlineCommitted(key, world, region, chunkX, chunkZ, type, epoch, sequence, payloadDigest);
+                    return;
+                } catch (LoomWorldStoreBatchCommitter.RetryIndividuallyException retry) {
+                    // The whole atomic batch rolled back on a sequence conflict. Retry this chunk
+                    // alone through the existing conflict-recovery loop below; never discard it.
+                }
+            }
             for (int attempt = 0; attempt < 4; attempt++) {
                 UUID operationId = UUID.randomUUID();
                 try {
@@ -575,6 +608,16 @@ public final class LoomWorldStoreOnline {
             }
             throw new IOException("WorldStore commit failed", failure);
         }
+    }
+
+    private static void recordOnlineCommitted(ChunkKey key, String world, RegionPos region, int chunkX, int chunkZ,
+                                              WorldStoreClient.ChunkType type, long epoch, long sequence,
+                                              byte[] payloadDigest) {
+        HEADS.put(key, sequence);
+        DIGESTS.put(key, payloadDigest);
+        UNCONFIRMED.remove(key);
+        LOGGER.info("LOOM_WORLDSTORE_ONLINE_COMMITTED world={} region={},{} chunk={},{} type={} epoch={} sequence={}",
+                world, region.x, region.z, chunkX, chunkZ, type, epoch, sequence);
     }
 
     /** Records a failed fenced write even when it failed before reaching the WorldStore commit hook. */
