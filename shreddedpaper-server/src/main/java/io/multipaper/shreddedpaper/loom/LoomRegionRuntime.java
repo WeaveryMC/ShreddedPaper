@@ -33,11 +33,6 @@ public final class LoomRegionRuntime implements AutoCloseable {
     private final LeaseTable leases;
     private final LeaseCoordinator coordinator;
     private final TickLeaseGate gate;
-    /**
-     * Retained because the Region-scoped write authorizer installed for every ticked Region calls
-     * {@link RegionControlClient#authorizeWrite}. {@link LeaseCoordinator#close()} owns closing it.
-     */
-    private final RegionControlClient client;
     private final RegionOwnership ownership;
     private final String nodeId;
     /** Lease epoch each locked Region's local write fence was armed with. */
@@ -59,13 +54,12 @@ public final class LoomRegionRuntime implements AutoCloseable {
         RegionControlClient client = new RegionControlClient(config.sidecarAddress, config.nodeId,
                 Duration.ofMillis(config.leaseDurationMillis), Duration.ofMillis(config.rpcTimeoutMillis));
         LeaseTable leases = new LeaseTable(config.nodeId, Duration.ofMillis(config.tickSafetyMarginMillis));
-        // Under write bursts the shared control stream can delay renewals behind authorizer calls.
-        // Renew no later than halfway through the lease so 2s of RPC latency cannot expire it.
+        // Renew no later than halfway through the lease so RPC latency cannot expire it.
         long renewalMarginMillis = Math.max(config.renewalMarginMillis, config.leaseDurationMillis / 2L);
         LeaseCoordinator coordinator = new LeaseCoordinator(client, leases,
                 Duration.ofMillis(config.renewalIntervalMillis), Duration.ofMillis(renewalMarginMillis));
         instance = new LoomRegionRuntime(leases, coordinator, new TickLeaseGate(coordinator, leases,
-                Duration.ofMillis(config.acquisitionTimeoutMillis), LOGGER::warn), client, config.nodeId, ownership);
+                Duration.ofMillis(config.acquisitionTimeoutMillis), LOGGER::warn), config.nodeId, ownership);
         LOGGER.warn("Loom Region tick guard is enabled for node {} using a local sidecar. "
                 + "This does not yet replicate Minecraft chunks or entities between JVMs.", config.nodeId);
         if (ownership.restricted()) {
@@ -79,11 +73,10 @@ public final class LoomRegionRuntime implements AutoCloseable {
     }
 
     private LoomRegionRuntime(LeaseTable leases, LeaseCoordinator coordinator, TickLeaseGate gate,
-                              RegionControlClient client, String nodeId, RegionOwnership ownership) {
+                              String nodeId, RegionOwnership ownership) {
         this.leases = leases;
         this.coordinator = coordinator;
         this.gate = gate;
-        this.client = client;
         this.ownership = ownership;
         this.nodeId = Objects.requireNonNull(nodeId, "node id");
     }
@@ -125,13 +118,15 @@ public final class LoomRegionRuntime implements AutoCloseable {
 
     /**
      * Waits for the complete lease footprint, then arms the local write fence for that footprint:
-     * the Region scope gets a Region-scoped remote authorizer and its epoch is activated. Only
-     * after both are in place is the caller allowed to tick.
+     * the Region scope gets a Region-scoped authorizer that checks the local lease table at the
+     * storage commit boundary and its epoch is activated. Only after both are in place is the
+     * caller allowed to tick. The shared authority remains authoritative: CommitChunk/CommitBatch
+     * revalidate the same lease and epoch inside WithWritableLease before admitting the write.
      *
      * <p>Ownership and acquisition failures complete the future exceptionally with
      * {@link RegionNotAssignedException}. Empty Regions isolate that outcome; an occupied Region
      * must fail stop rather than freeze its players. The returned future never performs a blocking
-     * RPC itself: the authorizer runs later at the storage commit boundary.</p>
+     * RPC itself: the local lease check runs later at the storage commit boundary.</p>
      */
     public CompletableFuture<Void> awaitWritable(String world, RegionPos center) {
         RegionId centerId = new RegionId(world, center.x, center.z);
@@ -222,8 +217,8 @@ public final class LoomRegionRuntime implements AutoCloseable {
     /**
      * Arms the whole lock footprint, not only the center: a Region tick writes into its 3x3
      * footprint, so those writes must be authorized by the same lease epoch.
-     * {@link LoomWriteFence#armRegion} installs the Region authorizer and the epoch under one
-     * Region write fence, so no commit can observe the epoch without the authorizer.
+     * {@link LoomWriteFence#armSharedRegion} installs the local-lease authorizer and the epoch
+     * under one Region write fence, so no commit can observe the epoch without the authorizer.
      */
     private synchronized void armWriteFence(RegionId center) {
         if (this.closed) {
@@ -268,13 +263,35 @@ public final class LoomRegionRuntime implements AutoCloseable {
                     LoomWriteFence.armSharedRegion(region.world(), region.x(), region.z(), lease.epoch(),
                             expectedGeneration, this, () -> requireLeaseForArming(authorizedRegion, lease.epoch()),
                             (writeWorld, chunkX, chunkZ, epoch) ->
-                                    this.client.authorizeWrite(authorizedRegion, epoch));
+                                    requireLocalWriteLease(this.leases, this.nodeId, authorizedRegion, epoch));
                 } catch (IllegalArgumentException | LoomEpochTable.FenceGenerationException exception) {
                     throw new RegionNotAssignedException(center.world(), region.x(), region.z(),
                             "local write fence changed while arming lease epoch " + lease.epoch(), exception);
                 }
             }
             this.armedLeaseEpochs.put(region, lease.epoch());
+        }
+    }
+
+    /**
+     * Local pre-commit ownership check for the online chunk-save path. It replaces the old
+     * per-chunk {@code AuthorizeWrite} RPC: the shared authority still validates the same lease
+     * and epoch inside CommitChunk/CommitBatch's {@code WithWritableLease} before admitting the
+     * write, so a stale or expired lease cannot commit. A local mismatch here is always an
+     * authorization failure (retain the write and mark it UNCONFIRMED), never a stale discard and
+     * never a silent local commit.
+     *
+     * <p>Expiry is deliberately not checked here: the authority's lease expiry is authoritative
+     * and a locally expired lease must still fail closed at the storage commit rather than being
+     * treated as a superseded epoch.</p>
+     */
+    static void requireLocalWriteLease(LeaseTable leases, String nodeId, RegionId region, long expectedEpoch) {
+        Lease lease = leases.get(region);
+        if (lease == null || lease.epoch() != expectedEpoch || !nodeId.equals(lease.owner())
+                || lease.state() != Lease.State.LEADER) {
+            throw new LoomWriteFence.AuthorizationFailureException(
+                    "local lease does not authorize write epoch " + expectedEpoch + " for Region " + region,
+                    null, "LOCAL_LEASE");
         }
     }
 

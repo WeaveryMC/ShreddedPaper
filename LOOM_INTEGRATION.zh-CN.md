@@ -127,6 +127,21 @@ loom:
 python3 -I scripts/test_worldstore_startup_restore.py /path/to/shreddedpaper-paperclip.jar /path/to/loom /path/to/java
 ```
 
+## 在线保存性能建议（M3）
+
+在线 WorldStore 写穿下，每个变更 chunk 的本地租约/epoch 检查在 JVM 内完成，权威租约/epoch 仍由 sidecar/authority 在 CommitChunk 的 `WithWritableLease` 内再次校验；不要把 sidecar 不可达变成静默本地提交。Moonrise 的 I/O 线程默认值偏保守：`chunk-system.io-threads: -1` 会被视为 1，所有 chunk 保存请求在该 I/O 线程上串行执行。建议在 `config/paper-global.yml` 中按节点核数显式配置：
+
+```yaml
+chunk-system:
+  io-threads: 4   # 建议 4；8 核以上可考虑 4–8
+  worker-threads: 4
+```
+
+- `io-threads` 影响 chunk 保存/加载的 I/O 并发；`worker-threads` 影响压缩/生成等 worker 任务；两者都应按节点核数与共享磁盘能力调整。
+- 提高并发不会放宽租约、epoch fencing、stale discard 或 UNCONFIRMED 失败语义；调整前应确认 authority/WorldStore 的 bbolt fsync 容量与 RPC 超时。
+- 原始基线中每组 1232–1236 个 chunk 的停服保存受“单 I/O 线程 + 每变更 chunk 两次顺序 RPC”限制；现在每 chunk 仅保留一次 CommitChunk，但仍是一次 bbolt 事务/fsync。JVM 侧 `CommitBatch` 落地是下一步吞吐优化。
+- 启动日志会打印 `Paper is using X worker threads, Y I/O threads`；在线 WorldStore READY 时会额外提醒 Moonrise I/O 线程数过低（<4）。
+
 ## 限制
 
 这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、level 元数据或插件状态。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
