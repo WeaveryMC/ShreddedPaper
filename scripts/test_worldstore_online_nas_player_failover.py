@@ -44,7 +44,8 @@ PR #42 JVM fencing):
   1. deploy or verify the M3 ShreddedPaper jar (JVM fencing) and Loom PR #51
      binaries on all nodes; reject a local Loom checkout without Claim/Takeover,
      playerDataFormatVersion=2 or --relay/--hole-punch/--wait-for-relay/
-     relay_address; with --identity-dir the fixed relay/coordinator/node-a..d
+     --authority-timeout/relay_address/authority_timeout_ms; with
+     --identity-dir the fixed relay/coordinator/node-a..d
      keys are uploaded (peer IDs are derived with loom-transport id), otherwise
      fresh identities are generated and the summary warns that the VPS relay
      ACL must include relay_acl_peers; coordinator metadata assigns 100,100 to
@@ -62,7 +63,8 @@ PR #42 JVM fencing):
      node-b same-host sidecar at coordinator /ip4/127.0.0.1/udp/<listen-port>/
      quic-v1/p2p/<coordinator-peer> while keeping node-b --relay/--hole-punch
      relay registration; node-a/node-c/node-d stay on the relay circuit), run
-     with --player-sessions --relay --hole-punch --wait-for-relay 30s, and
+     with --player-sessions --relay --hole-punch --wait-for-relay 30s
+     --authority-timeout 30s (>= JVM rpc-timeout-millis 15000), and
      node-a/node-c/node-d start online WorldStore servers; node-b stays standby;
   3. --player-count real LoomRealPlayerClient JVMs (default 3; player 0 keeps
      12806,101,12806; additional players use 5-block-offset zones in the same
@@ -190,6 +192,9 @@ summary warns about the ACL).  --paperclip must be a ShreddedPaper PR #42 JVM
 fencing build; --loom must be a Loom checkout at PR #49/#51 (fencing + static
 relay support) and is checked for playerDataFormatVersion=2, Claim/Takeover/
 QueryPlayerData and --relay/--hole-punch/--wait-for-relay/relay_address.
+The sidecar also requires --authority-timeout (configured 30s) and reports
+authority_timeout_ms >= 15000 so the proxy timeout cannot undercut the JVM
+rpc-timeout-millis (t30 node-d 5s-vs-15s DEADLINE root cause).
 --skip-deploy requires pre-deployed M3 fencing+relay binaries at --remote-bin
 and the PR #42 paperclip jar at <remote-root>/common/paperclip.jar.  For strict
 watchdog reruns pair --paper-io-threads (default 4) with a ShreddedPaper build
@@ -694,6 +699,8 @@ def update_legacy_single_summary(ctx):
 
 
 IDENTITY_KEY_NAMES = ('relay', 'coordinator') + NODE_NAMES
+SIDECAR_AUTHORITY_TIMEOUT = '30s'
+SIDECAR_RPC_TIMEOUT_MIN_MS = 15000
 
 
 def validate_identity_dir(identity_dir):
@@ -787,13 +794,20 @@ def validate_loopback_direct_address(address, port, peer_id, forbidden_hosts=())
 def parse_sidecar_startup(text, node_peer, relay_multiaddr, forbidden_hosts=()):
     grpc_match = re.search(r'"grpc_address"\s*:\s*"([^"]+)"', text)
     relay_match = re.search(r'"relay_address"\s*:\s*"([^"]+)"', text)
+    timeout_match = re.search(r'"authority_timeout_ms"\s*:\s*(\d+)', text)
+    if not timeout_match:
+        raise RuntimeError('sidecar startup JSON lacks authority_timeout_ms; deploy Loom with configurable --authority-timeout (t35)')
+    authority_timeout_ms = int(timeout_match.group(1))
+    if authority_timeout_ms < SIDECAR_RPC_TIMEOUT_MIN_MS:
+        raise RuntimeError('sidecar authority_timeout_ms ' + str(authority_timeout_ms) + ' is shorter than JVM rpc-timeout-millis ' + str(SIDECAR_RPC_TIMEOUT_MIN_MS))
     relay_address = relay_match.group(1) if relay_match else None
     if relay_address:
         validate_relay_circuit(relay_address, node_peer, relay_multiaddr, 'sidecar relay_address', forbidden_hosts)
     return {'grpc_address': grpc_match.group(1) if grpc_match else None,
             'relay_address': relay_address,
             'relay_registered': relay_address is not None,
-            'relay_peer_id': node_peer}
+            'relay_peer_id': node_peer,
+            'authority_timeout_ms': authority_timeout_ms}
 
 
 def resolve_identity_peers(transport_bin, keys_dir, names):
@@ -1489,8 +1503,10 @@ def deploy(args, nas, ctx):
         raise RuntimeError('deployed loom-sidecar lacks --player-sessions; deploy Loom PR #50 (a4c2954f) or newer')
     if 'wait-for-relay' not in sidecar_help or 'hole-punch' not in sidecar_help or 'relay' not in sidecar_help:
         raise RuntimeError('deployed loom-sidecar lacks PR #51 relay flags (--relay/--hole-punch/--wait-for-relay)')
+    if 'authority-timeout' not in sidecar_help:
+        raise RuntimeError('deployed loom-sidecar lacks --authority-timeout (t35); deploy the sidecar timeout/observability build')
     ctx.summary['coordinator_flags_verified'] = ['player-session-store', 'coordinator-metadata', 'relay', 'hole-punch', 'wait-for-relay']
-    ctx.summary['sidecar_flags_verified'] = ['player-sessions', 'relay', 'hole-punch', 'wait-for-relay']
+    ctx.summary['sidecar_flags_verified'] = ['player-sessions', 'relay', 'hole-punch', 'wait-for-relay', 'authority-timeout']
     for node in NODE_NAMES:
         key_remote = keys + '/' + node + '.key'
         nas.upload(node, keys_dir / (node + '.key'), key_remote)
@@ -1707,7 +1723,7 @@ def start_sidecars(args, nas, ctx):
         command = ' '.join([sidecar, '--identity', identity, '--node-id', node,
                             '--authority', shlex.quote(authority), '--player-sessions',
                             '--relay', shlex.quote(args.relay_multiaddr), '--hole-punch',
-                            '--wait-for-relay', '30s',
+                            '--wait-for-relay', '30s', '--authority-timeout', SIDECAR_AUTHORITY_TIMEOUT,
                             '--listen', '/ip4/0.0.0.0/udp/0/quic-v1', '--grpc', '127.0.0.1:50051'])
         start_detached(nas, node, args, command, root + '/sidecar.log', root + '/sidecar.pid')
     sidecar_relay = {}
@@ -1735,6 +1751,7 @@ def start_sidecars(args, nas, ctx):
     ctx.summary['node_b_relay_registered'] = bool(sidecar_relay['node-b']['relay_registered'])
     ctx.summary['sidecar_flags_runtime'] = {'authority': ctx.authority, 'authorities': sidecar_authorities,
                                              'relay': args.relay_multiaddr, 'hole_punch': True, 'wait_for_relay': '30s',
+                                             'authority_timeout': SIDECAR_AUTHORITY_TIMEOUT,
                                              'node_b_authority_mode': ctx.summary['node_b_authority_mode']}
     no_easytier = True
     checked_addresses = [ctx.authority] + list(sidecar_authorities.values())
@@ -2764,19 +2781,22 @@ def validate_loom_fencing_source(args, ctx):
         coordinator_source = coordinator_go.read_text(errors='replace')
         sidecar_source = sidecar_go.read_text(errors='replace')
         for label, text in (('coordinator', coordinator_source), ('sidecar', sidecar_source)):
-            for marker in ('"wait-for-relay"', '"hole-punch"', '"relay"', 'relay_address'):
+            markers = ('"wait-for-relay"', '"hole-punch"', '"relay"', 'relay_address')
+            if label == 'sidecar':
+                markers += ('"authority-timeout"', 'authority_timeout_ms')
+            for marker in markers:
                 if marker not in text:
                     relay_missing.append(label + ':' + marker)
     if missing:
         raise RuntimeError('--loom lacks Loom PR #49/#50 player-data fencing (build from a4c2954f or newer); missing: ' + ', '.join(missing))
     if relay_missing:
-        raise RuntimeError('--loom lacks Loom PR #51 static relay support (--relay/--hole-punch/--wait-for-relay/relay_address); missing: ' + ', '.join(relay_missing))
+        raise RuntimeError('--loom lacks Loom PR #51 relay / t35 authority-timeout support (--relay/--hole-punch/--wait-for-relay/relay_address/--authority-timeout/authority_timeout_ms); missing: ' + ', '.join(relay_missing))
     ctx.summary['loom_fencing_source_verified'] = True
     ctx.summary['loom_relay_source_verified'] = True
     ctx.summary['loom_fencing_markers'] = ['playerDataFormatVersion=2', 'Claim', 'Takeover', 'QueryPlayerData']
-    ctx.summary['loom_relay_markers'] = ['relay', 'hole-punch', 'wait-for-relay', 'relay_address']
+    ctx.summary['loom_relay_markers'] = ['relay', 'hole-punch', 'wait-for-relay', 'relay_address', 'authority-timeout', 'authority_timeout_ms']
     ctx.summary['loom_fencing_reference'] = 'Loom PR #50 a4c2954f (Claim/Takeover/expected-version/Region fencing)'
-    ctx.summary['loom_relay_reference'] = 'Loom PR #51 2778894 (static relay/DCUtR/wait-for-relay/relay_address)'
+    ctx.summary['loom_relay_reference'] = 'Loom PR #51 2778894 + t35 authority-timeout/observability (configurable sidecar proxy timeout)'
     ctx.summary['jvm_fencing_required'] = 'ShreddedPaper PR #42 (JVM claim/takeover, owner/sessionEpoch/expectedVersion/region)'
     print('local Loom source has PR #49/#50 fencing and PR #51 static relay markers', flush=True)
 
