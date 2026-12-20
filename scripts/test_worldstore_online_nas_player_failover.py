@@ -46,7 +46,14 @@ Fault injection (t44, all opt-in; default happy path unchanged):
     + PUBLISHED v2 flow continues.  summary.fault_injection.rpo_online_kill
     records the last-published baseline, restored version, unsaved targets,
     client disruption and explicit rpo_zero_claimed=false; this never claims
-    RPO=0.
+    RPO=0.  Restored file validation in this mode uses the RESTORED authority
+    snapshot identity (version/source/size/checksum vs last PUBLISHED), exact
+    three-file structure and local marker authority fields; node-a baseline
+    hashes are informational and kill-time node-a live files are never
+    compared.  Normal non-RPO mode keeps byte-for-byte file equality unless
+    the product logs LOOM_PLAYER_DATA_WORLD_REMAP (PR #54), in which case
+    authority snapshot identity + three-file/marker validation is used and the
+    remap is recorded in summary file_validation/world_remap.
   * --fault-bad-snapshot [--fault-bad-snapshot-kind marker|data|stats|both]
     [--fault-bad-snapshot-player N]: after normal node-b PUBLISHED v2, tamper
     the selected player's local marker/snapshot artifact on node-b (backed up
@@ -334,6 +341,7 @@ TAKEOVER_MARKER = 'LOOM_PLAYER_DATA_TAKEOVER '
 RESTORED_MARKER = 'LOOM_PLAYER_DATA_RESTORED '
 PUBLISHED_MARKER = 'LOOM_PLAYER_DATA_PUBLISHED '
 RESTORE_SKIPPED_MARKER = 'LOOM_PLAYER_DATA_RESTORE_SKIPPED '
+WORLD_REMAP_MARKER = 'LOOM_PLAYER_DATA_WORLD_REMAP '
 BATCH_COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED '
 COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_COMMITTED '
 FAULT_BAD_SNAPSHOT_INVALID_MARKERS = (
@@ -796,6 +804,10 @@ def legacy_player_data_summary(player):
             'restored_session_epoch': restored['sessionEpoch'],
             'node_b_files': player['node_b_files'],
             'files_match': player['files_match'],
+            'files_match_basis': player.get('files_match_basis'),
+            'files_byte_equal_to_node_a_baseline': player.get('files_byte_equal_to_node_a_baseline'),
+            'world_remap': player.get('world_remap'),
+            'file_validation': player.get('file_validation'),
         })
     if player['republished'] is not None:
         event = player['republished']
@@ -1525,6 +1537,91 @@ def assert_player_files_match(source_files, restored_files, player):
         if left != right:
             details.append(f'{path}: node-a={left} node-b={right}')
     raise RuntimeError(f'restored player files differ for {player}: ' + '; '.join(details[:10]))
+
+
+def parse_world_remap_events(text, player):
+    events = []
+    for item in parse_marker_events(text, WORLD_REMAP_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'],
+                       'sourceWorld': fields.get('sourceWorld', ''),
+                       'sourceDimension': fields.get('sourceDimension', ''),
+                       'targetWorld': fields.get('targetWorld', ''),
+                       'targetDimension': fields.get('targetDimension', '')})
+    return events
+
+
+def read_player_marker(nas, node, args, directory, player_uuid):
+    path = player_artifact_paths(args, directory, player_uuid)['marker']
+    if not nas.exists(node, path):
+        return {'present': False, 'path': path, 'properties': {}}
+    text = nas.read_log(node, path)
+    properties = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#') or '=' not in stripped:
+            continue
+        key, value = stripped.split('=', 1)
+        properties[key.strip()] = value.strip()
+    return {'present': True, 'path': path, 'properties': properties}
+
+
+def validate_restored_player_files(args, player, restored_files, remap, marker):
+    tag = player_tag(player)
+    baseline = player['node_a_publish']
+    restored = player['restored']
+    if (restored['version'] != baseline['version'] or restored['checksum'] != baseline['checksum']
+            or restored['source'] != baseline['source'] or restored['size'] != baseline['size']):
+        raise RuntimeError(f'restored authority snapshot differs from last PUBLISHED for {tag}: restored={restored} last_published={baseline}')
+    rpo_mode = bool(getattr(args, 'fault_rpo_online_kill', False))
+    byte_equal = player['node_a_files'] == restored_files
+    marker_present = bool(marker and marker.get('present'))
+    marker_properties = dict(marker.get('properties', {})) if marker_present else {}
+    marker_match = None
+    if marker_present:
+        checks = {
+            'version': marker_properties.get('version') == str(restored['version']),
+            'checksum': marker_properties.get('checksum') == restored['checksum'],
+            'sourceNodeId': marker_properties.get('sourceNodeId') == restored['source'],
+            'pending': marker_properties.get('pending', 'false').lower() == 'false',
+        }
+        marker_match = all(checks.values())
+        marker['authority_field_checks'] = checks
+        if not marker_match:
+            raise RuntimeError(f'node-b local marker authority fields do not match RESTORED snapshot for {tag}: marker={marker_properties} restored={restored}')
+    if rpo_mode:
+        mode = 'authority-published-snapshot'
+        note = ('RPO online-kill mode: restored files are validated against the last PUBLISHED/authority snapshot identity '
+                '(RESTORED version/source/size/checksum), the exact three-file player set and local marker authority fields; '
+                'node-a baseline hashes are informational only and kill-time node-a live files are never compared')
+    elif remap:
+        mode = 'authority-published-snapshot+world-remap'
+        note = ('world identity remap logged for this player; byte-for-byte equality with node-a baseline is not expected; '
+                'validation uses the RESTORED authority snapshot identity (vs last PUBLISHED), the exact three-file set and marker authority fields')
+    else:
+        mode = 'node-a-published-baseline-sha256'
+        assert_player_files_match(player['node_a_files'], restored_files, player['uuid'])
+        note = 'normal non-RPO/no-remap mode: restored files match the node-a published baseline file SHA-256 byte-for-byte'
+    return {
+        'basis': mode,
+        'authority_snapshot_identity_matches': True,
+        'last_published': {'version': baseline['version'], 'checksum': baseline['checksum'],
+                           'source': baseline['source'], 'size': baseline['size'], 'line': baseline.get('line', '')},
+        'restored': {'version': restored['version'], 'checksum': restored['checksum'],
+                     'source': restored['source'], 'size': restored['size'],
+                     'sessionEpoch': restored['sessionEpoch']},
+        'node_a_baseline_hashes': player['node_a_files'],
+        'node_b_files': restored_files,
+        'byte_equal_to_node_a_baseline': byte_equal,
+        'byte_equality_asserted': mode == 'node-a-published-baseline-sha256',
+        'world_remap': remap,
+        'marker': marker if marker is not None else {'present': False},
+        'marker_authority_fields_match': marker_match,
+        'rpo_mode': rpo_mode,
+        'rpo_zero_claimed': False if rpo_mode else None,
+        'node_a_baseline_hashes_informational_only': bool(rpo_mode),
+        'note': note,
+    }
 
 
 def preflight(args, nas, ctx):
@@ -2398,11 +2495,24 @@ def verify_rpo_online_kill(args, nas, ctx):
             'name': spec['name'], 'uuid': uuid,
             'last_published_version_before_kill': baseline['version'],
             'last_published_checksum_before_kill': baseline['checksum'],
+            'last_published_source_before_kill': baseline['source'],
+            'last_published_size_before_kill': baseline['size'],
             'restored_version': restored['version'],
             'restored_checksum': restored['checksum'],
+            'restored_source': restored['source'],
+            'restored_size': restored['size'],
             'restored_session_epoch': restored['sessionEpoch'],
             'republished_version': republished['version'],
             'last_published_equals_restored': True,
+            'authority_snapshot_identity_matches': True,
+            'file_validation_basis': player.get('files_match_basis'),
+            'file_validation': player.get('file_validation'),
+            'node_a_baseline_files_informational': player.get('node_a_files'),
+            'node_b_restored_files': player.get('node_b_files'),
+            'files_byte_equal_to_node_a_baseline': player.get('files_byte_equal_to_node_a_baseline'),
+            'byte_equality_asserted': bool((player.get('file_validation') or {}).get('byte_equality_asserted', False)),
+            'world_remap': player.get('world_remap'),
+            'kill_time_node_a_files_compared': False,
             'unsaved_rpo_target': list(spec['rpo_target']),
             'rpo_client_position_after_place': rpo_position,
             'restored_client_expected_spawn': restored_spawn,
@@ -2410,12 +2520,14 @@ def verify_rpo_online_kill(args, nas, ctx):
             'unsaved_block_status_on_node_b': status,
             'unsaved_block_observed_lost': status == 'air',
             'rpo_zero_claimed': False,
-            'rpo_boundary_note': f"RPO is the last successfully PUBLISHED snapshot (version {baseline['version']}); player progress while online after that publish and before SIGKILL is not durable and may be lost; this run does not claim RPO=0",
+            'rpo_boundary_note': (f"RPO is the last successfully PUBLISHED snapshot (version {baseline['version']} source {baseline['source']} checksum {baseline['checksum']}); "
+                                  'node-b RESTORED metadata matches it, while player progress while online after that publish and before SIGKILL is not durable and may be lost; '
+                                  'restored files are validated by authority snapshot identity + three-file/marker checks, not by byte equality with kill-time node-a files; this run does not claim RPO=0'),
         }
     fi.update({
         'enabled': True, 'verified': True, 'players': per_player,
         'rpo_zero_claimed': False,
-        'note': 'SIGKILL while players were online without save-all; node-b restored the last PUBLISHED version and client reconnects were verified against it; unsaved progress is not claimed durable (RPO non-zero)',
+        'note': 'SIGKILL while players were online without save-all; node-b restored the last PUBLISHED version and client reconnects were verified against it; restored files are validated against the last PUBLISHED/authority snapshot identity + three files + local marker (byte equality with node-a baseline is informational only; kill-time node-a live files are never compared); unsaved progress is not claimed durable (RPO non-zero)',
     })
     update_legacy_single_summary(ctx)
     ctx.summary['checks'].append(f'fault:rpo-online-kill:restored-last-published:players={len(per_player)}')
@@ -2952,9 +3064,17 @@ def run_client_b_and_verify(args, nas, ctx):
             raise RuntimeError(f'node-b reported a fencing/failure event before restore for {tag}: {failures[-1]}')
         files_b = hash_player_files(nas, 'node-b', args, 'server-b', player['uuid'])
         validate_player_files(files_b, player['uuid'], 'node-b')
-        assert_player_files_match(player['node_a_files'], files_b, player['uuid'])
+        remaps = parse_world_remap_events(text, player['uuid'])
+        remap = remaps[-1] if remaps else None
+        rpo_mode = bool(getattr(args, 'fault_rpo_online_kill', False))
+        marker = read_player_marker(nas, 'node-b', args, 'server-b', player['uuid']) if (rpo_mode or remap) else None
+        file_validation = validate_restored_player_files(args, player, files_b, remap, marker)
         player['node_b_files'] = files_b
         player['files_match'] = True
+        player['files_match_basis'] = file_validation['basis']
+        player['files_byte_equal_to_node_a_baseline'] = file_validation['byte_equal_to_node_a_baseline']
+        player['file_validation'] = file_validation
+        player['world_remap'] = remap
         start = player['takeover_start']
         takeover = player['takeover']
         restored = player['restored']
@@ -2969,8 +3089,19 @@ def run_client_b_and_verify(args, nas, ctx):
             'restored_size': restored['size'],
             'restored_checksum': restored['checksum'],
             'restored_session_epoch': restored['sessionEpoch'],
+            'files_match_basis': file_validation['basis'],
+            'files_byte_equal_to_node_a_baseline': file_validation['byte_equal_to_node_a_baseline'],
+            'world_remap': remap,
         })
-        print(f'node-b restored player {player["name"]} snapshot version={restored["version"]} source={restored["source"]} sessionEpoch={restored["sessionEpoch"]} and files match node-a', flush=True)
+        if file_validation['byte_equality_asserted']:
+            file_note = 'files match node-a published baseline SHA-256'
+        elif remap:
+            file_note = (f'authority snapshot verified; world remap {remap["sourceWorld"]}->{remap["targetWorld"]}; '
+                         f'byte-equal-to-baseline={file_validation["byte_equal_to_node_a_baseline"]}')
+        else:
+            file_note = (f'authority snapshot verified (RPO mode, no node-a byte equality assertion); '
+                         f'byte-equal-to-baseline={file_validation["byte_equal_to_node_a_baseline"]}')
+        print(f'node-b restored player {player["name"]} snapshot version={restored["version"]} source={restored["source"]} sessionEpoch={restored["sessionEpoch"]} and {file_note}', flush=True)
     update_legacy_single_summary(ctx)
     run_soak_hold(args, nas, ctx, {player['uuid']: client for player, client in zip(ctx.players, clients)})
     parallel_map(
