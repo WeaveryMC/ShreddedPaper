@@ -334,6 +334,7 @@ public final class LoomWorldStoreOnline {
 
     private static Lease acquireLease(RegionControlClient control, RegionId id,
                                       ShreddedPaperConfiguration.Loom config, long deadlineNanos) {
+        boolean forceAttempted = false;
         while (true) {
             requireBudget(deadlineNanos);
             try {
@@ -349,6 +350,20 @@ public final class LoomWorldStoreOnline {
                         || code == Status.Code.FAILED_PRECONDITION || code == Status.Code.ABORTED;
                 if (!retryable) {
                     throw exception;
+                }
+                if (!forceAttempted && (code == Status.Code.FAILED_PRECONDITION || code == Status.Code.ABORTED)) {
+                    forceAttempted = true;
+                    try {
+                        Lease forced = control.forceHandoff(id);
+                        if (forced.epoch() > 0L && forced.owner().equals(config.nodeId)
+                                && forced.state() == Lease.State.LEADER && forced.expiresAt().isAfter(Instant.now())) {
+                            LOGGER.info("LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF world={} region={},{} epoch={} owner={}",
+                                    id.world(), id.x(), id.z(), forced.epoch(), forced.owner());
+                            return forced;
+                        }
+                    } catch (StatusRuntimeException ignored) {
+                        // Placement policy may be disabled or assign this Region to another node; keep the normal retry loop.
+                    }
                 }
                 long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0L) {
