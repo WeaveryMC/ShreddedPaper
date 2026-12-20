@@ -39,7 +39,7 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public boolean migrationProbeEnabled = false;
         @Comment("Isolated real-player session handoff experiment. Requires synchronous player saves; never enable on a public server.")
         public boolean playerMigrationEnabled = false;
-        @Comment("Replicate complete player-data snapshots to the Loom player-session authority on player saves and restore newer snapshots from another source node on join. Requires a --player-sessions sidecar, coordinator --player-session-store, and optimizations.writePlayerSavesAsync=false.")
+        @Comment("Replicate complete player-data snapshots to the Loom player-session authority on player saves and restore newer snapshots from another source node on join. Requires a --player-sessions sidecar, coordinator --player-session-store plus --coordinator-metadata (Region placement/live-lease authorization for Claim/Takeover/PutPlayerData), and optimizations.writePlayerSavesAsync=false. Cannot be combined with player-migration-enabled; login runs an owner/epoch gate (Query/Claim or Acquire/Takeover) before reading remote data and publishes with expected-version CAS and the player's current Region.")
         public boolean playerDataReplicationEnabled = false;
         @Comment("Isolated single-chunk and full-Region WorldStore crash experiments. Never enable on an existing world.")
         public boolean worldStoreProbeEnabled = false;

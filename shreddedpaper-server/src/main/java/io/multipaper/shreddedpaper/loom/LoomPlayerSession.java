@@ -299,7 +299,11 @@ public final class LoomPlayerSession implements AutoCloseable {
         JOINS.remove(playerId);
     }
 
-    /** Asynchronous login admission for replicated player-data restore; no session ownership moves. */
+    /**
+     * Asynchronous login admission for replicated player data. The restore task first ensures
+     * this node owns the player session (Acquire/Takeover) and only then reads/restores player
+     * data; migration mode takes precedence in PrepareSpawnTask and is mutually exclusive.
+     */
     public static JoinAdmission beginReplicationJoin(MinecraftServer server, UUID playerId) {
         Objects.requireNonNull(server, "server");
         Objects.requireNonNull(playerId, "playerId");
