@@ -1,32 +1,57 @@
 #!/usr/bin/env python3
-'''Four-node EasyTier NAS real-client player-data failover and reconnect acceptance.
+'''Four-node EasyTier-SSH-managed NAS real-client player-data failover acceptance.
 
-The script runs on the workstation and drives node-a..node-d over SSH.  It was
-added without touching the real NAS; the only local verification is py_compile.
+The script runs on the workstation and drives node-a..node-d over SSH (EasyTier
+10.126.126.x is only the SSH management network; no Loom authority/relay/libp2p
+address is derived from it).  Coordinator and sidecars communicate through a
+public Loom static relay (/p2p-circuit); the VPS relay is started/stopped
+externally by the captain against the fixed peer IDs recorded in summary.
+This update covers JVM PR #42 / Loom PR #49-#51 fencing and relay without
+touching the real NAS or VPS; local verification is py_compile, --help and
+log-mode parser/assertion tests against archived local evidence.
 
 Flow (node-a and node-b own Region 100,100; node-c owns 112,100 and node-d
-owns 124,100, all three dimensions):
-  1. deploy or verify the M2 ShreddedPaper jar and Loom binaries on all nodes;
-     fresh Loom identities are generated locally; coordinator metadata assigns
-     100,100 to node-a, 112,100 to node-c and 124,100 to node-d;
-  2. node-b runs the coordinator/authority and four sidecars run with
-     --player-sessions; node-a, node-c and node-d start online WorldStore
-     servers with player-data replication enabled; node-b stays a standby;
+owns 124,100, all three dimensions; Loom PR #49/#50 a4c2954f + ShreddedPaper
+PR #42 JVM fencing):
+  1. deploy or verify the M3 ShreddedPaper jar (JVM fencing) and Loom PR #51
+     binaries on all nodes; reject a local Loom checkout without Claim/Takeover,
+     playerDataFormatVersion=2 or --relay/--hole-punch/--wait-for-relay/
+     relay_address; with --identity-dir the fixed relay/coordinator/node-a..d
+     keys are uploaded (peer IDs are derived with loom-transport id), otherwise
+     fresh identities are generated and the summary warns that the VPS relay
+     ACL must include relay_acl_peers; coordinator metadata assigns 100,100 to
+     node-a (initial, active), 112,100 to node-c and 124,100 to node-d, and
+     the script verifies that metadata through `loom-coordinator status` first;
+  2. the legacy player-session store directory is removed and verified absent
+     on node-b before startup (clean sessions.db, no format 1 player_data);
+     node-b starts the coordinator with --player-session-store,
+     --coordinator-metadata, --relay <relay> --hole-punch --wait-for-relay 30s
+     while keeping local --listen, and parses/validates relay_address as
+     <relay>/p2p-circuit/p2p/<coordinator-peer>; four sidecars use that circuit
+     as --authority, run with --player-sessions --relay --hole-punch
+     --wait-for-relay 30s, and node-a/node-c/node-d start online WorldStore
+     servers; node-b stays standby;
   3. a real LoomRealPlayerClient JVM joins node-a through an SSH loopback
-     tunnel, places a gold block at 12806,101,12806 and disconnects; node-a
-     writes the player files and publishes a player-data snapshot;
+     tunnel, places a gold block at 12806,101,12806 and disconnects; node-a logs
+     LOOM_PLAYER_DATA_SESSION_ACQUIRED epoch=1 node=node-a and
+     LOOM_PLAYER_DATA_PUBLISHED version=1 source=node-a owner=node-a
+     sessionEpoch=1 region=minecraft:overworld,100,100;
   4. node-a is killed with SIGKILL; the loom-failover supervisor on node-b
      detects the failed SSH health check, moves the 3x3x3 placement footprint
-     to node-b and starts node-b, which ForceHandoffs the leases and becomes
-     READY;
-  5. the same offline UUID joins node-b; the script asserts the restored
-     player position (the client verifies its initial teleport), the restored
-     .dat/stats/advancements files match node-a byte-for-byte, and node-b logs
-     LOOM_PLAYER_DATA_RESTORED with the published version/source/size;
-  6. after disconnect node-b publishes a strictly newer snapshot from source
-     node-b; console checks prove the platform stone and both player-placed
-     gold blocks survive; node-c and node-d must still answer console commands
-     and keep their placement ownership.
+     to node-b (verified active through status) and starts node-b, which
+     ForceHandoffs the leases and becomes READY;
+  5. the same offline UUID joins node-b; node-b logs
+     LOOM_PLAYER_DATA_TAKEOVER_START ... previousOwner=node-a previousEpoch=1,
+     LOOM_PLAYER_DATA_TAKEOVER owner=node-b epoch=2,
+     LOOM_PLAYER_DATA_RESTORED version=1 source=node-a ... sessionEpoch=2; the
+     client verifies its restored position and the .dat/stats/advancements
+     files match node-a byte-for-byte;
+  6. after disconnect node-b publishes version=2 source=node-b owner=node-b
+     sessionEpoch=2 region=minecraft:overworld,100,100; the script asserts no
+     LOOM_PLAYER_DATA_FENCED/LOGIN_FENCED/TAKEOVER_FAILED/CLAIM_FAILED/
+     CAPTURE_FAILED/PUBLISH_FAILED events, console checks prove the platform
+     stone and both player-placed gold blocks survive, and node-c/node-d still
+     answer console commands while keeping their placement ownership.
 
 Known boundaries (agreed with t1 world-meta and t4 verifier):
   * only player data is replicated: world/players/.../<uuid>.dat plus stats
@@ -37,33 +62,55 @@ Known boundaries (agreed with t1 world-meta and t4 verifier):
     script forwards 127.0.0.1:<local-port> to each node loopback server port
     over SSH -L; it is a real separate-JVM Minecraft protocol client, not the
     official Mojang launcher client;
-  * player-data publication is not fenced by a session epoch or owner check:
-    the authority increments a per-player version and accepts PutPlayerData
-    from any authorized worker.  RPO is the last successfully PUBLISHED
-    snapshot; the script waits for that publication before killing node-a and
-    never claims RPO=0;
+  * player-data login/publication is fenced by the authority's per-player
+    session owner/epoch, expected-version CAS and Region placement/lease
+    authorization (Loom PR #50 / ShreddedPaper PR #42).  The happy path expects
+    the new-player SESSION_ACQUIRED branch (epoch=1); the CLAIMED branch is
+    only for an existing player_data record without a session and is reported
+    as a clean-sessions.db violation by this acceptance, while explicit
+    FENCED/LOGIN_FENCED/TAKEOVER_FAILED/CLAIM_FAILED/PUBLISH_FAILED logs fail
+    the test.  Legacy format 1 player_data is rejected by Loom, so the script
+    removes the old player-session store before startup.  RPO is still the last
+    successfully PUBLISHED snapshot; the script waits for it before kill;
   * node-b uses a fresh level.dat and its own world spawn; the restored NBT
     position is asserted instead of world spawn metadata;
   * this Region journal has only a few chunks; RTO is not a large-journal
     performance baseline.  Watchdog lines are collected after graceful stop as
     well as during startup, play and failover, and become fatal with
-    --fail-on-watchdog; per-node graceful stop seconds are recorded in summary.
+    --fail-on-watchdog; per-node graceful stop seconds are recorded in summary;
+  * the single public Loom static relay is an external single point managed by
+    the captain (the script does not start/stop the VPS relay); NAT DCUtR hole
+    punching is requested but its success is not proven by this acceptance
+    (fallback is the relay circuit); SSH management/EasyTier hosts remain in
+    `nodes`, while the client game-port tunnel continues to use
+    --tunnel-relay-host/--tunnel-relay-key on the VPS.
 
 Usage:
   python3 -B scripts/test_worldstore_online_nas_player_failover.py
       --paperclip shreddedpaper-server/build/libs/shreddedpaper-*.jar
       --loom /path/to/loom
+      --relay-multiaddr /ip4/<VPS_PUBLIC_IP>/udp/44001/quic-v1/p2p/<relay-peer-id>
+      --identity-dir /path/to/fixed-identities
       --ssh-askpass /tmp/nas-askpass.sh
+      [--tunnel-relay-host <VPS_HOST> --tunnel-relay-key <key>]  # VPS game-port tunnel
       [--vanilla-jar /path/to/mojang_26.3.jar]
       [--evidence-dir logs/m2-nas-player-failover-evidence-YYYYMMDD-HHMMSS]
       [--skip-deploy] [--check-stale-node-a] [--fail-on-watchdog]
 
-Prerequisites: Go (to build Loom and loom-transport), an SSH login that reaches
-node-a..node-d, Java 25 at the remote paths below, sha256sum/find/pkill/pgrep/
-timeout on the nodes, and an existing node-b -> node-a SSH key at
-<remote-root>/keys/node-b-supervisor (the key used by loom-failover in M1).
---skip-deploy requires pre-deployed M2 Loom binaries at --remote-bin and the
-M2 paperclip jar at <remote-root>/common/paperclip.jar.
+Prerequisites: Go (to build Loom PR #49-#51 and loom-transport; or pass
+--loom-transport-bin), an SSH login that reaches node-a..node-d, Java 25 at the
+remote paths below, sha256sum/find/pkill/pgrep/timeout on the nodes, an existing
+node-b -> node-a SSH key at <remote-root>/keys/node-b-supervisor, a pre-started
+public VPS Loom static relay (/ip4/... or /dns4/.../udp/<port>/quic-v1/p2p/
+<relay-peer-id>) whose --allow-peer ACL includes relay_acl_peers, and ideally
+--identity-dir containing the fixed relay.key/coordinator.key/node-a..node-d.key
+used to start that relay (otherwise random identities are generated and the
+summary warns about the ACL).  --paperclip must be a ShreddedPaper PR #42 JVM
+fencing build; --loom must be a Loom checkout at PR #49/#51 (fencing + static
+relay support) and is checked for playerDataFormatVersion=2, Claim/Takeover/
+QueryPlayerData and --relay/--hole-punch/--wait-for-relay/relay_address.
+--skip-deploy requires pre-deployed M3 fencing+relay binaries at --remote-bin
+and the PR #42 paperclip jar at <remote-root>/common/paperclip.jar.
 '''
 
 import argparse
@@ -128,16 +175,254 @@ NODE_D_BLOCK = (15872, 100, 12800)
 
 READY_RE = re.compile(r'LOOM_WORLDSTORE_ONLINE_READY\b[^\n]*')
 FORCE_HANDOFF_RE = re.compile(r'LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF\b[^\n]*')
-PUBLISHED_RE = re.compile(r'LOOM_PLAYER_DATA_PUBLISHED player=([0-9a-fA-F-]{32,36}) version=(\d+) source=(\S+) size=(\d+)')
-RESTORED_RE = re.compile(r'LOOM_PLAYER_DATA_RESTORED player=([0-9a-fA-F-]{32,36}) version=(\d+) source=(\S+) size=(\d+)')
-RESTORE_SKIPPED_RE = re.compile(r'LOOM_PLAYER_DATA_RESTORE_SKIPPED player=([0-9a-fA-F-]{32,36}) reason=(\S+)')
-PLAYER_FAILURE_RE = re.compile(r'LOOM_PLAYER_DATA_(?:PUBLISH|CAPTURE)_FAILED player=([0-9a-fA-F-]{32,36})')
+PLAYER_REGION = 'minecraft:overworld,100,100'
+SESSION_ACQUIRED_MARKER = 'LOOM_PLAYER_DATA_SESSION_ACQUIRED '
+SESSION_OWNED_MARKER = 'LOOM_PLAYER_DATA_SESSION_OWNED '
+CLAIM_START_MARKER = 'LOOM_PLAYER_DATA_CLAIM_START '
+CLAIMED_MARKER = 'LOOM_PLAYER_DATA_CLAIMED '
+TAKEOVER_START_MARKER = 'LOOM_PLAYER_DATA_TAKEOVER_START '
+TAKEOVER_MARKER = 'LOOM_PLAYER_DATA_TAKEOVER '
+RESTORED_MARKER = 'LOOM_PLAYER_DATA_RESTORED '
+PUBLISHED_MARKER = 'LOOM_PLAYER_DATA_PUBLISHED '
+RESTORE_SKIPPED_MARKER = 'LOOM_PLAYER_DATA_RESTORE_SKIPPED '
+FORBIDDEN_PLAYER_MARKERS = (
+    'LOOM_PLAYER_DATA_FENCED ',
+    'LOOM_PLAYER_DATA_LOGIN_FENCED ',
+    'LOOM_PLAYER_DATA_TAKEOVER_FAILED ',
+    'LOOM_PLAYER_DATA_CLAIM_FAILED ',
+    'LOOM_PLAYER_DATA_PUBLISH_FAILED ',
+    'LOOM_PLAYER_DATA_CAPTURE_FAILED ',
+    'LOOM_PLAYER_DATA_RESTORE_ROLLBACK_FAILED ',
+)
 CLIENT_READY_RE = re.compile(r'LOOM_REAL_PLAYER READY name=(\S+) uuid=([0-9a-fA-F-]{32,36})')
 CLIENT_PLACED_RE = re.compile(r'LOOM_REAL_PLAYER PLACED name=(\S+) x=(-?\d+) y=(-?\d+) z=(-?\d+)')
 
 
 def parse_fields(line):
     return dict(item.split('=', 1) for item in line.split() if '=' in item)
+
+
+def int_field(fields, name):
+    try:
+        return int(fields.get(name, ''))
+    except (TypeError, ValueError):
+        return -1
+
+
+def event_fields(line, marker):
+    if marker not in line:
+        return None
+    return parse_fields(line.split(marker, 1)[1])
+
+
+def player_matches(fields, player):
+    return fields.get('player', '').lower() == player.lower()
+
+
+def parse_marker_events(text, marker, player):
+    events = []
+    for line in text.splitlines():
+        fields = event_fields(line, marker)
+        if fields is None or not player_matches(fields, player):
+            continue
+        events.append({'line': line, 'fields': fields})
+    return events
+
+
+def parse_published(text, player):
+    events = []
+    for item in parse_marker_events(text, PUBLISHED_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'version': int_field(fields, 'version'),
+                       'source': fields.get('source', ''), 'size': int_field(fields, 'size'),
+                       'owner': fields.get('owner', ''), 'sessionEpoch': int_field(fields, 'sessionEpoch'),
+                       'checksum': fields.get('checksum', ''), 'retry': fields.get('retry', ''),
+                       'region': fields.get('region', '')})
+    return events
+
+
+def parse_restored(text, player):
+    events = []
+    for item in parse_marker_events(text, RESTORED_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'version': int_field(fields, 'version'),
+                       'source': fields.get('source', ''), 'size': int_field(fields, 'size'),
+                       'checksum': fields.get('checksum', ''), 'sessionEpoch': int_field(fields, 'sessionEpoch')})
+    return events
+
+
+def parse_restore_skipped(text, player):
+    events = []
+    for item in parse_marker_events(text, RESTORE_SKIPPED_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'reason': fields.get('reason', ''),
+                       'sessionEpoch': int_field(fields, 'sessionEpoch'),
+                       'appliedVersion': int_field(fields, 'appliedVersion'),
+                       'remoteVersion': int_field(fields, 'remoteVersion')})
+    return events
+
+
+def parse_session_acquired(text, player):
+    events = []
+    for item in parse_marker_events(text, SESSION_ACQUIRED_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'epoch': int_field(fields, 'epoch'), 'node': fields.get('node', '')})
+    return events
+
+
+def parse_session_owned(text, player):
+    events = []
+    for item in parse_marker_events(text, SESSION_OWNED_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'epoch': int_field(fields, 'epoch'), 'node': fields.get('node', '')})
+    return events
+
+
+def parse_claim_start(text, player):
+    events = []
+    for item in parse_marker_events(text, CLAIM_START_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'version': int_field(fields, 'version'), 'region': fields.get('region', '')})
+    return events
+
+
+def parse_claimed(text, player):
+    events = []
+    for item in parse_marker_events(text, CLAIMED_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'owner': fields.get('owner', ''), 'epoch': int_field(fields, 'epoch'),
+                       'region': fields.get('region', '')})
+    return events
+
+
+def parse_takeover_start(text, player):
+    events = []
+    for item in parse_marker_events(text, TAKEOVER_START_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'previousOwner': fields.get('previousOwner', ''),
+                       'previousEpoch': int_field(fields, 'previousEpoch'), 'region': fields.get('region', '')})
+    return events
+
+
+def parse_takeover(text, player):
+    events = []
+    for item in parse_marker_events(text, TAKEOVER_MARKER, player):
+        fields = item['fields']
+        events.append({'line': item['line'], 'owner': fields.get('owner', ''), 'epoch': int_field(fields, 'epoch'),
+                       'region': fields.get('region', '')})
+    return events
+
+
+def parse_player_failures(text, player):
+    events = []
+    for line in text.splitlines():
+        match = re.search(r'player=([0-9a-fA-F-]{32,36})', line)
+        if not match or match.group(1).lower() != player.lower():
+            continue
+        if any(marker in line for marker in FORBIDDEN_PLAYER_MARKERS):
+            events.append(line)
+    return events
+
+
+IDENTITY_KEY_NAMES = ('relay', 'coordinator') + NODE_NAMES
+
+
+def validate_identity_dir(identity_dir):
+    directory = Path(identity_dir)
+    if not directory.is_dir():
+        raise RuntimeError('--identity-dir must be a directory: ' + str(directory))
+    required = [name + '.key' for name in IDENTITY_KEY_NAMES]
+    missing = [name for name in required if not (directory / name).is_file()]
+    if missing:
+        raise RuntimeError('--identity-dir is missing required identity files: ' + ', '.join(missing))
+    return directory
+
+
+def parse_relay_multiaddr(value):
+    if not value:
+        raise RuntimeError('--relay-multiaddr is required (full public Loom static relay multiaddr including /p2p/<relay-peer-id>)')
+    value = value.strip()
+    if '10.126.126.' in value:
+        raise RuntimeError('--relay-multiaddr must not use the EasyTier management network (10.126.126.x): ' + value)
+    if '/p2p-circuit' in value:
+        raise RuntimeError('--relay-multiaddr must be the direct relay address, not a /p2p-circuit address: ' + value)
+    match = re.search(r'/p2p/([A-Za-z0-9]+)$', value)
+    if not match:
+        raise RuntimeError('--relay-multiaddr must end with /p2p/<relay-peer-id>: ' + value)
+    return value, match.group(1)
+
+
+def validate_relay_circuit(address, peer_id, relay_multiaddr, label, forbidden_hosts=()):
+    suffix = '/p2p-circuit/p2p/' + peer_id
+    if suffix not in address:
+        raise RuntimeError(label + ' has unexpected circuit/peer ID: ' + address)
+    prefix = relay_multiaddr.rstrip('/') + '/p2p-circuit/p2p/'
+    if not address.startswith(prefix):
+        raise RuntimeError(label + ' does not start with <relay-multiaddr>/p2p-circuit/p2p/: ' + address)
+    if '10.126.126.' in address:
+        raise RuntimeError(label + ' must not contain an EasyTier management address (10.126.126.x): ' + address)
+    for host in forbidden_hosts:
+        if host and host in address:
+            raise RuntimeError(label + ' must not contain the EasyTier SSH host ' + host + ': ' + address)
+    return address
+
+
+def parse_coordinator_relay_address(text, coordinator_peer, relay_multiaddr, forbidden_hosts=()):
+    match = re.search(r'"relay_address"\s*:\s*"([^"]+)"', text)
+    if not match:
+        raise RuntimeError('coordinator did not report relay_address (startup JSON/log); check the VPS relay, ACL and --wait-for-relay: ' + text[-1500:])
+    return validate_relay_circuit(match.group(1), coordinator_peer, relay_multiaddr, 'coordinator relay_address', forbidden_hosts)
+
+
+def parse_sidecar_startup(text, node_peer, relay_multiaddr, forbidden_hosts=()):
+    grpc_match = re.search(r'"grpc_address"\s*:\s*"([^"]+)"', text)
+    relay_match = re.search(r'"relay_address"\s*:\s*"([^"]+)"', text)
+    relay_address = relay_match.group(1) if relay_match else None
+    if relay_address:
+        validate_relay_circuit(relay_address, node_peer, relay_multiaddr, 'sidecar relay_address', forbidden_hosts)
+    return {'grpc_address': grpc_match.group(1) if grpc_match else None,
+            'relay_address': relay_address,
+            'relay_registered': relay_address is not None,
+            'relay_peer_id': node_peer}
+
+
+def resolve_identity_peers(transport_bin, keys_dir, names):
+    peers = {}
+    for name in names:
+        key_path = Path(keys_dir) / (name + '.key')
+        output = subprocess.check_output([str(transport_bin), 'id', '--identity', str(key_path)], timeout=30)
+        peers[name] = json.loads(output)['node_id']
+    return peers
+
+
+def prepare_identities(args, ctx, keys_dir, transport_bin):
+    identity_names = ('coordinator',) + NODE_NAMES
+    if args.identity_dir is not None:
+        identity_dir = validate_identity_dir(args.identity_dir)
+        staged_names = ('relay',) + identity_names
+        for name in staged_names:
+            shutil.copyfile(identity_dir / (name + '.key'), keys_dir / (name + '.key'))
+            (keys_dir / (name + '.key')).chmod(0o600)
+        peers = resolve_identity_peers(transport_bin, keys_dir, staged_names)
+        relay_peer_id = peers['relay']
+        if relay_peer_id != args.relay_peer_id:
+            raise RuntimeError('--relay-multiaddr peer ID ' + args.relay_peer_id + ' does not match relay.key peer ID ' + relay_peer_id + ' from ' + str(identity_dir))
+        ctx.summary['identity_source'] = 'identity_dir'
+        ctx.summary['identity_dir'] = str(identity_dir)
+        print('using fixed Loom identities from --identity-dir (relay.key matches --relay-multiaddr peer ID)', flush=True)
+    else:
+        peers = resolve_identity_peers(transport_bin, keys_dir, identity_names)
+        relay_peer_id = args.relay_peer_id
+        ctx.summary['identity_source'] = 'generated'
+        ctx.summary['identity_warning'] = 'no --identity-dir: generated random Loom identities; a pre-started VPS relay ACL must allow relay_acl_peers or pass --identity-dir with the fixed keys used to start the relay'
+        print('WARNING: no --identity-dir; generated random Loom identities; ensure VPS relay ACL allows the recorded relay_acl_peers', flush=True)
+    ctx.peers = {name: peers[name] for name in identity_names}
+    ctx.summary['node_ids'] = dict(ctx.peers)
+    ctx.summary['relay_peer_id'] = relay_peer_id
+    ctx.summary['relay_acl_peers'] = [ctx.peers[name] for name in identity_names]
+    ctx.summary['relay_acl_peer_map'] = dict(ctx.peers)
+    ctx.summary['relay_acl_note'] = 'VPS static relay is started/stopped externally by captain; --allow-peer must include relay_acl_peers (source and destination peers). The script does not manage the VPS relay.'
+    return ctx.peers, relay_peer_id
 
 
 def free_port():
@@ -159,47 +444,18 @@ def bracket_pattern(literal):
     return '[' + re.escape(literal[0]) + ']' + escaped[1:]
 
 
+def process_match_command(pattern):
+    """Use pgrep when present, otherwise fall back to ps+grep-E on NAS nodes."""
+    quoted = shlex.quote(pattern)
+    return (f'if command -v pgrep >/dev/null 2>&1; then pgrep -f {quoted} 2>/dev/null || true; '
+            f'else ps -eo pid,args 2>/dev/null | grep -E {quoted} | grep -v grep || true; fi')
+
+
 def commit_pattern(center, chunk_x, chunk_z):
     region = f'{center[0]},{center[1]}'
     chunk = f'{chunk_x},{chunk_z}'
     return re.compile(r'LOOM_WORLDSTORE_ONLINE_COMMITTED world=\S+ region=' + re.escape(region)
                       + r' chunk=' + re.escape(chunk) + r' type=CHUNK_DATA\b')
-
-
-def parse_published(text, player):
-    events = []
-    for line in text.splitlines():
-        match = PUBLISHED_RE.search(line)
-        if match and match.group(1).lower() == player.lower():
-            events.append({'line': line, 'version': int(match.group(2)), 'source': match.group(3), 'size': int(match.group(4))})
-    return events
-
-
-def parse_restored(text, player):
-    events = []
-    for line in text.splitlines():
-        match = RESTORED_RE.search(line)
-        if match and match.group(1).lower() == player.lower():
-            events.append({'line': line, 'version': int(match.group(2)), 'source': match.group(3), 'size': int(match.group(4))})
-    return events
-
-
-def parse_restore_skipped(text, player):
-    events = []
-    for line in text.splitlines():
-        match = RESTORE_SKIPPED_RE.search(line)
-        if match and match.group(1).lower() == player.lower():
-            events.append({'line': line, 'reason': match.group(2)})
-    return events
-
-
-def parse_player_failures(text, player):
-    events = []
-    for line in text.splitlines():
-        match = PLAYER_FAILURE_RE.search(line)
-        if match and match.group(1).lower() == player.lower():
-            events.append(line)
-    return events
 
 
 def parse_force_handoffs(text):
@@ -228,9 +484,9 @@ def wait_player_event(nas, node, path, extractor, player, predicate, timeout, de
         time.sleep(0.5)
 
 
-def expected_placements():
+def expected_placements(main_owner='node-b'):
     expected = {}
-    for owner, center in (('node-b', MAIN_CENTER), ('node-c', NODE_C_CENTER), ('node-d', NODE_D_CENTER)):
+    for owner, center in ((main_owner, MAIN_CENTER), ('node-c', NODE_C_CENTER), ('node-d', NODE_D_CENTER)):
         for world in WORLDS:
             for dx in (-1, 0, 1):
                 for dz in (-1, 0, 1):
@@ -238,7 +494,7 @@ def expected_placements():
     return expected
 
 
-def assert_placements(document):
+def assert_placements(document, main_owner='node-b', phase='after failover'):
     placements = document.get('placements')
     if not isinstance(placements, list):
         raise RuntimeError('coordinator status has no placements list: ' + str(document)[:1200])
@@ -252,17 +508,17 @@ def assert_placements(document):
             continue
         actual[key] = (item.get('owner_node_id'), item.get('state'))
     problems = []
-    for key, owner in expected_placements().items():
+    for key, owner in expected_placements(main_owner).items():
         value = actual.get(key)
         if value != (owner, 'active'):
             problems.append(f'{key}: expected {owner}/active, got {value}')
     if problems:
-        raise RuntimeError('unexpected placement ownership after failover: ' + '; '.join(problems[:12]))
+        raise RuntimeError(f'unexpected placement ownership ({phase}, main={main_owner}): ' + '; '.join(problems[:12]))
 
 
 def server_properties(server_port, level_type):
     lines = [
-        'server-ip=127.0.0.1',
+        'server-ip=0.0.0.0',
         f'server-port={server_port}',
         'online-mode=false',
         'white-list=false',
@@ -293,7 +549,7 @@ def shreddedpaper_config(node, owned_region, restore_timeout_ms):
         f'  node-id: \'{node}\'\n'
         '  sidecar-address: \'127.0.0.1:50051\'\n'
         '  lease-duration-millis: 300000\n'
-        '  rpc-timeout-millis: 5000\n'
+        '  rpc-timeout-millis: 15000\n'
         f'  world-store-auto-restore-timeout-millis: {restore_timeout_ms}\n'
         '  player-data-replication-enabled: true\n'
         'optimizations:\n'
@@ -355,22 +611,35 @@ class Nas:
             argv.append(command)
         return argv
 
-    def run(self, node, command, timeout=60, check=True, input_data=None):
+    def run(self, node, command, timeout=60, check=True, input_data=None, attempts=None):
         argv = self.ssh_argv(node, command=command)
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, encoding='utf-8', errors='replace', env=self.env, start_new_session=True)
-        try:
-            stdout, stderr = process.communicate(input=input_data, timeout=timeout)
-        except subprocess.TimeoutExpired as exception:
+        retryable = input_data is None and 'nohup ' not in command
+        if attempts is None:
+            attempts = 3 if retryable else 1
+        for attempt in range(attempts):
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, encoding='utf-8', errors='replace', env=self.env, start_new_session=True)
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                process.kill()
-            process.communicate()
-            raise RuntimeError(f'ssh {node} timed out after {timeout}s: {command}') from exception
-        if check and process.returncode != 0:
-            raise RuntimeError(f'ssh {node} failed ({process.returncode}): {command}\nSTDOUT:\n{stdout[-4000:]}\nSTDERR:\n{stderr[-4000:]}')
-        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+                stdout, stderr = process.communicate(input=input_data, timeout=timeout)
+            except subprocess.TimeoutExpired as exception:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    process.kill()
+                process.communicate()
+                if attempt + 1 < attempts:
+                    print(f'ssh {node} timed out; retrying ({attempt + 2}/{attempts})', flush=True)
+                    time.sleep(2)
+                    continue
+                raise RuntimeError(f'ssh {node} timed out after {timeout}s: {command}') from exception
+            if process.returncode == 255 and attempt + 1 < attempts:
+                print(f'ssh {node} connection failed; retrying ({attempt + 2}/{attempts})', flush=True)
+                time.sleep(2)
+                continue
+            if check and process.returncode != 0:
+                raise RuntimeError(f'ssh {node} failed ({process.returncode}): {command}\nSTDOUT:\n{stdout[-4000:]}\nSTDERR:\n{stderr[-4000:]}')
+            return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+        raise RuntimeError(f'ssh {node} failed after retries: {command}')
 
     def remote_sha256(self, node, path):
         command = f'sha256sum {shlex.quote(path)} 2>/dev/null | cut -d\' \' -f1'
@@ -451,8 +720,18 @@ class Tunnel:
         self.node = node
         self.local_port = local_port
         self.log_path = log_path
-        forward = f'127.0.0.1:{local_port}:127.0.0.1:{remote_port}'
-        argv = nas.ssh_argv(node, extra=['-N', '-L', forward])
+        relay_host = getattr(nas.args, 'tunnel_relay_host', None)
+        if relay_host:
+            forward = f'127.0.0.1:{local_port}:{nas.args.hosts[node]}:{remote_port}'
+            ssh_bin = nas.args.tunnel_relay_ssh or shutil.which('ssh') or 'ssh'
+            argv = [ssh_bin, '-i', str(nas.args.tunnel_relay_key), '-p', str(nas.args.tunnel_relay_port),
+                    '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+                    '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3',
+                    '-o', 'LogLevel=ERROR', '-N', '-L', forward,
+                    nas.args.tunnel_relay_user + '@' + relay_host]
+        else:
+            forward = f'127.0.0.1:{local_port}:127.0.0.1:{remote_port}'
+            argv = nas.ssh_argv(node, extra=['-N', '-L', forward])
         with log_path.open('wb') as log:
             self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                             start_new_session=True, env=nas.env)
@@ -508,6 +787,11 @@ class Context:
         self.player_files_a = None
         self.player_files_b = None
         self.placement_status_text = ''
+        self.placement_status_texts = {}
+        self.session_branch = None
+        self.node_a_session_event = None
+        self.takeover_event = None
+        self.takeover_start_event = None
         self.authority = None
 
 
@@ -554,7 +838,7 @@ def start_detached(nas, node, args, command, log_path, pid_path):
     quoted_pid = shlex.quote(pid_path)
     remote = (f'cd {shlex.quote(args.remote_root)} && rm -f {quoted_log} {quoted_pid} && '
               f'( nohup {command} > {quoted_log} 2>&1 < /dev/null & echo $! > {quoted_pid} )')
-    nas.run(node, remote, timeout=30)
+    nas.run(node, remote, timeout=90)
 
 
 def wait_server_ready(args, nas, node, directory, name, timeout):
@@ -611,7 +895,7 @@ def assert_player_files_match(source_files, restored_files, player):
 
 
 def preflight(args, nas, ctx):
-    required = 'sha256sum find pkill pgrep timeout tail cat wc ssh'
+    required = 'sha256sum find pkill ps timeout tail cat wc ssh'
     root = args.remote_root
     common = root + '/common'
     keys = root + '/keys'
@@ -655,7 +939,9 @@ def reset_remote(args, nas, ctx):
 
 def deploy(args, nas, ctx):
     go = shutil.which('go')
-    if not go:
+    if not args.skip_deploy and not go:
+        raise RuntimeError('Go is required to build Loom binaries')
+    if not args.skip_deploy and not args.loom_transport_bin and not go:
         raise RuntimeError('Go is required to build Loom binaries and loom-transport')
     build_dir = ctx.local_root / 'bin'
     build_dir.mkdir()
@@ -667,17 +953,22 @@ def deploy(args, nas, ctx):
         for name in binaries:
             subprocess.run([go, '-C', str(args.loom), 'build', '-o', str(build_dir / name), f'./cmd/{name}'],
                            check=True, timeout=300, env=target_env)
-    subprocess.run([go, '-C', str(args.loom), 'build', '-o', str(build_dir / 'loom-transport'), './cmd/loom-transport'],
-                   check=True, timeout=300)
+    if args.loom_transport_bin:
+        shutil.copy2(args.loom_transport_bin, build_dir / 'loom-transport')
+        (build_dir / 'loom-transport').chmod(0o700)
+    else:
+        if not go:
+            raise RuntimeError('Go is required to build loom-transport; pass --loom-transport-bin to use a prebuilt binary')
+        subprocess.run([go, '-C', str(args.loom), 'build', '-o', str(build_dir / 'loom-transport'), './cmd/loom-transport'],
+                       check=True, timeout=300)
+    built_hashes = {'loom-transport': sha256_file(build_dir / 'loom-transport')}
+    if not args.skip_deploy:
+        for name in binaries:
+            built_hashes[name] = sha256_file(build_dir / name)
+    ctx.summary['loom_binaries_sha256'] = built_hashes
     keys_dir = ctx.local_root / 'keys'
     keys_dir.mkdir()
-    peers = {}
-    for name in ('coordinator', 'node-a', 'node-b', 'node-c', 'node-d'):
-        key_path = keys_dir / (name + '.key')
-        output = subprocess.check_output([str(build_dir / 'loom-transport'), 'id', '--identity', str(key_path)], timeout=30)
-        peers[name] = json.loads(output)['node_id']
-    ctx.peers = peers
-    ctx.summary['node_ids'] = peers
+    prepare_identities(args, ctx, keys_dir, build_dir / 'loom-transport')
     root = args.remote_root
     common = root + '/common'
     keys = root + '/keys'
@@ -714,11 +1005,17 @@ def deploy(args, nas, ctx):
     coordinator_bin = shlex.quote(args.remote_bin + '/loom-coordinator')
     sidecar_bin = shlex.quote(args.remote_bin + '/loom-sidecar')
     coordinator_help = nas.run('node-b', f'{coordinator_bin} serve-region-authority --help 2>&1 || true', check=False, timeout=30).stdout
-    if 'player-session-store' not in coordinator_help:
-        raise RuntimeError('deployed loom-coordinator lacks --player-session-store; deploy Loom with M2 player-session authority')
+    if 'player-session-store' not in coordinator_help or 'coordinator-metadata' not in coordinator_help:
+        raise RuntimeError('deployed loom-coordinator lacks --player-session-store/--coordinator-metadata; deploy Loom PR #50 (a4c2954f) or newer')
+    if 'wait-for-relay' not in coordinator_help or 'hole-punch' not in coordinator_help or 'relay' not in coordinator_help:
+        raise RuntimeError('deployed loom-coordinator lacks PR #51 relay flags (--relay/--hole-punch/--wait-for-relay)')
     sidecar_help = nas.run('node-b', f'{sidecar_bin} --help 2>&1 || true', check=False, timeout=30).stdout
     if 'player-sessions' not in sidecar_help:
-        raise RuntimeError('deployed loom-sidecar lacks --player-sessions; deploy Loom with M2 player-data support')
+        raise RuntimeError('deployed loom-sidecar lacks --player-sessions; deploy Loom PR #50 (a4c2954f) or newer')
+    if 'wait-for-relay' not in sidecar_help or 'hole-punch' not in sidecar_help or 'relay' not in sidecar_help:
+        raise RuntimeError('deployed loom-sidecar lacks PR #51 relay flags (--relay/--hole-punch/--wait-for-relay)')
+    ctx.summary['coordinator_flags_verified'] = ['player-session-store', 'coordinator-metadata', 'relay', 'hole-punch', 'wait-for-relay']
+    ctx.summary['sidecar_flags_verified'] = ['player-sessions', 'relay', 'hole-punch', 'wait-for-relay']
     for node in NODE_NAMES:
         key_remote = keys + '/' + node + '.key'
         nas.upload(node, keys_dir / (node + '.key'), key_remote)
@@ -726,22 +1023,35 @@ def deploy(args, nas, ctx):
     coordinator_key = keys + '/coordinator.key'
     nas.upload('node-b', keys_dir / 'coordinator.key', coordinator_key)
     nas.run('node-b', f'chmod 600 {shlex.quote(coordinator_key)}', timeout=30)
-    print('binaries, jars and fresh Loom identities are in place', flush=True)
+    print('binaries, jars and Loom identities are in place (' + str(ctx.summary.get('identity_source')) + ')', flush=True)
 
 
 def prepare_metadata(args, nas, ctx):
     root = args.remote_root
     metadata = root + '/metadata.json'
     coordinator = shlex.quote(args.remote_bin + '/loom-coordinator')
-    commands = [f'{coordinator} init --node-id coordinator --store {shlex.quote(metadata)}']
+    placements = []
     for owner, center in (('node-a', MAIN_CENTER), ('node-c', NODE_C_CENTER), ('node-d', NODE_D_CENTER)):
         for world in WORLDS:
             for dx in (-1, 0, 1):
                 for dz in (-1, 0, 1):
-                    x = center[0] + dx
-                    z = center[1] + dz
-                    commands.append(f'{coordinator} set-placement --node-id coordinator --store {shlex.quote(metadata)} --world {world} --x {x} --z {z} --owner {owner} --generation 1 --state active')
-    nas.run('node-b', 'set -e; ' + '; '.join(commands), timeout=120)
+                    placements.append((owner, world, center[0] + dx, center[1] + dz))
+    if args.local_coordinator_bin:
+        local_metadata = ctx.local_root / 'metadata.json'
+        local_bin = str(args.local_coordinator_bin)
+        subprocess.run([local_bin, 'init', '--node-id', 'coordinator', '--store', str(local_metadata)],
+                       check=True, timeout=60)
+        for owner, world, x, z in placements:
+            subprocess.run([local_bin, 'set-placement', '--node-id', 'coordinator', '--store', str(local_metadata),
+                            '--world', world, '--x', str(x), '--z', str(z), '--owner', owner,
+                            '--generation', '1', '--state', 'active'], check=True, timeout=60)
+        nas.upload('node-b', local_metadata, metadata)
+        print('coordinator placement metadata generated locally and uploaded (3 Regions x 3 dimensions x 3x3)', flush=True)
+        return
+    commands = [f'{coordinator} init --node-id coordinator --store {shlex.quote(metadata)}']
+    for owner, world, x, z in placements:
+        commands.append(f'{coordinator} set-placement --node-id coordinator --store {shlex.quote(metadata)} --world {world} --x {x} --z {z} --owner {owner} --generation 1 --state active')
+    nas.run('node-b', 'set -e; ' + '; '.join(commands), timeout=300)
     print('coordinator placement metadata initialized for 3 Regions x 3 dimensions x 3x3', flush=True)
 
 
@@ -774,6 +1084,16 @@ def prepare_server_configs(args, nas, ctx):
 def start_authority(args, nas, ctx):
     root = args.remote_root
     coordinator = shlex.quote(args.remote_bin + '/loom-coordinator')
+    sessions_dir = root + '/player-sessions'
+    nas.run('node-b', f'rm -rf {shlex.quote(sessions_dir)}', timeout=60)
+    if nas.exists('node-b', sessions_dir):
+        raise RuntimeError('failed to remove the old player-session store; legacy format 1 player_data may survive at ' + sessions_dir)
+    ctx.summary['player_session_store'] = {
+        'path': sessions_dir,
+        'clean_before_start': True,
+        'format_note': 'directory removed before coordinator startup; legacy format 1 player_data is rejected by Loom PR #50 and must not be present',
+    }
+    print('node-b player-session store removed and verified absent before coordinator startup (clean sessions.db)', flush=True)
     allow = []
     for node in NODE_NAMES:
         allow.append('--allow-worker')
@@ -784,21 +1104,28 @@ def start_authority(args, nas, ctx):
                         '--player-session-store', shlex.quote(root + '/player-sessions'),
                         '--coordinator-metadata', shlex.quote(root + '/metadata.json'),
                         '--identity', shlex.quote(root + '/keys/coordinator.key'),
-                        '--listen', '/ip4/0.0.0.0/udp/0/quic-v1'] + allow)
+                        '--listen', '/ip4/0.0.0.0/udp/0/quic-v1',
+                        '--relay', shlex.quote(args.relay_multiaddr),
+                        '--hole-punch',
+                        '--wait-for-relay', '30s'] + allow)
     log_path = root + '/coordinator.log'
     start_detached(nas, 'node-b', args, command, log_path, root + '/coordinator.pid')
-    _, text = nas.wait_log('node-b', log_path, re.compile(r'listen_addresses'), 45, 'coordinator startup', offset=0)
-    match = re.search(r'/udp/(\d+)/quic-v1', text)
-    if not match:
-        raise RuntimeError('coordinator did not advertise a UDP port: ' + text[-1000:])
-    host_b = args.hosts['node-b']
-    peer_coordinator = ctx.peers['coordinator']
-    authority = f'/ip4/{host_b}/udp/{match.group(1)}/quic-v1/p2p/{peer_coordinator}'
+    _, text = nas.wait_log('node-b', log_path, re.compile(r'"relay_address"\s*:\s*"[^"]+"'), 90, 'coordinator relay registration (--wait-for-relay 30s)', offset=0)
+    authority = parse_coordinator_relay_address(text, ctx.peers['coordinator'], args.relay_multiaddr, forbidden_hosts=(args.hosts['node-b'],))
     if not nas.pid_alive('node-b', root + '/coordinator.pid'):
         raise RuntimeError('coordinator exited during startup: ' + nas.tail_log('node-b', log_path, 4000))
+    sessions_db = sessions_dir + '/sessions.db'
+    if not nas.exists('node-b', sessions_db):
+        raise RuntimeError('coordinator did not create fresh player-session sessions.db at ' + sessions_db)
+    ctx.summary['player_session_store']['sessions_db_created'] = True
+    ctx.summary['coordinator_flags'] = {'player_session_store': True, 'coordinator_metadata': True, 'relay': True, 'hole_punch': True, 'wait_for_relay': '30s', 'listen': '/ip4/0.0.0.0/udp/0/quic-v1'}
     ctx.authority = authority
     ctx.summary['authority'] = authority
-    print(f'coordinator authority: {authority}', flush=True)
+    ctx.summary['authority_transport'] = 'loom-relay-circuit'
+    ctx.summary['coordinator_relay_address'] = authority
+    ctx.summary['coordinator_direct_authority_used'] = False
+    ctx.summary['no_easytier_loom_addresses'] = '10.126.126.' not in authority and args.hosts['node-b'] not in authority
+    print(f'coordinator authority (loom relay circuit): {authority}', flush=True)
 
 
 def start_sidecars(args, nas, ctx):
@@ -808,14 +1135,37 @@ def start_sidecars(args, nas, ctx):
         identity = shlex.quote(root + '/keys/' + node + '.key')
         command = ' '.join([sidecar, '--identity', identity, '--node-id', node,
                             '--authority', shlex.quote(ctx.authority), '--player-sessions',
+                            '--relay', shlex.quote(args.relay_multiaddr), '--hole-punch',
+                            '--wait-for-relay', '30s',
                             '--listen', '/ip4/0.0.0.0/udp/0/quic-v1', '--grpc', '127.0.0.1:50051'])
         start_detached(nas, node, args, command, root + '/sidecar.log', root + '/sidecar.pid')
+    sidecar_relay = {}
+    sidecar_missing = []
     for node in NODE_NAMES:
         log_path = root + '/sidecar.log'
-        nas.wait_log(node, log_path, re.compile(r'grpc_address'), 40, f'{node} sidecar startup', offset=0)
+        nas.wait_log(node, log_path, re.compile(r'grpc_address'), 90, f'{node} sidecar startup (--wait-for-relay 30s)', offset=0)
         if not nas.pid_alive(node, root + '/sidecar.pid'):
             raise RuntimeError(f'{node} sidecar exited during startup: ' + nas.tail_log(node, log_path, 3000))
-    print('four sidecars are ready with player-session authority proxy', flush=True)
+        text = nas.read_log(node, log_path)
+        info = parse_sidecar_startup(text, ctx.peers[node], args.relay_multiaddr, forbidden_hosts=(args.hosts[node],))
+        if info['relay_address'] is None:
+            sidecar_missing.append(node)
+        sidecar_relay[node] = info
+    ctx.summary['sidecar_relay_addresses'] = sidecar_relay
+    ctx.summary['sidecars_relay_registered'] = [node for node in NODE_NAMES if sidecar_relay[node]['relay_registered']]
+    ctx.summary['sidecars_relay_missing'] = sidecar_missing
+    ctx.summary['sidecar_authority'] = ctx.authority
+    ctx.summary['sidecar_authority_matches_coordinator_relay'] = True
+    ctx.summary['sidecar_flags_runtime'] = {'authority': ctx.authority, 'relay': args.relay_multiaddr, 'hole_punch': True, 'wait_for_relay': '30s'}
+    no_easytier = '10.126.126.' not in ctx.authority
+    for node, info in sidecar_relay.items():
+        if info['relay_address'] and '10.126.126.' in info['relay_address']:
+            no_easytier = False
+    ctx.summary['no_easytier_loom_addresses'] = no_easytier
+    if sidecar_missing:
+        ctx.summary['sidecar_relay_warning'] = 'sidecar startup JSON lacked relay_address for: ' + ', '.join(sidecar_missing)
+        print('WARNING: sidecar startup JSON lacked relay_address for: ' + ', '.join(sidecar_missing), flush=True)
+    print('four sidecars are ready with player-session authority proxy over loom relay circuit', flush=True)
 
 
 def start_initial_servers(args, nas, ctx):
@@ -856,6 +1206,10 @@ def setup_node_a_world(args, nas, ctx):
 
 
 def setup_node_cd(args, nas, ctx):
+    if args.skip_node_cd_workload:
+        print('node-c/node-d write workload skipped by flag; liveness and placement checks remain active', flush=True)
+        ctx.summary['node_cd_workload_skipped'] = True
+        return
     root = args.remote_root
     specs = (
         ('node-c', 'server-c', NODE_C_BLOCK, NODE_C_CENTER, (896, 800)),
@@ -927,6 +1281,41 @@ def run_client_a(args, nas, ctx):
     print(f'client A uuid={info["uuid"]} placed={placed}', flush=True)
 
 
+def verify_node_a_session_ownership(args, nas, ctx):
+    root = args.remote_root
+    log_path = root + '/server-a/server.log'
+    player = ctx.player_uuid
+    deadline = time.monotonic() + 60
+    while True:
+        text = nas.read_log('node-a', log_path)
+        owned = parse_session_owned(text, player)
+        if owned:
+            raise RuntimeError('node-a logged SESSION_OWNED although the authority was supposed to be clean; player session pre-existed: ' + owned[-1]['line'])
+        acquired = parse_session_acquired(text, player)
+        if acquired:
+            event = acquired[-1]
+            if event['epoch'] != 1 or event['node'] != 'node-a':
+                raise RuntimeError('node-a SESSION_ACQUIRED has unexpected epoch/node: ' + event['line'])
+            break
+        claimed = parse_claimed(text, player)
+        if claimed:
+            raise RuntimeError('node-a logged LOOM_PLAYER_DATA_CLAIMED instead of SESSION_ACQUIRED. CLAIMED is only the branch for an existing player_data record without a session; a clean sessions.db acceptance must produce SESSION_ACQUIRED epoch=1: ' + claimed[-1]['line'])
+        if time.monotonic() >= deadline:
+            raise RuntimeError('timed out waiting for node-a SESSION_ACQUIRED (or CLAIMED diagnostics); log tail:\n' + text[-4000:])
+        time.sleep(0.5)
+    ctx.session_branch = 'acquired'
+    ctx.node_a_session_event = event
+    ctx.summary['session_ownership_node_a'] = {
+        'branch': 'acquired',
+        'epoch': event['epoch'],
+        'node': event['node'],
+        'line': event['line'],
+        'note': 'new player on clean sessions.db: Query NOT_FOUND -> QueryPlayerData NOT_FOUND -> Acquire(epoch=1); CLAIMED is the stale-data branch and is rejected for this clean-run acceptance',
+    }
+    ctx.summary['checks'].append('node-a:session:acquired:epoch=1')
+    print('node-a session ownership acquired epoch=1 node=node-a', flush=True)
+
+
 def wait_player_data_published(args, nas, ctx):
     root = args.remote_root
     log_path = root + '/server-a/server.log'
@@ -940,19 +1329,47 @@ def wait_player_data_published(args, nas, ctx):
                                     lambda item: item['source'] == 'node-a', 120, 'node-a player-data publication')
     failures = parse_player_failures(text, player)
     if failures:
-        raise RuntimeError('node-a reported player-data failure: ' + failures[-1])
-    ctx.published = event
+        raise RuntimeError('node-a reported a fencing/failure event: ' + failures[-1])
     version = event['version']
     size = event['size']
     source = event['source']
-    ctx.summary['player_data'] = {'player': player, 'published_version': version,
-                                  'published_source': source, 'published_size': size,
-                                  'rpo_note': 'RPO is the last successfully PUBLISHED snapshot before the node-a kill; player-data publication is not fenced by a session epoch or owner check'}
+    owner = event['owner']
+    epoch = event['sessionEpoch']
+    region = event['region']
+    checksum = event['checksum']
+    retry = event['retry']
+    if version != 1:
+        raise RuntimeError('node-a PUBLISHED version=' + str(version) + ', expected 1 on clean authority: ' + event['line'])
+    if source != 'node-a' or owner != 'node-a':
+        raise RuntimeError('node-a PUBLISHED source/owner unexpected: ' + event['line'])
+    if epoch != 1:
+        raise RuntimeError('node-a PUBLISHED sessionEpoch=' + str(epoch) + ', expected 1: ' + event['line'])
+    if region != PLAYER_REGION:
+        raise RuntimeError('node-a PUBLISHED region=' + str(region) + ', expected ' + PLAYER_REGION + ': ' + event['line'])
+    if retry != 'false':
+        raise RuntimeError('node-a PUBLISHED retry=' + str(retry) + ', expected false on happy path: ' + event['line'])
+    if not re.fullmatch(r'[0-9a-f]{64}', checksum):
+        raise RuntimeError('node-a PUBLISHED checksum is not a SHA-256 hex digest: ' + event['line'])
+    skips = parse_restore_skipped(text, player)
+    ctx.published = event
+    ctx.summary['player_data'] = {
+        'player': player,
+        'published_version': version,
+        'published_source': source,
+        'published_owner': owner,
+        'published_session_epoch': epoch,
+        'published_size': size,
+        'published_checksum': checksum,
+        'published_retry': retry,
+        'published_region': region,
+        'node_a_restore_skipped_reasons': [skip['reason'] for skip in skips],
+        'rpo_note': 'RPO is the last successfully PUBLISHED snapshot before the node-a kill; login/publication is fenced by session owner/epoch, expected-version CAS and Region placement/lease (Loom PR #50 / ShreddedPaper PR #42)',
+    }
     files = hash_player_files(nas, 'node-a', args, 'server-a', player)
     ctx.player_files_a = files
     ctx.summary['player_data']['node_a_files'] = files
     ctx.summary['timings']['node_a_save_publish_seconds'] = round(time.monotonic() - started, 1)
-    print(f'node-a published player snapshot version={version} size={size} source={source}', flush=True)
+    print(f'node-a published player snapshot version={version} source={source} owner={owner} sessionEpoch={epoch} region={region}', flush=True)
 
 
 def start_supervisor(args, nas, ctx):
@@ -1037,6 +1454,20 @@ def run_client_b_and_verify(args, nas, ctx):
     ctx.tunnels.append(tunnel)
     wait_tunnel_ready(tunnel)
     def on_placed(info):
+        takeover, text = wait_player_event(nas, 'node-b', server_b_log, parse_takeover, player,
+                                           lambda item: item['owner'] == 'node-b' and item['epoch'] == 2,
+                                           60, 'node-b player-session takeover')
+        if takeover['region'] != PLAYER_REGION:
+            raise RuntimeError('node-b TAKEOVER region=' + str(takeover['region']) + ', expected ' + PLAYER_REGION + ': ' + takeover['line'])
+        starts = parse_takeover_start(text, player)
+        if not starts:
+            raise RuntimeError('node-b TAKEOVER logged without TAKEOVER_START: ' + takeover['line'])
+        start = starts[-1]
+        if start['previousOwner'] != 'node-a' or start['previousEpoch'] != 1 or start['region'] != PLAYER_REGION:
+            raise RuntimeError('node-b TAKEOVER_START unexpected previous owner/epoch/region: ' + start['line'])
+        failures = parse_player_failures(text, player)
+        if failures:
+            raise RuntimeError('node-b reported a fencing/failure event before restore: ' + failures[-1])
         event, text = wait_player_event(nas, 'node-b', server_b_log, parse_restored, player,
                                         lambda item: True, 60, 'node-b player-data restore')
         skipped = parse_restore_skipped(text, player)
@@ -1044,15 +1475,21 @@ def run_client_b_and_verify(args, nas, ctx):
             raise RuntimeError('node-b skipped restoring player data: ' + str(skipped[-1]))
         if event['source'] != published['source']:
             raise RuntimeError('node-b restored player data from source ' + str(event['source']) + ', expected ' + str(published['source']))
-        if event['version'] != published['version'] or event['size'] != published['size']:
+        if (event['version'] != published['version'] or event['size'] != published['size']
+                or event['checksum'] != published['checksum']):
             raise RuntimeError('node-b restored a different snapshot: restored=' + str(event) + ' published=' + str(published))
+        if event['sessionEpoch'] != 2:
+            raise RuntimeError('node-b RESTORED sessionEpoch=' + str(event['sessionEpoch']) + ', expected 2: ' + event['line'])
+        ctx.takeover_start_event = start
+        ctx.takeover_event = takeover
         ctx.restored_event = event
         files_b = hash_player_files(nas, 'node-b', args, 'server-b', player)
         assert_player_files_match(ctx.player_files_a, files_b, player)
         ctx.player_files_b = files_b
         restored_version = event['version']
         restored_source = event['source']
-        print(f'node-b restored player snapshot version={restored_version} source={restored_source} and files match node-a', flush=True)
+        restored_epoch = event['sessionEpoch']
+        print(f'node-b restored player snapshot version={restored_version} source={restored_source} sessionEpoch={restored_epoch} and files match node-a', flush=True)
     started = time.monotonic()
     info = run_client(args, ctx, PLAYER_NAME, tunnel.local_port, PLAYER_SAVED_POSITION, PLAYER_TARGET_B,
                       'client-b.log', on_placed=on_placed)
@@ -1063,8 +1500,8 @@ def run_client_b_and_verify(args, nas, ctx):
     placed_b = info.get('placed')
     if placed_b != PLAYER_TARGET_B:
         raise RuntimeError(f'client B placed {placed_b} != {PLAYER_TARGET_B}')
-    if ctx.restored_event is None:
-        raise RuntimeError('client B did not verify restored player data')
+    if ctx.restored_event is None or ctx.takeover_event is None or ctx.takeover_start_event is None:
+        raise RuntimeError('client B did not verify restored player data and takeover')
     ctx.summary['client_b'] = {'name': info['name'], 'uuid': info['uuid'], 'placed': list(placed_b),
                                'expected_spawn': list(PLAYER_SAVED_POSITION)}
     mark = nas.log_mark('node-b', server_b_log)
@@ -1080,31 +1517,99 @@ def run_client_b_and_verify(args, nas, ctx):
                                         120, 'node-b player-data republish')
     failures = parse_player_failures(text, player)
     if failures:
-        raise RuntimeError('node-b reported player-data failure: ' + failures[-1])
+        raise RuntimeError('node-b reported a fencing/failure event: ' + failures[-1])
     if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
         raise RuntimeError('node-b logged STARTUP_FAILED')
+    new_version = new_event['version']
+    new_source = new_event['source']
+    new_owner = new_event['owner']
+    new_epoch = new_event['sessionEpoch']
+    new_size = new_event['size']
+    new_checksum = new_event['checksum']
+    new_region = new_event['region']
+    new_retry = new_event['retry']
+    if new_version != 2:
+        raise RuntimeError('node-b PUBLISHED version=' + str(new_version) + ', expected 2: ' + new_event['line'])
+    if new_source != 'node-b' or new_owner != 'node-b':
+        raise RuntimeError('node-b PUBLISHED source/owner unexpected: ' + new_event['line'])
+    if new_epoch != 2:
+        raise RuntimeError('node-b PUBLISHED sessionEpoch=' + str(new_epoch) + ', expected 2: ' + new_event['line'])
+    if new_region != PLAYER_REGION:
+        raise RuntimeError('node-b PUBLISHED region=' + str(new_region) + ', expected ' + PLAYER_REGION + ': ' + new_event['line'])
+    if new_retry != 'false':
+        raise RuntimeError('node-b PUBLISHED retry=' + str(new_retry) + ', expected false on happy path: ' + new_event['line'])
+    if not re.fullmatch(r'[0-9a-f]{64}', new_checksum):
+        raise RuntimeError('node-b PUBLISHED checksum is not a SHA-256 hex digest: ' + new_event['line'])
+    ready_pos = text.find('LOOM_WORLDSTORE_ONLINE_READY')
+    takeover_start_pos = text.find(ctx.takeover_start_event['line'])
+    takeover_pos = text.find(ctx.takeover_event['line'])
     restored_pos = text.find(restored['line'])
     published_pos = text.find(new_event['line'])
-    ready_pos = text.find('LOOM_WORLDSTORE_ONLINE_READY')
-    if restored_pos < 0 or published_pos < 0 or ready_pos < 0:
-        raise RuntimeError('node-b log is missing READY or player-data lines')
-    if not (ready_pos < restored_pos < published_pos):
-        raise RuntimeError(f'node-b ordering invalid: ready={ready_pos} restored={restored_pos} published={published_pos}')
+    if min(ready_pos, takeover_start_pos, takeover_pos, restored_pos, published_pos) < 0:
+        raise RuntimeError('node-b log is missing READY, TAKEOVER or player-data lines')
+    if not (ready_pos < takeover_start_pos < takeover_pos < restored_pos < published_pos):
+        raise RuntimeError('node-b ordering invalid: ready=' + str(ready_pos) + ' takeover_start=' + str(takeover_start_pos)
+                           + ' takeover=' + str(takeover_pos) + ' restored=' + str(restored_pos) + ' published=' + str(published_pos))
     data = ctx.summary['player_data']
+    start = ctx.takeover_start_event
+    takeover = ctx.takeover_event
     data.update({
+        'takeover_previous_owner': start['previousOwner'],
+        'takeover_previous_epoch': start['previousEpoch'],
+        'takeover_owner': takeover['owner'],
+        'takeover_epoch': takeover['epoch'],
+        'takeover_region': takeover['region'],
         'restored_version': restored['version'],
         'restored_source': restored['source'],
         'restored_size': restored['size'],
+        'restored_checksum': restored['checksum'],
+        'restored_session_epoch': restored['sessionEpoch'],
         'node_b_files': ctx.player_files_b,
         'files_match': True,
-        'republished_version': new_event['version'],
-        'republished_source': new_event['source'],
-        'republished_size': new_event['size'],
+        'republished_version': new_version,
+        'republished_source': new_source,
+        'republished_owner': new_owner,
+        'republished_session_epoch': new_epoch,
+        'republished_size': new_size,
+        'republished_checksum': new_checksum,
+        'republished_region': new_region,
+        'republished_retry': new_retry,
     })
     ctx.republished_event = new_event
-    new_version = new_event['version']
-    new_source = new_event['source']
-    print(f'node-b republished snapshot version={new_version} source={new_source}', flush=True)
+    print(f'node-b republished snapshot version={new_version} source={new_source} owner={new_owner} sessionEpoch={new_epoch} region={new_region}', flush=True)
+
+
+def verify_fencing_invariants(args, nas, ctx):
+    root = args.remote_root
+    player = ctx.player_uuid
+    violations = []
+    for node, relative in (('node-a', 'server-a/server.log'), ('node-b', 'server-b/server.log')):
+        text = nas.read_log(node, root + '/' + relative)
+        for line in parse_player_failures(text, player):
+            violations.append(node + ': ' + line)
+    if violations:
+        raise RuntimeError('fencing/failure events on the happy path: ' + ' | '.join(violations[:5]))
+    node_b_text = nas.read_log('node-b', root + '/server-b/server.log')
+    skipped = parse_restore_skipped(node_b_text, player)
+    if skipped:
+        raise RuntimeError('node-b logged RESTORE_SKIPPED for the reconnected player on the happy path: ' + str(skipped[-1]))
+    if not ctx.republished_event or not ctx.restored_event or not ctx.takeover_event:
+        raise RuntimeError('fencing invariants require completed takeover/restore/republish')
+    if ctx.republished_event['version'] <= ctx.restored_event['version']:
+        raise RuntimeError('node-b republished version did not advance: ' + str(ctx.republished_event))
+    ctx.summary['forbidden_player_events'] = []
+    ctx.summary['fencing_checks'] = {
+        'session_owner_epoch_fenced': True,
+        'expected_version_cas': True,
+        'region_authorized': True,
+        'node_a_session_acquired_epoch': ctx.node_a_session_event['epoch'],
+        'node_b_takeover_epoch': ctx.takeover_event['epoch'],
+        'node_b_restored_session_epoch': ctx.restored_event['sessionEpoch'],
+        'node_b_republished_version': ctx.republished_event['version'],
+        'forbidden_events_absent_on': ['node-a', 'node-b'],
+    }
+    ctx.summary['checks'].append('fencing:no-forbidden-events')
+    print('no LOOM_PLAYER_DATA_FENCED/LOGIN_FENCED/TAKEOVER_FAILED/CLAIM_FAILED/PUBLISH_FAILED events on the happy path', flush=True)
 
 
 def verify_blocks_on_node_b(args, nas, ctx):
@@ -1149,20 +1654,29 @@ def verify_node_cd_alive(args, nas, ctx):
     print('node-c and node-d answered console commands after failover', flush=True)
 
 
-def verify_placements(args, nas, ctx):
+def verify_placements(args, nas, ctx, main_owner='node-b', phase='final'):
     root = args.remote_root
     coordinator = shlex.quote(args.remote_bin + '/loom-coordinator')
     metadata = shlex.quote(root + '/metadata.json')
     process = nas.run('node-b', f'{coordinator} status --node-id coordinator --store {metadata}', timeout=60)
-    ctx.placement_status_text = process.stdout
+    text = process.stdout
+    ctx.placement_status_texts[phase] = text
+    ctx.placement_status_text = text
     try:
-        document = json.loads(process.stdout)
+        document = json.loads(text)
     except json.JSONDecodeError as exception:
-        raise RuntimeError('coordinator status did not return JSON: ' + process.stdout[-2000:]) from exception
-    assert_placements(document)
-    ctx.summary['placement_owners'] = {'main': ['node-b'], 'node_c': ['node-c'], 'node_d': ['node-d']}
-    ctx.summary['placement_regions_verified'] = len(expected_placements())
-    print('placement ownership verified: main=node-b, node-c=node-c, node-d=node-d', flush=True)
+        raise RuntimeError('coordinator status did not return JSON: ' + text[-2000:]) from exception
+    assert_placements(document, main_owner, phase)
+    owners = {'main': [main_owner], 'node_c': ['node-c'], 'node_d': ['node-d']}
+    ctx.summary.setdefault('placement_checks', {})[phase] = {'main_owner': main_owner,
+                                                              'regions_verified': len(expected_placements(main_owner))}
+    if phase == 'initial':
+        ctx.summary['placement_initial'] = owners
+    else:
+        ctx.summary['placement_owners'] = owners
+        ctx.summary['placement_regions_verified'] = len(expected_placements(main_owner))
+    ctx.summary['checks'].append(f'placement:{phase}:main={main_owner}')
+    print(f'placement ownership verified ({phase}): main={main_owner}, node-c=node-c, node-d=node-d', flush=True)
 
 
 def collect_watchdog(args, nas, ctx):
@@ -1236,13 +1750,23 @@ def maybe_check_stale_node_a(args, nas, ctx):
         'rejected': True,
         'ready': False,
         'seconds': seconds,
-        'note': 'startup failed before READY; placement and lease rejection are implicit in the authority retry loop, no explicit denial log line is emitted, player-data publication is not fenced',
+        'note': 'startup failed before READY; placement and lease rejection are implicit in the authority retry loop, no explicit denial log line is emitted; player-data publication is additionally session-owner/epoch and Region fenced by PR #42/#50',
     }
     print(f'stale node-a was not READY and failed startup in {seconds}s', flush=True)
 
 
 def record_versions(args, ctx):
+    ctx.summary['paperclip_path'] = str(args.paperclip)
+    ctx.summary['loom_path'] = str(args.loom)
     ctx.summary['paperclip_sha256'] = sha256_file(args.paperclip)
+    ctx.summary['relay_multiaddr'] = args.relay_multiaddr
+    ctx.summary['relay_peer_id'] = args.relay_peer_id
+    ctx.summary['identity_source'] = 'identity_dir' if args.identity_dir is not None else 'generated'
+    if args.identity_dir is not None:
+        ctx.summary['identity_dir'] = str(args.identity_dir)
+    ctx.summary['easytier_role'] = 'ssh-management-and-client-tunnel-target-only; no Loom data plane'
+    ctx.summary['client_game_tunnel'] = {'relay_host': args.tunnel_relay_host,
+                                         'mode': 'vps-tcp-relay' if args.tunnel_relay_host else 'direct-ssh-target'}
     repo_root = Path(__file__).resolve().parent.parent
     for label, directory in (('shreddedpaper_commit', repo_root), ('loom_commit', args.loom)):
         try:
@@ -1253,13 +1777,55 @@ def record_versions(args, ctx):
             ctx.summary[label + '_error'] = str(exception)
 
 
+def validate_loom_fencing_source(args, ctx):
+    session_go = args.loom / 'internal' / 'session' / 'session.go'
+    proto = args.loom / 'proto' / 'loom' / 'player' / 'v1' / 'player.proto'
+    if not session_go.is_file() or not proto.is_file():
+        raise RuntimeError('--loom must be a Loom source checkout containing internal/session/session.go and proto/loom/player/v1/player.proto: ' + str(args.loom))
+    source = session_go.read_text(errors='replace')
+    proto_text = proto.read_text(errors='replace')
+    missing = []
+    for marker in ('playerDataFormatVersion = 2', 'func (store *Store) Takeover', 'func (store *Store) Claim', 'func (store *Store) QueryPlayerData'):
+        if marker not in source:
+            missing.append(marker)
+    for marker in ('rpc Takeover(', 'rpc Claim(', 'rpc QueryPlayerData('):
+        if marker not in proto_text:
+            missing.append(marker)
+    coordinator_go = args.loom / 'cmd' / 'loom-coordinator' / 'region_authority.go'
+    sidecar_go = args.loom / 'cmd' / 'loom-sidecar' / 'main.go'
+    relay_missing = []
+    if not coordinator_go.is_file() or not sidecar_go.is_file():
+        relay_missing.append('cmd/loom-coordinator/region_authority.go and cmd/loom-sidecar/main.go')
+    else:
+        coordinator_source = coordinator_go.read_text(errors='replace')
+        sidecar_source = sidecar_go.read_text(errors='replace')
+        for label, text in (('coordinator', coordinator_source), ('sidecar', sidecar_source)):
+            for marker in ('"wait-for-relay"', '"hole-punch"', '"relay"', 'relay_address'):
+                if marker not in text:
+                    relay_missing.append(label + ':' + marker)
+    if missing:
+        raise RuntimeError('--loom lacks Loom PR #49/#50 player-data fencing (build from a4c2954f or newer); missing: ' + ', '.join(missing))
+    if relay_missing:
+        raise RuntimeError('--loom lacks Loom PR #51 static relay support (--relay/--hole-punch/--wait-for-relay/relay_address); missing: ' + ', '.join(relay_missing))
+    ctx.summary['loom_fencing_source_verified'] = True
+    ctx.summary['loom_relay_source_verified'] = True
+    ctx.summary['loom_fencing_markers'] = ['playerDataFormatVersion=2', 'Claim', 'Takeover', 'QueryPlayerData']
+    ctx.summary['loom_relay_markers'] = ['relay', 'hole-punch', 'wait-for-relay', 'relay_address']
+    ctx.summary['loom_fencing_reference'] = 'Loom PR #50 a4c2954f (Claim/Takeover/expected-version/Region fencing)'
+    ctx.summary['loom_relay_reference'] = 'Loom PR #51 2778894 (static relay/DCUtR/wait-for-relay/relay_address)'
+    ctx.summary['jvm_fencing_required'] = 'ShreddedPaper PR #42 (JVM claim/takeover, owner/sessionEpoch/expectedVersion/region)'
+    print('local Loom source has PR #49/#50 fencing and PR #51 static relay markers', flush=True)
+
+
 def run(args, nas, ctx):
     record_versions(args, ctx)
+    validate_loom_fencing_source(args, ctx)
     preflight(args, nas, ctx)
     reset_remote(args, nas, ctx)
     ctx.remote_started = True
     deploy(args, nas, ctx)
     prepare_metadata(args, nas, ctx)
+    verify_placements(args, nas, ctx, main_owner='node-a', phase='initial')
     prepare_server_configs(args, nas, ctx)
     start_authority(args, nas, ctx)
     start_sidecars(args, nas, ctx)
@@ -1267,16 +1833,19 @@ def run(args, nas, ctx):
     setup_node_a_world(args, nas, ctx)
     setup_node_cd(args, nas, ctx)
     run_client_a(args, nas, ctx)
+    verify_node_a_session_ownership(args, nas, ctx)
     wait_player_data_published(args, nas, ctx)
     start_supervisor(args, nas, ctx)
     kill_node_a_and_wait_failover(args, nas, ctx)
+    verify_placements(args, nas, ctx, main_owner='node-b', phase='post-failover')
     run_client_b_and_verify(args, nas, ctx)
+    verify_fencing_invariants(args, nas, ctx)
     verify_blocks_on_node_b(args, nas, ctx)
     verify_node_cd_alive(args, nas, ctx)
-    verify_placements(args, nas, ctx)
+    verify_placements(args, nas, ctx, main_owner='node-b', phase='final')
     maybe_check_stale_node_a(args, nas, ctx)
     if ctx.stale_checked:
-        verify_placements(args, nas, ctx)
+        verify_placements(args, nas, ctx, main_owner='node-b', phase='after-stale')
 
 
 def cleanup(args, nas, ctx):
@@ -1356,7 +1925,7 @@ def cleanup(args, nas, ctx):
                 r'[s]leep 7200']
     for node in NODE_NAMES:
         for pattern in patterns:
-            command = f'pgrep -f {shlex.quote(pattern)} 2>/dev/null || true'
+            command = process_match_command(pattern)
             output = attempt(problems, f'pgrep {node}', lambda node=node, command=command: nas.run(node, command, check=False, timeout=30).stdout.strip())
             if output:
                 problems.append(f'residual process on {node} matching {pattern}: ' + ' | '.join(output.splitlines()[:5]))
@@ -1365,7 +1934,7 @@ def cleanup(args, nas, ctx):
     time.sleep(1)
     for node in NODE_NAMES:
         for pattern in patterns:
-            command = f'pgrep -f {shlex.quote(pattern)} 2>/dev/null || true'
+            command = process_match_command(pattern)
             output = attempt(problems, f'pgrep after cleanup {node}', lambda node=node, command=command: nas.run(node, command, check=False, timeout=30).stdout.strip())
             if output:
                 problems.append(f'residual process remained on {node} matching {pattern}: ' + ' | '.join(output.splitlines()[:5]))
@@ -1409,6 +1978,11 @@ def collect_evidence(args, nas, ctx):
                     (evidence / name).write_text(text)
             except Exception as exception:
                 errors.append(f'{node}:{relative}: {exception}')
+    for phase, status_text in ctx.placement_status_texts.items():
+        try:
+            (evidence / ('node-b-placement-' + phase + '.json')).write_text(status_text)
+        except Exception as exception:
+            errors.append(f'placement status {phase}: {exception}')
     if ctx.placement_status_text:
         try:
             (evidence / 'node-b-placement-status.json').write_text(ctx.placement_status_text)
@@ -1448,9 +2022,9 @@ def print_diagnostics(args, nas, ctx):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('paperclip', type=lambda value: Path(value).resolve(strict=True),
-                        help='local ShreddedPaper M2 server jar')
+                        help='local ShreddedPaper PR #42 JVM-fencing server jar')
     parser.add_argument('loom', type=lambda value: Path(value).resolve(strict=True),
-                        help='local Loom checkout with M2 player-session authority')
+                        help='local Loom checkout at PR #49/#51 (fencing + static relay, relay branch 2778894 or newer) with player-session authority')
     parser.add_argument('--vanilla-jar', type=lambda value: Path(value).resolve(strict=True),
                         help='optional local mojang_26.3.jar uploaded to <remote-root>/common/')
     parser.add_argument('--ssh-user', default='jimo')
@@ -1473,14 +2047,49 @@ def parse_args():
     parser.add_argument('--server-port', type=int, default=25575)
     parser.add_argument('--restore-timeout-ms', type=int, default=60000)
     parser.add_argument('--goarch', default='amd64', help='GOARCH for Loom binaries built for the NAS nodes')
+    parser.add_argument('--loom-transport-bin', type=lambda value: Path(value).resolve(strict=True), default=None,
+                        help='prebuilt linux loom-transport (for runners without Go; use with --skip-deploy)')
+    parser.add_argument('--relay-multiaddr', default=os.environ.get('LOOM_RELAY_MULTIADDR'),
+                        help='required full public Loom static relay multiaddr including /p2p/<relay-peer-id> (or env LOOM_RELAY_MULTIADDR); the VPS relay must already be running')
+    parser.add_argument('--identity-dir', type=lambda value: Path(value).expanduser().resolve(strict=True), default=None,
+                        help='pre-generated fixed identity directory with relay.key, coordinator.key and node-a..node-d.key (or env LOOM_IDENTITY_DIR); the VPS relay ACL must include these peer IDs')
+    parser.add_argument('--local-coordinator-bin', type=lambda value: Path(value).resolve(strict=True), default=None,
+                        help='local linux loom-coordinator binary used to generate metadata.json quickly before upload')
+    parser.add_argument('--tunnel-relay-host', default=None,
+                        help='optional TCP relay host for client game tunnels (e.g. a VPS that reaches the NAS game ports)')
+    parser.add_argument('--tunnel-relay-port', type=int, default=22)
+    parser.add_argument('--tunnel-relay-user', default='root')
+    parser.add_argument('--tunnel-relay-key', type=lambda value: Path(value).resolve(strict=True), default=None)
+    parser.add_argument('--tunnel-relay-ssh', default=None,
+                        help='real ssh binary for the relay tunnel (bypasses PATH wrappers)')
     parser.add_argument('--evidence-dir', type=lambda value: Path(value).expanduser().resolve(), default=None)
     parser.add_argument('--skip-deploy', action='store_true',
-                        help='reuse pre-deployed M2 Loom binaries and server jar; still builds loom-transport and regenerates identities')
+                        help='reuse pre-deployed M3 fencing+relay Loom binaries and PR #42 server jar; still builds/copies loom-transport and uploads identities (fixed when --identity-dir is set)')
+    parser.add_argument('--skip-node-cd-workload', action='store_true',
+                        help='skip node-c/node-d forceload/save workload for player-fencing acceptance; '
+                             'node-c/d still start, must stay alive, and placement/cleanup checks remain active')
     parser.add_argument('--check-stale-node-a', action='store_true',
                         help='after the acceptance, restart node-a and require that it cannot become READY')
     parser.add_argument('--fail-on-watchdog', action='store_true',
                         help='treat server watchdog thread-dump lines in the start, play, failover and stop window as a failure')
     args = parser.parse_args()
+    relay_raw = args.relay_multiaddr or os.environ.get('LOOM_RELAY_MULTIADDR')
+    try:
+        args.relay_multiaddr, args.relay_peer_id = parse_relay_multiaddr(relay_raw)
+    except RuntimeError as exception:
+        parser.error(str(exception))
+    if args.identity_dir is None:
+        env_identity = os.environ.get('LOOM_IDENTITY_DIR')
+        if env_identity:
+            try:
+                args.identity_dir = Path(env_identity).expanduser().resolve(strict=True)
+            except OSError as exception:
+                parser.error('--identity-dir: ' + str(exception))
+    if args.identity_dir is not None:
+        try:
+            validate_identity_dir(args.identity_dir)
+        except RuntimeError as exception:
+            parser.error(str(exception))
     if not (1 <= args.ssh_port <= 65535):
         parser.error('--ssh-port must be between 1 and 65535')
     if not (1 <= args.server_port <= 65535):
@@ -1554,7 +2163,7 @@ def main():
         suffix = ''
         if watchdog_count:
             suffix = f'; WARNING: {watchdog_count} watchdog lines recorded in the test and stop window, strict M3 gate requires --fail-on-watchdog'
-        print(f'PASS: 4-node NAS real-client player-data failover and reconnect verified; evidence={args.evidence_dir}{suffix}', flush=True)
+        print(f'PASS: 4-node NAS real-client player-data fencing failover and reconnect verified over loom relay circuit; evidence={args.evidence_dir}{suffix}', flush=True)
         shutil.rmtree(local_root, ignore_errors=True)
         return
     ctx.summary['result'] = 'FAIL'
