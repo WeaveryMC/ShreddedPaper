@@ -246,14 +246,14 @@ LOOM_CHECKPOINT_RESTORED world=minecraft:overworld region=RegionPos[100, 100] ch
 
 ### 玩家数据恢复安全与运维说明（2026-12-21）
 
-复制玩家数据在跳过恢复前会校验本地 applied marker 与实际三文件（`players/data/<uuid>.dat`、stats、advancements）。marker（`world/players/data/.loom-player-replication/<uuid>.properties`）记录 `version`、`checksum`、`sourceNodeId`、`statsPresent`、`advancementsPresent`、`pending`。保存捕获新本地文件时先写 `pending=true` marker，authority `PutPlayerData` 成功后才替换为已发布 marker；`pendingMarkerIsNewer` 防止较旧的 in-flight publish 覆盖较新的 pending 捕获。
+复制玩家数据在跳过恢复前会校验本地 applied marker 与实际三文件（`players/data/<uuid>.dat`、stats、advancements）。marker（`world/players/data/.loom-player-replication/<uuid>.properties`）记录 `version`、`checksum`、`sourceNodeId`、`statsPresent`、`advancementsPresent`、`pending`。保存捕获新本地文件时先写 `pending=true` marker，authority `PutPlayerData` 成功后才替换为已发布 marker；`pendingMarkerIsNewer` 防止较旧的 in-flight publish 覆盖较新的 pending 捕获。pending marker 记录真实 authority base 版本（`knownVersion`，新玩家可以为 `0`），不再伪造成 `1`；`inspectMarker` 仅对 pending marker 允许版本 `0`。登录时若 pending base 低于远端且 checksum 不同（例如 base `0` 对另一 owner 已发布的 v1），返回 `LOCAL_PENDING_CONFLICT` 并 fail-closed；只有 checksum 相同才更新 marker，远端更旧则 `SKIP_PENDING_LOCAL_AHEAD`。
 
 `loom:` 下新增/更新的配置：
 
 - `player-data-restore-fallback-enabled` 默认 `false`（生产 fail-closed）。仅显式开启时，可识别的明确损坏快照（decode/checksum/size 失败）才会 quarantine 并降级到 authority 上一版、保留的本地文件或新玩家状态；权限/fence/owner 变化、不支持的 record/snapshot 格式、stale owner 一律 fail-closed。
 - `player-data-backup-retention` 默认 `5`（钳制 1-50）；新备份/quarantine 记录产生后按上限清理旧的按玩家 `.loom-player-backups` 目录与 `.loom-player-quarantine` 记录，删除失败会计数并记录日志。
 
-恢复语义：`restoreFallback` 在每次 fallback 准入前重新校验当前 ACTIVE session owner/epoch（`handleInvalidRemoteSnapshot` 同时校验 `Query` 与 `QueryPlayerData` 的 current owner/epoch/state）。`GetPreviousPlayerData` 只对 `NOT_FOUND` 降级；`FAILED_PRECONDITION`、`PERMISSION_DENIED`、`ABORTED`、`UNAUTHENTICATED`、`INVALID_ARGUMENT`、`INTERNAL`、传输/客户端校验错误一律 fail-closed。本地 VALID marker 版本不低于 remote/previous 时优先保留本地；pending marker 遇远端更新且 checksum 相同则更新 marker，内容不同则 fail-closed 交给运维。marker 无效且版本不低于 remote 时按“本地较新或损坏”保留本地并 fail-closed，绝不被旧 remote 覆盖。
+恢复语义：`restoreFallback` 在每次 fallback 准入前重新校验当前 ACTIVE session owner/epoch（`handleInvalidRemoteSnapshot` 同时校验 `Query` 与 `QueryPlayerData` 的 current owner/epoch/state）。`GetPreviousPlayerData` 只对 `NOT_FOUND` 降级；`FAILED_PRECONDITION`、`PERMISSION_DENIED`、`ABORTED`、`UNAUTHENTICATED`、`INVALID_ARGUMENT`、`INTERNAL`、传输/客户端校验错误一律 fail-closed。本地 VALID marker 版本不低于 remote/previous 时优先保留本地；pending marker 仅当远端 checksum 相同才更新 marker，远端更新/同版本但内容不同（含 base 0 对 remote v1）则 fail-closed 交给运维。客户端校验异常路径也会先用 authority metadata 调 `decideRestore`，invalid/pending 本地冲突不会被 previous/local fallback 覆盖；previous 快照若格式版本/flags 不支持则 fail-closed。marker 无效且版本不低于 remote 时按“本地较新或损坏”保留本地并 fail-closed，绝不被旧 remote 覆盖。
 
 运维/升级步骤：
 

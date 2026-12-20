@@ -193,7 +193,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         }
         final boolean statsPresent = snapshot.stats() != null;
         final boolean advancementsPresent = snapshot.advancements() != null;
-        final long pendingBaseVersion = state.knownVersion() > 0L ? state.knownVersion() : 1L;
+        final long pendingBaseVersion = state.knownVersion();
         try {
             writeMarker(playerDataFile, playerId, pendingBaseVersion, checksum, runtime.nodeId,
                     statsPresent, advancementsPresent, true);
@@ -452,6 +452,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 switch (decision) {
                     case SKIP_APPLIED -> {
                         final AppliedVersion applied = marker.applied();
+                        requireCurrentOwnership(runtime.client, runtime.nodeId, playerId, sessionEpoch);
                         LOGGER.info("LOOM_PLAYER_DATA_RESTORE_SKIPPED player={} reason=applied_version appliedVersion={} appliedChecksum={} appliedSource={} remoteVersion={} remoteChecksum={} remoteSource={} sessionEpoch={}",
                                 playerId, applied.version(), applied.checksum(), applied.sourceNodeId(),
                                 remote.version(), remote.snapshotChecksum(), remote.sourceNodeId(), sessionEpoch);
@@ -469,6 +470,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                     }
                     case UPDATE_MARKER_AND_SKIP -> {
                         final AppliedVersion applied = marker.applied();
+                        requireCurrentOwnership(runtime.client, runtime.nodeId, playerId, sessionEpoch);
                         try {
                             writeMarker(dataFile, playerId, remote.version(), remote.snapshotChecksum(),
                                     remote.sourceNodeId(), Files.isRegularFile(statsFile, LinkOption.NOFOLLOW_LINKS),
@@ -584,6 +586,21 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 record.snapshotSize(), record.previousVersion(), record.previousChecksum(), record.regionWorld(),
                 record.regionX(), record.regionZ(), new byte[0]);
         MarkerCheck localMarker = inspectMarker(dataFile, statsFile, advancementsFile, playerId);
+        RestoreDecision localDecision = decideRestore(localMarker, metadata);
+        if (localDecision == RestoreDecision.LOCAL_AHEAD_OR_CORRUPT
+                || localDecision == RestoreDecision.LOCAL_PENDING_CONFLICT) {
+            LOGGER.error("LOOM_PLAYER_DATA_REMOTE_CORRUPT_LOCAL_CONFLICT player={} decision={} markerReason={} remoteVersion={} localVersion={}",
+                    playerId, localDecision, localMarker.reason(), metadata.version(),
+                    localMarker.applied() == null ? -1 : localMarker.applied().version());
+            throw new IllegalStateException("local player data conflicts with the corrupt remote snapshot; "
+                    + "refusing fallback overwrite of local data");
+        }
+        if (localDecision != RestoreDecision.RESTORE) {
+            LOGGER.warn("LOOM_PLAYER_DATA_REMOTE_CORRUPT_LOCAL_PRIORITY player={} decision={} markerReason={} remoteVersion={}",
+                    playerId, localDecision, localMarker.reason(), metadata.version());
+            return finishFallback(playerId, client, nodeId, dataFile, statsFile, advancementsFile, metadata,
+                    sessionEpoch, backupRetention);
+        }
         return restoreFallback(playerId, client, nodeId, dataFile, statsFile, advancementsFile, metadata,
                 localMarker, sessionEpoch, true, backupRetention, null, failure);
     }
@@ -878,14 +895,15 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         }
         final String checksum = properties.getProperty("checksum", "");
         final String sourceNodeId = properties.getProperty("sourceNodeId", "");
-        if (version <= 0 || !MARKER_CHECKSUM_PATTERN.matcher(checksum).matches() || sourceNodeId.isEmpty()) {
-            LOGGER.warn("LOOM_PLAYER_DATA_MARKER_INVALID player={} reason=fields_invalid version={} checksum={} source={}",
-                    playerId, version, checksum, sourceNodeId);
+        final Boolean pendingValue = parseOptionalBoolean(properties.getProperty("pending"));
+        final boolean pending = pendingValue != null && pendingValue;
+        if (version < 0 || (version == 0 && !pending)
+                || !MARKER_CHECKSUM_PATTERN.matcher(checksum).matches() || sourceNodeId.isEmpty()) {
+            LOGGER.warn("LOOM_PLAYER_DATA_MARKER_INVALID player={} reason=fields_invalid version={} checksum={} source={} pending={}",
+                    playerId, version, checksum, sourceNodeId, pending);
             return new MarkerCheck(MarkerState.INVALID, null, "fields_invalid");
         }
-        final Boolean pendingValue = parseOptionalBoolean(properties.getProperty("pending"));
-        final AppliedVersion parsed = new AppliedVersion(version, checksum, sourceNodeId,
-                pendingValue != null && pendingValue);
+        final AppliedVersion parsed = new AppliedVersion(version, checksum, sourceNodeId, pending);
         final Boolean expectedStats = parseOptionalBoolean(properties.getProperty("statsPresent"));
         final Boolean expectedAdvancements = parseOptionalBoolean(properties.getProperty("advancementsPresent"));
         if (expectedStats != null && Files.isRegularFile(statsFile, LinkOption.NOFOLLOW_LINKS) != expectedStats) {
@@ -952,12 +970,14 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         if (marker.state() == MarkerState.VALID) {
             AppliedVersion applied = marker.applied();
             if (applied.pending()) {
-                if (remote.version() <= applied.version()) {
+                if (remote.version() < applied.version()) {
                     return RestoreDecision.SKIP_PENDING_LOCAL_AHEAD;
                 }
                 if (applied.checksum().equals(remote.snapshotChecksum())) {
                     return RestoreDecision.UPDATE_MARKER_AND_SKIP;
                 }
+                // A pending capture based on the same (or a missing/zero) authority version cannot
+                // prove it is newer than remote content published by another owner; fail closed.
                 return RestoreDecision.LOCAL_PENDING_CONFLICT;
             }
             if (applied.version() > remote.version()) {
@@ -974,7 +994,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
         }
         if (marker.state() == MarkerState.INVALID && marker.applied() != null
                 && !"player_data_missing".equals(marker.reason())
-                && marker.applied().version() >= remote.version()) {
+                && (marker.applied().pending() || marker.applied().version() >= remote.version())) {
             return RestoreDecision.LOCAL_AHEAD_OR_CORRUPT;
         }
         return RestoreDecision.RESTORE;
@@ -1287,6 +1307,15 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                             throw new IOException("failed to roll back local player data after previous-version restore failure",
                                     previousRestoreFailure);
                         }
+                        if (isSnapshotFormatIncompatible(previousRestoreFailure)) {
+                            LOGGER.error("LOOM_PLAYER_DATA_RESTORE_PREVIOUS_INCOMPATIBLE player={} version={} error={}",
+                                    playerId, previous.version(), previousRestoreFailure.toString(),
+                                    previousRestoreFailure);
+                            if (previousRestoreFailure instanceof IOException ioFailure) {
+                                throw ioFailure;
+                            }
+                            throw new IOException("unsupported previous player snapshot format", previousRestoreFailure);
+                        }
                     }
                 }
             }
@@ -1314,6 +1343,7 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
             return new RestoreOutcome(remote.version(), remote.snapshotSize(), remote.sourceNodeId(),
                     remote.snapshotChecksum(), false, "local_preserved");
         }
+        requireCurrentOwnership(client, nodeId, playerId, sessionEpoch);
         Path oldFile = playerDataOldFile(dataFile);
         boolean orphanStats = Files.isRegularFile(statsFile, LinkOption.NOFOLLOW_LINKS);
         boolean orphanAdvancements = Files.isRegularFile(advancementsFile, LinkOption.NOFOLLOW_LINKS);
