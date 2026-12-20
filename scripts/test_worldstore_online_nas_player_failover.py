@@ -26,6 +26,18 @@ restore verification and before final disconnect/republish while checking
 client/node-b liveness and fencing events (minimal soak path; no extra
 reconnect cycles or node-b fault/partition injection).
 
+CommitBatch A/B support (t27): --batch-commit-enabled (default off), --batch-max-entries
+(default 32, 1..64) and --batch-max-delay-millis (default 2, 0..100) write the
+three loom.world-store-batch-* fields into every server's shreddedpaper.yml;
+summary.batch_commit records the requested/written config plus actual startup
+logs (READY / batch io-thread warning / io-thread advice) and per-node
+LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED activity (events, entries histogram,
+total bytes, region/epoch breakdown) for off/on, io-threads 1/4/8 and optional
+node-b-local-authority comparisons.  --node-cd-workload-timeout controls the
+node-c/node-d workload save/commit wait (default 240s) and summary records
+per-node workload/commit plus stop timings; --skip-node-cd-workload default
+behavior is unchanged (workload runs unless the flag is passed).
+
 Flow (node-a and node-b own Region 100,100; node-c owns 112,100 and node-d
 owns 124,100, all three dimensions; Loom PR #49/#50 a4c2954f + ShreddedPaper
 PR #42 JVM fencing):
@@ -121,6 +133,18 @@ Known boundaries (agreed with t1 world-meta and t4 verifier):
     missing defaults, rewrites the file and logs "Paper is using N worker
     threads, N I/O threads"; each server's READY path asserts that log line
     matches --paper-io-threads;
+  * CommitBatch A/B options write the three loom.world-store-batch-* fields to
+    every server's shreddedpaper.yml (defaults false/32/2; product validates
+    entries 1..64 and delay 0..100 even when disabled).  Batching only has
+    effect with --paper-io-threads >= 2 (4+ recommended); the startup log
+    records the batch io-thread warning when enabled with 1 thread.
+    ShreddedPaper PR #46 logs LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED (plus
+    per-chunk COMMITTED); summary.batch_commit records requested/written
+    config, actual startup lines and parsed per-node activity for separate
+    off/on runs (the script does not orchestrate the A/B matrix itself).
+    --node-cd-workload-timeout sets the node-c/node-d workload save/commit
+    wait (default 240s); summary records per-node workload/save/commit/stop
+    timings in node_cd_workload and node_cd_stop;
   * multi-player mode (--player-count 1..4, default 3; 1 = legacy single
     player) is bounded by server max-players=4 and places each player's zone
     at a 5-block offset inside the same forceloaded 16x16 platform/chunk.
@@ -150,6 +174,8 @@ Usage:
       [--evidence-dir logs/m2-nas-player-failover-evidence-YYYYMMDD-HHMMSS]
       [--player-count 3] [--soak-seconds 0]
       [--paper-io-threads 4] [--node-b-local-authority]
+      [--batch-commit-enabled] [--batch-max-entries 32] [--batch-max-delay-millis 2]
+      [--node-cd-workload-timeout 240]
       [--fail-on-watchdog] [--skip-deploy] [--check-stale-node-a]
 
 Prerequisites: Go (to build Loom PR #49-#51 and loom-transport; or pass
@@ -173,6 +199,14 @@ without disabling relay fallback coverage for node-a/node-c/node-d.  Multi-
 player runs need enough workstation memory/Gradle capacity for --player-count
 client JVMs (default 3, max 4); --player-count 1 preserves the legacy single-
 player acceptance, and --soak-seconds 0 leaves the optional soak hold off.
+CommitBatch A/B runs need a ShreddedPaper jar containing PR #46 (m3/commit-batch
+d45af63 or newer) when --batch-commit-enabled is used; old jars ignore the
+three fields and produce no BATCH_COMMITTED logs (summary.batch_commit.warning
+will flag the mismatch).  Batch collection only has effect with
+--paper-io-threads >= 2 (4+ recommended); with 1 the startup log records the
+batch io-thread warning and batches are expected to contain ~1 entry.  Run
+off/on variants as separate invocations in separate evidence directories and
+compare summary.json batch/timing fields.
 '''
 
 import argparse
@@ -254,6 +288,8 @@ TAKEOVER_MARKER = 'LOOM_PLAYER_DATA_TAKEOVER '
 RESTORED_MARKER = 'LOOM_PLAYER_DATA_RESTORED '
 PUBLISHED_MARKER = 'LOOM_PLAYER_DATA_PUBLISHED '
 RESTORE_SKIPPED_MARKER = 'LOOM_PLAYER_DATA_RESTORE_SKIPPED '
+BATCH_COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED '
+COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_COMMITTED '
 FORBIDDEN_PLAYER_MARKERS = (
     'LOOM_PLAYER_DATA_FENCED ',
     'LOOM_PLAYER_DATA_LOGIN_FENCED ',
@@ -969,7 +1005,8 @@ def bukkit_config():
     )
 
 
-def shreddedpaper_config(node, owned_region, restore_timeout_ms):
+def shreddedpaper_config(node, owned_region, restore_timeout_ms, batch_commit_enabled=False,
+                         batch_max_entries=32, batch_max_delay_millis=2):
     return (
         'loom:\n'
         '  enabled: true\n'
@@ -982,6 +1019,9 @@ def shreddedpaper_config(node, owned_region, restore_timeout_ms):
         '  rpc-timeout-millis: 15000\n'
         f'  world-store-auto-restore-timeout-millis: {restore_timeout_ms}\n'
         '  player-data-replication-enabled: true\n'
+        f'  world-store-batch-commit-enabled: {str(bool(batch_commit_enabled)).lower()}\n'
+        f'  world-store-batch-max-entries: {batch_max_entries}\n'
+        f'  world-store-batch-max-delay-millis: {batch_max_delay_millis}\n'
         'optimizations:\n'
         '  write-player-saves-async: false\n'
     )
@@ -1500,6 +1540,7 @@ def prepare_server_configs(args, nas, ctx):
         ('node-d', 'server-d', 'node-d', '124,100', None, True),
     )
     paper_written = {}
+    shredded_written = {}
     for node, directory, name, region, level_type, foreground in specs:
         server_dir = root + '/' + directory
         cache = server_dir + '/cache'
@@ -1508,7 +1549,13 @@ def prepare_server_configs(args, nas, ctx):
         nas.run(node, f'rm -rf {shlex.quote(server_dir)} && mkdir -p {shlex.quote(cache)}', timeout=60)
         nas.write(node, server_dir + '/eula.txt', 'eula=true' + chr(10))
         nas.write(node, server_dir + '/server.properties', server_properties(args.server_port, level_type))
-        nas.write(node, server_dir + '/shreddedpaper.yml', shreddedpaper_config(name, region, args.restore_timeout_ms))
+        shredded_path = server_dir + '/shreddedpaper.yml'
+        nas.write(node, shredded_path, shreddedpaper_config(name, region, args.restore_timeout_ms,
+                                                            args.batch_commit_enabled, args.batch_max_entries,
+                                                            args.batch_max_delay_millis))
+        if not nas.exists(node, shredded_path):
+            raise RuntimeError(f'{node} shreddedpaper.yml was not created at {shredded_path}')
+        shredded_written[node] = shredded_path
         nas.write(node, server_dir + '/bukkit.yml', bukkit_config())
         paper_global_path = server_dir + '/config/paper-global.yml'
         nas.write(node, paper_global_path, paper_global_config(args.paper_io_threads))
@@ -1536,7 +1583,27 @@ def prepare_server_configs(args, nas, ctx):
         'expected_log_line': f'[MoonriseCommon] Paper is using {args.paper_io_threads} worker threads, {args.paper_io_threads} I/O threads',
         'runtime_assertion': 'wait_server_ready asserts every server log contains expected_log_line before READY completes',
     }
-    print(f'server directories, properties, shreddedpaper.yml, config/paper-global.yml (io-threads={args.paper_io_threads}, worker-threads={args.paper_io_threads}) and start scripts are written', flush=True)
+    batch = ctx.summary.setdefault('batch_commit', {})
+    batch.update({
+        'enabled': bool(args.batch_commit_enabled),
+        'max_entries': args.batch_max_entries,
+        'max_delay_millis': args.batch_max_delay_millis,
+        'fields': {
+            'world-store-batch-commit-enabled': bool(args.batch_commit_enabled),
+            'world-store-batch-max-entries': args.batch_max_entries,
+            'world-store-batch-max-delay-millis': args.batch_max_delay_millis,
+        },
+        'section': 'loom (shreddedpaper.yml)',
+        'path': 'shreddedpaper.yml',
+        'config_written': {node: {'path': path, 'status': 'written'} for node, path in shredded_written.items()},
+        'config_written_all': len(shredded_written) == len(NODE_NAMES),
+        'validation': 'ShreddedPaper PR #46 validates world-store-batch-max-entries 1..64 and world-store-batch-max-delay-millis 0..100 even when batch commit is disabled',
+        'product_reference': 'logs/m3-jvm-commitbatch-report.md (m3/commit-batch d45af63 / PR #46)',
+    })
+    ctx.summary['batch_commit_enabled'] = bool(args.batch_commit_enabled)
+    ctx.summary['batch_max_entries'] = args.batch_max_entries
+    ctx.summary['batch_max_delay_millis'] = args.batch_max_delay_millis
+    print(f'server directories, properties, shreddedpaper.yml (batch-commit={bool(args.batch_commit_enabled)} max-entries={args.batch_max_entries} max-delay-ms={args.batch_max_delay_millis}), config/paper-global.yml (io-threads={args.paper_io_threads}, worker-threads={args.paper_io_threads}) and start scripts are written', flush=True)
 
 
 def start_authority(args, nas, ctx):
@@ -1740,10 +1807,24 @@ def setup_node_a_world(args, nas, ctx):
     print('node-a platform ready and committed', flush=True)
 
 
+def record_node_cd_stop(ctx, stop_report):
+    workload = ctx.summary.get('node_cd_workload')
+    if isinstance(workload, dict) and isinstance(workload.get('nodes'), dict):
+        for node in ('node-c', 'node-d'):
+            if node in workload['nodes']:
+                workload['nodes'][node]['stop'] = stop_report.get(node)
+    ctx.summary['node_cd_stop'] = {node: stop_report.get(node) for node in ('node-c', 'node-d')}
+
+
 def setup_node_cd(args, nas, ctx):
+    timeout = args.node_cd_workload_timeout
     if args.skip_node_cd_workload:
-        print('node-c/node-d write workload skipped by flag; liveness and placement checks remain active', flush=True)
         ctx.summary['node_cd_workload_skipped'] = True
+        ctx.summary['node_cd_workload'] = {
+            'skipped': True, 'timeout_seconds': timeout,
+            'note': '--skip-node-cd-workload; node-c/node-d still start, must stay alive, and placement/cleanup checks remain active',
+        }
+        print('node-c/node-d write workload skipped by flag; liveness and placement checks remain active', flush=True)
         return
     root = args.remote_root
     specs = (
@@ -1751,18 +1832,49 @@ def setup_node_cd(args, nas, ctx):
         ('node-d', 'server-d', NODE_D_BLOCK, NODE_D_CENTER, (992, 800)),
     )
     started = time.monotonic()
+    node_results = {}
     for node, directory, block, center, chunk in specs:
+        node_started = time.monotonic()
         log_path = root + '/' + directory + '/server.log'
-        mark = nas.log_mark(node, log_path)
+        prepare_started = time.monotonic()
         send_console(nas, node, args, directory, f'forceload add {block[0]} {block[2]}')
         time.sleep(2)
         send_console(nas, node, args, directory, f'setblock {block[0]} {block[1]} {block[2]} stone')
         time.sleep(1)
+        prepare_seconds = round(time.monotonic() - prepare_started, 1)
+        save_mark = nas.log_mark(node, log_path)
+        save_started = time.monotonic()
         send_console(nas, node, args, directory, 'save-all flush')
-        nas.wait_log(node, log_path, re.compile(r'Saved the game'), 240, f'{node} workload save completion', offset=mark)
-        nas.wait_log(node, log_path, commit_pattern(center, chunk[0], chunk[1]), 60, f'{node} CHUNK_DATA commit', offset=mark)
-    ctx.summary['timings']['node_cd_workload_seconds'] = round(time.monotonic() - started, 1)
-    print('node-c and node-d committed their own Regions', flush=True)
+        nas.wait_log(node, log_path, re.compile(r'Saved the game'), timeout, f'{node} workload save completion', offset=save_mark)
+        saved_seconds = round(time.monotonic() - save_started, 1)
+        nas.wait_log(node, log_path, commit_pattern(center, chunk[0], chunk[1]), timeout, f'{node} CHUNK_DATA commit', offset=save_mark)
+        commit_seconds = round(time.monotonic() - save_started, 1)
+        total_seconds = round(time.monotonic() - node_started, 1)
+        node_results[node] = {
+            'block': list(block),
+            'region': f'{center[0]},{center[1]}',
+            'chunk': list(chunk),
+            'timeout_seconds': timeout,
+            'prepare_seconds': prepare_seconds,
+            'save_all_to_saved_seconds': saved_seconds,
+            'save_all_to_commit_seconds': commit_seconds,
+            'commit_marker_wait_seconds': round(max(0.0, commit_seconds - saved_seconds), 1),
+            'total_seconds': total_seconds,
+        }
+        ctx.summary['timings'][node + '_workload_seconds'] = total_seconds
+        ctx.summary['timings'][node + '_workload_save_seconds'] = saved_seconds
+        ctx.summary['timings'][node + '_workload_commit_seconds'] = commit_seconds
+        print(f'{node} workload committed region={center[0]},{center[1]} save_all_to_commit={commit_seconds}s total={total_seconds}s', flush=True)
+    total = round(time.monotonic() - started, 1)
+    ctx.summary['timings']['node_cd_workload_seconds'] = total
+    ctx.summary['node_cd_workload'] = {
+        'skipped': False,
+        'timeout_seconds': timeout,
+        'total_seconds': total,
+        'nodes': node_results,
+        'note': 'each node-c/node-d places one stone block, runs save-all flush, and waits for Saved the game + its CHUNK_DATA commit marker using --node-cd-workload-timeout; stop timing is attached by cleanup as node_cd_workload.nodes[*].stop and summary.node_cd_stop',
+    }
+    print(f'node-c and node-d committed their own Regions (timeout={timeout}s total={total}s)', flush=True)
 
 
 def create_client(args, ctx, name, port, spawn, target, log_name):
@@ -2418,6 +2530,131 @@ def collect_watchdog(args, nas, ctx):
     return count
 
 
+def collect_batch_observations(args, nas, ctx):
+    batch = ctx.summary.setdefault('batch_commit', {})
+    batch.setdefault('enabled', bool(args.batch_commit_enabled))
+    batch.setdefault('max_entries', args.batch_max_entries)
+    batch.setdefault('max_delay_millis', args.batch_max_delay_millis)
+    startup_logs = {}
+    activity = {}
+    errors = []
+    saved_logs = getattr(ctx, 'saved_logs', {})
+    totals = {'batch_committed_events': 0, 'batch_entries_total': 0, 'batch_bytes_total': 0,
+              'online_committed_events': 0}
+    for node, directory in (('node-a', 'server-a'), ('node-b', 'server-b'),
+                            ('node-c', 'server-c'), ('node-d', 'server-d')):
+        relative = directory + '/server.log'
+        saved_name = node + '-' + directory + '-server.log'
+        if saved_name in saved_logs:
+            text = saved_logs[saved_name]
+        else:
+            try:
+                text = nas.read_log(node, args.remote_root + '/' + relative)
+            except Exception as exception:
+                error = f'{node}:{relative}: {exception}'
+                errors.append(error)
+                startup_logs[node] = {'log': relative, 'error': str(exception)}
+                activity[node] = {'error': str(exception)}
+                continue
+        lines = text.splitlines()
+        ready_lines = [line.strip() for line in lines if 'LOOM_WORLDSTORE_ONLINE_READY' in line]
+        failed_lines = [line.strip() for line in lines if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in line]
+        batch_warnings = [line.strip() for line in lines if 'Loom WorldStore batch commit is enabled' in line]
+        io_advice = [line.strip() for line in lines if 'Loom online WorldStore is using' in line]
+        startup_logs[node] = {
+            'log': relative,
+            'ready_line': ready_lines[-1] if ready_lines else None,
+            'ready_events': len(ready_lines),
+            'startup_failed_lines': failed_lines[-5:],
+            'batch_warning_lines': batch_warnings[-5:],
+            'batch_warning_observed': bool(batch_warnings),
+            'io_thread_advice_lines': io_advice[-5:],
+            'io_thread_advice_observed': bool(io_advice),
+            'line_count': len(lines),
+        }
+        batch_events = []
+        committed_events = 0
+        for line in lines:
+            if COMMITTED_MARKER in line:
+                committed_events += 1
+            if BATCH_COMMITTED_MARKER not in line:
+                continue
+            fields = parse_fields(line.split(BATCH_COMMITTED_MARKER, 1)[1])
+            batch_events.append({
+                'entries': max(0, int_field(fields, 'entries')),
+                'bytes': max(0, int_field(fields, 'bytes')),
+                'world': fields.get('world', ''),
+                'region': fields.get('region', ''),
+                'epoch': int_field(fields, 'epoch'),
+            })
+        entries = [event['entries'] for event in batch_events]
+        histogram = {}
+        for value in entries:
+            key = str(value)
+            histogram[key] = histogram.get(key, 0) + 1
+        histogram = {key: histogram[key] for key in sorted(histogram, key=lambda item: int(item) if item.isdigit() else 0)}
+        by_region = {}
+        for event in batch_events:
+            key = f"{event['world']}:{event['region']}:epoch={event['epoch']}"
+            aggregate = by_region.setdefault(key, {'events': 0, 'entries': 0, 'bytes': 0})
+            aggregate['events'] += 1
+            aggregate['entries'] += event['entries']
+            aggregate['bytes'] += event['bytes']
+        node_activity = {
+            'batch_committed_events': len(batch_events),
+            'batch_entries_total': sum(entries),
+            'batch_bytes_total': sum(event['bytes'] for event in batch_events),
+            'batch_entries_min': min(entries) if entries else 0,
+            'batch_entries_max': max(entries) if entries else 0,
+            'batch_entries_avg': round(sum(entries) / len(entries), 2) if entries else 0.0,
+            'batch_entries_histogram': histogram,
+            'batch_by_region_epoch': by_region,
+            'online_committed_events': committed_events,
+        }
+        activity[node] = node_activity
+        totals['batch_committed_events'] += node_activity['batch_committed_events']
+        totals['batch_entries_total'] += node_activity['batch_entries_total']
+        totals['batch_bytes_total'] += node_activity['batch_bytes_total']
+        totals['online_committed_events'] += committed_events
+    totals['batch_entries_avg'] = (round(totals['batch_entries_total'] / totals['batch_committed_events'], 2)
+                                   if totals['batch_committed_events'] else 0.0)
+    batch.update({
+        'startup_logs': startup_logs,
+        'activity': activity,
+        'totals': totals,
+        'observation_errors': errors,
+        'observed_batch_committed_events': totals['batch_committed_events'],
+        'observed_online_committed_events': totals['online_committed_events'],
+        'batch_io_thread_warning_nodes': [node for node, info in startup_logs.items() if info.get('batch_warning_observed')],
+        'ab': {
+            'batch_commit_enabled': bool(args.batch_commit_enabled),
+            'batch_max_entries': args.batch_max_entries,
+            'batch_max_delay_millis': args.batch_max_delay_millis,
+            'paper_io_threads': ctx.summary.get('io_threads'),
+            'worker_threads': ctx.summary.get('worker_threads'),
+            'node_b_authority_mode': ctx.summary.get('node_b_authority_mode'),
+            'player_count': ctx.summary.get('player_count'),
+            'soak_seconds_requested': ctx.summary.get('soak_seconds_requested'),
+            'skip_node_cd_workload': bool(args.skip_node_cd_workload),
+            'node_cd_workload_timeout_seconds': args.node_cd_workload_timeout,
+        },
+    })
+    if args.batch_commit_enabled and totals['batch_committed_events'] == 0:
+        batch['warning'] = ('--batch-commit-enabled requested but no LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED lines were observed; '
+                            'verify the deployed ShreddedPaper jar includes PR #46 CommitBatch and shreddedpaper.yml loaded the fields')
+        print('WARNING: ' + batch['warning'], flush=True)
+    elif not args.batch_commit_enabled and totals['batch_committed_events'] > 0:
+        batch['warning'] = ('LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED lines were observed although --batch-commit-enabled was not requested; '
+                            'verify the run config/binary')
+        print('WARNING: ' + batch['warning'], flush=True)
+    else:
+        batch.pop('warning', None)
+    print(f"batch observations: enabled={bool(args.batch_commit_enabled)} batch_events={totals['batch_committed_events']} "
+          f"entries={totals['batch_entries_total']} avg_entries={totals['batch_entries_avg']} "
+          f"online_committed={totals['online_committed_events']}", flush=True)
+    return batch
+
+
 def maybe_check_stale_node_a(args, nas, ctx):
     if not args.check_stale_node_a:
         return
@@ -2472,6 +2709,22 @@ def record_versions(args, ctx):
     ctx.summary['paper_io_threads_requested'] = args.paper_io_threads
     ctx.summary['node_b_local_authority_requested'] = args.node_b_local_authority
     ctx.summary['fail_on_watchdog_requested'] = args.fail_on_watchdog
+    ctx.summary['batch_commit_enabled'] = bool(args.batch_commit_enabled)
+    ctx.summary['batch_max_entries'] = args.batch_max_entries
+    ctx.summary['batch_max_delay_millis'] = args.batch_max_delay_millis
+    ctx.summary['node_cd_workload_timeout_seconds'] = args.node_cd_workload_timeout
+    ctx.summary['batch_commit'] = {
+        'enabled': bool(args.batch_commit_enabled),
+        'max_entries': args.batch_max_entries,
+        'max_delay_millis': args.batch_max_delay_millis,
+        'fields': {
+            'world-store-batch-commit-enabled': bool(args.batch_commit_enabled),
+            'world-store-batch-max-entries': args.batch_max_entries,
+            'world-store-batch-max-delay-millis': args.batch_max_delay_millis,
+        },
+        'config_written': {},
+        'config_written_all': False,
+    }
     ctx.summary['identity_source'] = 'identity_dir' if args.identity_dir is not None else 'generated'
     if args.identity_dir is not None:
         ctx.summary['identity_dir'] = str(args.identity_dir)
@@ -2626,6 +2879,7 @@ def cleanup(args, nas, ctx):
             ctx.summary['timings'][node + '_stop_seconds'] = seconds
     ctx.summary['stop'] = stop_report
     ctx.summary['stop_timeout_seconds'] = stop_timeout
+    record_node_cd_stop(ctx, stop_report)
     for node, directory in servers:
         holder = root + '/' + directory + '/console-holder.pid'
         attempt(problems, f'kill {node} console holder', lambda node=node, holder=holder: kill_pid_file(nas, node, holder, '9'))
@@ -2773,6 +3027,14 @@ def parse_args():
                         help='write config/paper-global.yml chunk-system.io-threads and worker-threads for every server before startup (default: 4)')
     parser.add_argument('--node-b-local-authority', action='store_true',
                         help='same-host optimization: point only the node-b sidecar --authority at coordinator /ip4/127.0.0.1/udp/<listen-port>/quic-v1/p2p/<coordinator-peer>; node-a/c/d stay on relay circuit; node-b still registers with the relay')
+    parser.add_argument('--batch-commit-enabled', action='store_true',
+                        help='enable JVM online WorldStore CommitBatch by writing loom.world-store-batch-commit-enabled: true to every server shreddedpaper.yml (default: off)')
+    parser.add_argument('--batch-max-entries', type=int, default=32,
+                        help='loom.world-store-batch-max-entries written to shreddedpaper.yml (1..64, default: 32; validated by ShreddedPaper even when batch commit is disabled)')
+    parser.add_argument('--batch-max-delay-millis', type=int, default=2,
+                        help='loom.world-store-batch-max-delay-millis written to shreddedpaper.yml (0..100, default: 2)')
+    parser.add_argument('--node-cd-workload-timeout', type=int, default=240,
+                        help='seconds to wait for each node-c/node-d workload Saved-the-game and CHUNK_DATA commit marker (default: 240; raise for high-RTT nodes)')
     parser.add_argument('--restore-timeout-ms', type=int, default=60000)
     parser.add_argument('--goarch', default='amd64', help='GOARCH for Loom binaries built for the NAS nodes')
     parser.add_argument('--loom-transport-bin', type=lambda value: Path(value).resolve(strict=True), default=None,
@@ -2828,6 +3090,12 @@ def parse_args():
         parser.error('--soak-seconds must be non-negative')
     if args.paper_io_threads <= 0:
         parser.error('--paper-io-threads must be positive')
+    if not (1 <= args.batch_max_entries <= 64):
+        parser.error('--batch-max-entries must be between 1 and 64')
+    if not (0 <= args.batch_max_delay_millis <= 100):
+        parser.error('--batch-max-delay-millis must be between 0 and 100')
+    if args.node_cd_workload_timeout <= 0:
+        parser.error('--node-cd-workload-timeout must be positive')
     if args.restore_timeout_ms <= 0:
         parser.error('--restore-timeout-ms must be positive')
     for name in ('remote_root', 'remote_bin'):
@@ -2868,6 +3136,14 @@ def main():
     except BaseException as exception:
         cleanup_problems = [f'cleanup crashed: {exception}']
         print(f'--- cleanup crashed: {exception} ---', file=sys.stderr, flush=True)
+    batch_errors = []
+    if ctx.remote_started:
+        try:
+            collect_batch_observations(args, nas, ctx)
+        except BaseException as exception:
+            batch_errors = [f'batch observation collection crashed: {exception}']
+            ctx.summary.setdefault('batch_commit', {})['observation_error'] = str(exception)
+            print(f'WARNING: batch observation collection crashed: {exception}', flush=True)
     watchdog_errors = []
     if ctx.remote_started:
         try:
@@ -2887,7 +3163,7 @@ def main():
         evidence_errors = collect_evidence(args, nas, ctx)
     except BaseException as exception:
         evidence_errors = [f'evidence collection crashed: {exception}']
-    evidence_errors = watchdog_errors + evidence_errors
+    evidence_errors = watchdog_errors + batch_errors + evidence_errors
     ctx.summary['cleanup_problems'] = cleanup_problems
     ctx.summary['evidence_errors'] = evidence_errors
     ctx.summary['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
