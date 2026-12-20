@@ -404,9 +404,95 @@ final class LoomWorldStoreBatchCommitterTest {
         return causes;
     }
 
+    @Test
+    void deadlineBatchRetriesOnceWithTheSameOperationIds() throws Exception {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        List<List<WorldStoreClient.BatchWrite>> attempts = new ArrayList<>();
+        when(client.commitBatch(any(RegionId.class), eq(EPOCH), anyList())).thenAnswer(invocation -> {
+            List<WorldStoreClient.BatchWrite> writes = invocation.getArgument(2);
+            attempts.add(writes);
+            if (attempts.size() == 1) {
+                throw new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("context deadline exceeded"));
+            }
+            return List.of(10L);
+        });
+
+        long sequence = commitOne(client, 0L, payload(8, 64));
+
+        assertEquals(10L, sequence);
+        assertEquals(2, attempts.size());
+        assertEquals(attempts.get(0).get(0).operationId(), attempts.get(1).get(0).operationId());
+        assertEquals(attempts.get(0).get(0).previousSequence(), attempts.get(1).get(0).previousSequence());
+        assertArrayEquals(attempts.get(0).get(0).payload(), attempts.get(1).get(0).payload());
+    }
+
+    @Test
+    void maxAttemptsControlsDeadlineRetryCount() {
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(EPOCH), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("timeout")));
+
+        assertThrows(IOException.class, () -> commitOne(client, 0L, payload(8, 64), 1));
+        verify(client, times(1)).commitBatch(any(RegionId.class), eq(EPOCH), anyList());
+    }
+
+    @Test
+    void batchStatsTrackEntriesSuccessRetriesAndFailures() throws Exception {
+        LoomWorldStoreBatchCommitter.resetStatsForTesting();
+        WorldStoreClient success = mock(WorldStoreClient.class);
+        when(success.commitBatch(any(RegionId.class), eq(EPOCH), anyList())).thenReturn(List.of(5L));
+
+        commitOne(success, 0L, payload(8, 64));
+        LoomWorldStoreBatchCommitter.BatchStats stats = LoomWorldStoreBatchCommitter.stats();
+        assertEquals(1L, stats.batches());
+        assertEquals(1L, stats.entries());
+        assertEquals(1L, stats.singleEntryBatches());
+        assertEquals(0L, stats.multiEntryBatches());
+        assertEquals(64L, stats.payloadBytes());
+        assertEquals(1L, stats.maxBatchEntries());
+        assertEquals(0L, stats.deadlineRetries());
+        assertEquals(0L, stats.failedBatches());
+
+        LoomWorldStoreBatchCommitter.resetStatsForTesting();
+        WorldStoreClient deadline = mock(WorldStoreClient.class);
+        when(deadline.commitBatch(any(RegionId.class), eq(EPOCH), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("timeout")))
+                .thenReturn(List.of(6L));
+        commitOne(deadline, 0L, payload(8, 64));
+        stats = LoomWorldStoreBatchCommitter.stats();
+        assertEquals(1L, stats.batches());
+        assertEquals(1L, stats.entries());
+        assertEquals(1L, stats.deadlineRetries());
+        assertEquals(0L, stats.failedBatches());
+
+        LoomWorldStoreBatchCommitter.resetStatsForTesting();
+        WorldStoreClient stale = mock(WorldStoreClient.class);
+        when(stale.commitBatch(any(RegionId.class), eq(EPOCH), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("stale")));
+        assertThrows(LoomEpochTable.StaleWriteException.class, () -> commitOne(stale, 0L, payload(8, 64)));
+        stats = LoomWorldStoreBatchCommitter.stats();
+        assertEquals(1L, stats.batches());
+        assertEquals(1L, stats.staleBatches());
+        assertEquals(0L, stats.failedBatches());
+
+        LoomWorldStoreBatchCommitter.resetStatsForTesting();
+        WorldStoreClient failed = mock(WorldStoreClient.class);
+        when(failed.commitBatch(any(RegionId.class), eq(EPOCH), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("timeout")));
+        assertThrows(IOException.class, () -> commitOne(failed, 0L, payload(8, 64), 1));
+        stats = LoomWorldStoreBatchCommitter.stats();
+        assertEquals(1L, stats.batches());
+        assertEquals(1L, stats.failedBatches());
+        assertEquals(1L, stats.singleEntryBatches());
+    }
+
     private static long commitOne(WorldStoreClient client, long previous, byte[] payload) throws IOException {
+        return commitOne(client, previous, payload, 2);
+    }
+
+    private static long commitOne(WorldStoreClient client, long previous, byte[] payload, int maxAttempts) throws IOException {
         return LoomWorldStoreBatchCommitter.commit(client, REGION, EPOCH, 8, 8, TYPE,
-                UUID.randomUUID(), previous, payload, 8, 0L);
+                UUID.randomUUID(), previous, payload, 8, 0L, maxAttempts);
     }
 
     private static byte[] payload(int marker, int size) {

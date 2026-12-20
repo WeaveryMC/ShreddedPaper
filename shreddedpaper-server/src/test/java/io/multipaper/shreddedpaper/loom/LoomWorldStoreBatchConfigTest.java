@@ -32,6 +32,7 @@ final class LoomWorldStoreBatchConfigTest {
         assertFalse(config.worldStoreBatchCommitEnabled);
         assertEquals(32, config.worldStoreBatchMaxEntries);
         assertEquals(2, config.worldStoreBatchMaxDelayMillis);
+        assertEquals(2, config.worldStoreBatchMaxAttempts);
     }
 
     @Test
@@ -40,10 +41,12 @@ final class LoomWorldStoreBatchConfigTest {
         config.worldStoreBatchCommitEnabled = true;
         config.worldStoreBatchMaxEntries = 1;
         config.worldStoreBatchMaxDelayMillis = 0;
+        config.worldStoreBatchMaxAttempts = 1;
         assertEquals(1, validate(config).size());
 
         config.worldStoreBatchMaxEntries = 64;
         config.worldStoreBatchMaxDelayMillis = 100;
+        config.worldStoreBatchMaxAttempts = 5;
         assertEquals(1, validate(config).size());
     }
 
@@ -66,6 +69,17 @@ final class LoomWorldStoreBatchConfigTest {
         assertInvalidBatchConfig(config);
 
         config.worldStoreBatchMaxDelayMillis = 101;
+        assertInvalidBatchConfig(config);
+    }
+
+    @Test
+    void validateConfigRejectsBatchAttemptBounds() throws Exception {
+        ShreddedPaperConfiguration.Loom config = validOnlineConfig();
+        config.worldStoreBatchCommitEnabled = true;
+        config.worldStoreBatchMaxAttempts = 0;
+        assertInvalidBatchConfig(config);
+
+        config.worldStoreBatchMaxAttempts = 6;
         assertInvalidBatchConfig(config);
     }
 

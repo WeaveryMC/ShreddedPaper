@@ -12,6 +12,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -19,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Minimal per-Region group commit for online WorldStore chunk writes.
@@ -40,9 +42,22 @@ final class LoomWorldStoreBatchCommitter {
     private static final Logger LOGGER = LogUtils.getLogger();
     static final int MAX_BATCH_ENTRIES = 64;
     static final int MAX_BATCH_PAYLOAD_BYTES = 4 * 1024 * 1024;
-    private static final int MAX_TRANSPORT_ATTEMPTS = 2;
+    static final int MAX_BATCH_ATTEMPTS = 5;
+    static final int DEFAULT_BATCH_ATTEMPTS = 2;
+    private static final long STATS_LOG_INTERVAL = 256L;
     private static final ConcurrentHashMap<BatchKey, BatchLane> LANES = new ConcurrentHashMap<>();
     private static volatile Error batchAssemblyFailureForTesting;
+    private static final AtomicLong BATCHES = new AtomicLong();
+    private static final AtomicLong ENTRIES = new AtomicLong();
+    private static final AtomicLong SINGLE_ENTRY_BATCHES = new AtomicLong();
+    private static final AtomicLong MULTI_ENTRY_BATCHES = new AtomicLong();
+    private static final AtomicLong PAYLOAD_BYTES = new AtomicLong();
+    private static final AtomicLong MAX_BATCH_ENTRIES_OBSERVED = new AtomicLong();
+    private static final AtomicLong UNAVAILABLE_RETRIES = new AtomicLong();
+    private static final AtomicLong DEADLINE_RETRIES = new AtomicLong();
+    private static final AtomicLong STALE_BATCHES = new AtomicLong();
+    private static final AtomicLong ABORTED_BATCHES = new AtomicLong();
+    private static final AtomicLong FAILED_BATCHES = new AtomicLong();
 
     private LoomWorldStoreBatchCommitter() {
     }
@@ -50,9 +65,17 @@ final class LoomWorldStoreBatchCommitter {
     static long commit(WorldStoreClient client, RegionId regionId, long epoch, int chunkX, int chunkZ,
                        WorldStoreClient.ChunkType type, UUID operationId, long previousSequence,
                        byte[] payload, int maxEntries, long windowNanos) throws IOException {
+        return commit(client, regionId, epoch, chunkX, chunkZ, type, operationId, previousSequence,
+                payload, maxEntries, windowNanos, DEFAULT_BATCH_ATTEMPTS);
+    }
+
+    static long commit(WorldStoreClient client, RegionId regionId, long epoch, int chunkX, int chunkZ,
+                       WorldStoreClient.ChunkType type, UUID operationId, long previousSequence,
+                       byte[] payload, int maxEntries, long windowNanos, int maxAttempts) throws IOException {
         if (client == null || regionId == null || epoch <= 0L || type == null || operationId == null
                 || payload == null || payload.length == 0 || payload.length > MAX_BATCH_PAYLOAD_BYTES
-                || maxEntries < 1 || maxEntries > MAX_BATCH_ENTRIES || windowNanos < 0L) {
+                || maxEntries < 1 || maxEntries > MAX_BATCH_ENTRIES || windowNanos < 0L
+                || maxAttempts < 1 || maxAttempts > MAX_BATCH_ATTEMPTS) {
             throw new IllegalArgumentException("invalid WorldStore batch entry or options");
         }
         PendingWrite entry = new PendingWrite(client, chunkX, chunkZ, type, operationId, previousSequence, payload);
@@ -107,7 +130,7 @@ final class LoomWorldStoreBatchCommitter {
             }
         }
         if (leader) {
-            runLeaderOnce(lane, key, maxEntries, windowNanos);
+            runLeaderOnce(lane, key, maxEntries, windowNanos, maxAttempts);
         }
         return await(entry);
     }
@@ -116,7 +139,8 @@ final class LoomWorldStoreBatchCommitter {
      * Processes at most one batch, then either retires the lane or wakes another waiting caller
      * to take over. This bounds how long one caller holds its stripe lock and Region read fence.
      */
-    private static void runLeaderOnce(BatchLane lane, BatchKey key, int maxEntries, long windowNanos) {
+    private static void runLeaderOnce(BatchLane lane, BatchKey key, int maxEntries, long windowNanos,
+                                      int maxAttempts) {
         List<PendingWrite> batch = null;
         boolean completedNormally = false;
         try {
@@ -132,7 +156,7 @@ final class LoomWorldStoreBatchCommitter {
                 }
             }
             if (batch != null && !batch.isEmpty()) {
-                executeBatch(key, batch);
+                executeBatch(key, batch, maxAttempts);
             }
             completedNormally = true;
         } catch (Throwable failure) {
@@ -233,7 +257,8 @@ final class LoomWorldStoreBatchCommitter {
         return batch;
     }
 
-    private static void executeBatch(BatchKey key, List<PendingWrite> batch) {
+    private static void executeBatch(BatchKey key, List<PendingWrite> batch, int maxAttempts) {
+        BatchOutcome outcome = BatchOutcome.FAILED;
         try {
             if (batchAssemblyFailureForTesting != null) {
                 throw batchAssemblyFailureForTesting;
@@ -249,7 +274,7 @@ final class LoomWorldStoreBatchCommitter {
                 payloadBytes += entry.payload.length;
             }
             WorldStoreClient client = first.client;
-            int transportAttempts = 0;
+            int attempt = 1;
             List<Long> sequences;
             while (true) {
                 try {
@@ -258,18 +283,33 @@ final class LoomWorldStoreBatchCommitter {
                 } catch (StatusRuntimeException exception) {
                     Status.Code code = exception.getStatus().getCode();
                     if (code == Status.Code.FAILED_PRECONDITION) {
+                        outcome = BatchOutcome.STALE;
                         completeAll(batch, new LoomEpochTable.StaleWriteException(
                                 "shared authority rejected stale online WorldStore batch epoch " + key.epoch
                                         + " region " + key.regionId + ": " + exception.getStatus()));
                         return;
                     }
                     if (code == Status.Code.ABORTED) {
+                        outcome = BatchOutcome.ABORTED;
                         completeAll(batch, new RetryIndividuallyException(
                                 "WorldStore batch conflicted for region " + key.regionId + ": "
                                         + exception.getStatus()));
                         return;
                     }
-                    if (code == Status.Code.UNAVAILABLE && ++transportAttempts < MAX_TRANSPORT_ATTEMPTS) {
+                    if ((code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED)
+                            && attempt < maxAttempts) {
+                        if (code == Status.Code.UNAVAILABLE) {
+                            UNAVAILABLE_RETRIES.incrementAndGet();
+                        } else {
+                            DEADLINE_RETRIES.incrementAndGet();
+                        }
+                        LOGGER.warn("LOOM_WORLDSTORE_ONLINE_BATCH_RETRY world={} region={},{} epoch={} entries={}"
+                                        + " code={} nextAttempt={}/{}",
+                                key.regionId.world(), key.regionId.x(), key.regionId.z(), key.epoch, batch.size(),
+                                code, attempt + 1, maxAttempts);
+                        attempt++;
+                        // The same writes (operation IDs, previous sequences and payloads) are
+                        // reused; CommitBatch is idempotent for an already-committed operation.
                         continue;
                     }
                     completeAll(batch, new IOException("WorldStore batch commit failed: " + code, exception));
@@ -286,6 +326,7 @@ final class LoomWorldStoreBatchCommitter {
             for (int i = 0; i < batch.size(); i++) {
                 batch.get(i).result.complete(sequences.get(i));
             }
+            outcome = BatchOutcome.SUCCESS;
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED world={} region={},{} epoch={} entries={} bytes={}",
                     key.regionId.world(), key.regionId.x(), key.regionId.z(), key.epoch, batch.size(), payloadBytes);
         } catch (Throwable failure) {
@@ -294,6 +335,80 @@ final class LoomWorldStoreBatchCommitter {
             if (failure instanceof Error fatal) {
                 throw fatal;
             }
+        } finally {
+            long bytes = 0L;
+            for (PendingWrite entry : batch) {
+                bytes += entry.payload.length;
+            }
+            recordBatchOutcome(batch.size(), bytes, outcome);
+        }
+    }
+
+    private static void recordBatchOutcome(int entries, long payloadBytes, BatchOutcome outcome) {
+        long batchCount = BATCHES.incrementAndGet();
+        ENTRIES.addAndGet(entries);
+        PAYLOAD_BYTES.addAndGet(payloadBytes);
+        if (entries <= 1) {
+            SINGLE_ENTRY_BATCHES.incrementAndGet();
+        } else {
+            MULTI_ENTRY_BATCHES.incrementAndGet();
+        }
+        MAX_BATCH_ENTRIES_OBSERVED.accumulateAndGet(entries, (left, right) -> Math.max(left, right));
+        switch (outcome) {
+            case STALE -> STALE_BATCHES.incrementAndGet();
+            case ABORTED -> ABORTED_BATCHES.incrementAndGet();
+            case FAILED -> FAILED_BATCHES.incrementAndGet();
+            case SUCCESS -> {
+            }
+        }
+        if (batchCount % STATS_LOG_INTERVAL == 0L) {
+            logSummary("periodic");
+        }
+    }
+
+    static BatchStats stats() {
+        return new BatchStats(BATCHES.get(), ENTRIES.get(), SINGLE_ENTRY_BATCHES.get(), MULTI_ENTRY_BATCHES.get(),
+                PAYLOAD_BYTES.get(), MAX_BATCH_ENTRIES_OBSERVED.get(), UNAVAILABLE_RETRIES.get(),
+                DEADLINE_RETRIES.get(), STALE_BATCHES.get(), ABORTED_BATCHES.get(), FAILED_BATCHES.get());
+    }
+
+    static void resetStatsForTesting() {
+        BATCHES.set(0L);
+        ENTRIES.set(0L);
+        SINGLE_ENTRY_BATCHES.set(0L);
+        MULTI_ENTRY_BATCHES.set(0L);
+        PAYLOAD_BYTES.set(0L);
+        MAX_BATCH_ENTRIES_OBSERVED.set(0L);
+        UNAVAILABLE_RETRIES.set(0L);
+        DEADLINE_RETRIES.set(0L);
+        STALE_BATCHES.set(0L);
+        ABORTED_BATCHES.set(0L);
+        FAILED_BATCHES.set(0L);
+    }
+
+    static void logSummary(String reason) {
+        BatchStats stats = stats();
+        if (stats.batches() == 0L) {
+            return;
+        }
+        LOGGER.info("LOOM_WORLDSTORE_ONLINE_BATCH_STATS reason={} batches={} entries={} avgEntries={} single={}"
+                        + " multi={} maxEntries={} payloadBytes={} unavailableRetries={} deadlineRetries={}"
+                        + " staleBatches={} abortedBatches={} failedBatches={}",
+                reason, stats.batches(), stats.entries(), String.format(Locale.ROOT, "%.3f", stats.averageEntries()),
+                stats.singleEntryBatches(), stats.multiEntryBatches(), stats.maxBatchEntries(), stats.payloadBytes(),
+                stats.unavailableRetries(), stats.deadlineRetries(), stats.staleBatches(), stats.abortedBatches(),
+                stats.failedBatches());
+    }
+
+    private enum BatchOutcome {
+        SUCCESS, STALE, ABORTED, FAILED
+    }
+
+    record BatchStats(long batches, long entries, long singleEntryBatches, long multiEntryBatches, long payloadBytes,
+                      long maxBatchEntries, long unavailableRetries, long deadlineRetries, long staleBatches,
+                      long abortedBatches, long failedBatches) {
+        double averageEntries() {
+            return this.batches == 0L ? 0.0D : (double) this.entries / (double) this.batches;
         }
     }
 

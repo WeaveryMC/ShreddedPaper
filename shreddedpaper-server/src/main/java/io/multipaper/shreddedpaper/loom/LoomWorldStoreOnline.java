@@ -133,6 +133,12 @@ public final class LoomWorldStoreOnline {
                         + " batching requires chunk-system.io-threads >= 2 (4+ recommended) to collect entries",
                         effective);
             }
+            if (config.worldStoreBatchCommitEnabled) {
+                LOGGER.info("LOOM_WORLDSTORE_ONLINE_BATCH_LAYOUT same-Region same-type writes are serialized by"
+                        + " Moonrise AreaDependentQueue (32x32-chunk Area; an 8x8 Region fits inside one Area);"
+                        + " batches can only combine concurrent CHUNK/ENTITY/POI types or multi-threaded writers,"
+                        + " so mostly single-entry batches are expected");
+            }
         } catch (RuntimeException ignored) {
             // Global configuration is optional in focused tests; advice must never fail startup.
         }
@@ -193,6 +199,11 @@ public final class LoomWorldStoreOnline {
         }
         if (config.worldStoreBatchMaxDelayMillis < 0 || config.worldStoreBatchMaxDelayMillis > 100) {
             throw new IllegalArgumentException("loom.world-store-batch-max-delay-millis must be 0..100");
+        }
+        if (config.worldStoreBatchMaxAttempts < 1
+                || config.worldStoreBatchMaxAttempts > LoomWorldStoreBatchCommitter.MAX_BATCH_ATTEMPTS) {
+            throw new IllegalArgumentException("loom.world-store-batch-max-attempts must be 1.."
+                    + LoomWorldStoreBatchCommitter.MAX_BATCH_ATTEMPTS);
         }
         Set<RegionPos> centers = LoomWorldStoreAutoSave.parseRegions(config.ownedRegions, "loom.owned-regions");
         if (centers.isEmpty()) {
@@ -535,8 +546,11 @@ public final class LoomWorldStoreOnline {
                 long windowNanos = TimeUnit.MILLISECONDS.toNanos(
                         Math.max(0L, Math.min(config.worldStoreBatchMaxDelayMillis, 100L)));
                 try {
+                    int maxAttempts = Math.max(1, Math.min(config.worldStoreBatchMaxAttempts,
+                            LoomWorldStoreBatchCommitter.MAX_BATCH_ATTEMPTS));
                     long sequence = LoomWorldStoreBatchCommitter.commit(client, regionId, epoch,
-                            chunkX, chunkZ, type, UUID.randomUUID(), previous, payload, maxEntries, windowNanos);
+                            chunkX, chunkZ, type, UUID.randomUUID(), previous, payload, maxEntries, windowNanos,
+                            maxAttempts);
                     if (sequence <= previous) {
                         throw new IOException("WorldStore batch returned a non-advancing sequence " + sequence);
                     }
@@ -638,12 +652,37 @@ public final class LoomWorldStoreOnline {
             return;
         }
         String world = WorldUtil.getWorldName(level);
+        MinecraftServer server = level.getServer();
+        requireNoUnconfirmedWrites(world, expectedType, server != null && server.hasStopped(), server);
+    }
+
+    /**
+     * Normal flushes fail closed on unconfirmed writes. During server shutdown, failing out of
+     * MoonriseRegionFileIO.flush aborts MinecraftServer.stopServer before executor shutdown and
+     * onServerExit, which can wedge the process indefinitely. Keep the unconfirmed state and mark
+     * the exit abnormal, but let shutdown complete so the failure is recorded and the process exits.
+     */
+    static void requireNoUnconfirmedWrites(String world, MoonriseRegionFileIO.RegionFileType expectedType,
+                                           boolean stopping, MinecraftServer server) {
+        int unconfirmed = 0;
         for (ChunkKey key : UNCONFIRMED.keySet()) {
             if (key.world().equals(world) && fileType(key.type()) == expectedType) {
-                throw new IllegalStateException("online WorldStore has unconfirmed " + expectedType
-                        + " writes for world " + world);
+                unconfirmed++;
             }
         }
+        if (unconfirmed == 0) {
+            return;
+        }
+        if (stopping) {
+            LOGGER.error("LOOM_WORLDSTORE_SHUTDOWN_WITH_UNCONFIRMED world={} type={} writes={} action=continue_shutdown"
+                    + " (normal flush still fails; exit marked abnormal)", world, expectedType, unconfirmed);
+            if (server != null) {
+                server.abnormalExit = true;
+            }
+            return;
+        }
+        throw new IllegalStateException("online WorldStore has unconfirmed " + expectedType
+                + " writes for world " + world);
     }
 
     private static WorldStoreClient client(ShreddedPaperConfiguration.Loom config) {
@@ -663,6 +702,7 @@ public final class LoomWorldStoreOnline {
     }
 
     public static void close() {
+        LoomWorldStoreBatchCommitter.logSummary("close");
         closeClient();
     }
 

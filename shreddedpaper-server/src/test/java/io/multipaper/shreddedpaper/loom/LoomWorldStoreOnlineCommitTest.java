@@ -7,6 +7,7 @@ import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import mc.weavery.loom.region.RegionId;
 import mc.weavery.loom.region.WorldStoreClient;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.MinecraftServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -400,10 +402,88 @@ final class LoomWorldStoreOnlineCommitTest {
         assertThrows(IOException.class,
                 () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-deadline")));
 
-        verify(client, times(1)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        verify(client, times(2)).commitBatch(any(RegionId.class), eq(3L), anyList());
         assertEquals(1, staticMap("UNCONFIRMED").size());
         assertTrue(staticMap("HEADS").isEmpty());
         assertTrue(staticMap("DIGESTS").isEmpty());
+    }
+
+    @Test
+    void batchDeadlineRetriesThenSucceeds() throws Exception {
+        enableBatch(8, 0);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("context deadline exceeded")))
+                .thenReturn(List.of(8L));
+        staticSet("sharedClient", client);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-deadline-retry")));
+
+        verify(client, times(2)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        verify(client, never()).commitChunk(any(RegionId.class), anyInt(), anyInt(),
+                any(WorldStoreClient.ChunkType.class), anyLong(), any(UUID.class), anyLong(), any(byte[].class));
+        assertEquals(8L, (Long) staticMap("HEADS").values().iterator().next());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void batchMaxAttemptsOneDisablesDeadlineRetry() throws Exception {
+        enableBatch(8, 0, 1);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("context deadline exceeded")));
+        staticSet("sharedClient", client);
+
+        assertThrows(IOException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-deadline-once")));
+
+        verify(client, times(1)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        assertEquals(1, staticMap("UNCONFIRMED").size());
+    }
+
+    @Test
+    void batchMaxAttemptsThreeRetriesDeadlineTwice() throws Exception {
+        enableBatch(8, 0, 3);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("first")))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("second")))
+                .thenReturn(List.of(9L));
+        staticSet("sharedClient", client);
+
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-deadline-three")));
+
+        verify(client, times(3)).commitBatch(any(RegionId.class), eq(3L), anyList());
+        assertEquals(9L, (Long) staticMap("HEADS").values().iterator().next());
+        assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void stoppingServerWithUnconfirmedWriteDoesNotAbortShutdownButMarksAbnormal() throws Exception {
+        enableBatch(8, 0, 1);
+        WorldStoreClient client = mock(WorldStoreClient.class);
+        when(client.commitBatch(any(RegionId.class), eq(3L), anyList()))
+                .thenThrow(new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("context deadline exceeded")));
+        staticSet("sharedClient", client);
+
+        assertThrows(IOException.class,
+                () -> LoomWorldStoreOnline.commitAtBoundary(WORLD, 8, -8, TYPE, 3L, payload("batch-stop-unconfirmed")));
+        assertEquals(1, staticMap("UNCONFIRMED").size());
+
+        MinecraftServer server = mock(MinecraftServer.class);
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.requireNoUnconfirmedWrites(WORLD,
+                MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, true, server));
+        assertTrue(server.abnormalExit);
+        assertEquals(1, staticMap("UNCONFIRMED").size(), "shutdown must not clear unconfirmed writes");
+
+        assertThrows(IllegalStateException.class, () -> LoomWorldStoreOnline.requireNoUnconfirmedWrites(WORLD,
+                MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, false, null));
+
+        MinecraftServer cleanServer = mock(MinecraftServer.class);
+        clearMaps();
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.requireNoUnconfirmedWrites(WORLD,
+                MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, true, cleanServer));
+        assertFalse(cleanServer.abnormalExit);
     }
 
     @Test
@@ -454,13 +534,19 @@ final class LoomWorldStoreOnlineCommitTest {
         config.worldStoreBatchCommitEnabled = false;
         config.worldStoreBatchMaxEntries = 32;
         config.worldStoreBatchMaxDelayMillis = 2;
+        config.worldStoreBatchMaxAttempts = 2;
     }
 
     private static void enableBatch(int maxEntries, int delayMillis) {
+        enableBatch(maxEntries, delayMillis, 2);
+    }
+
+    private static void enableBatch(int maxEntries, int delayMillis, int maxAttempts) {
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         config.worldStoreBatchCommitEnabled = true;
         config.worldStoreBatchMaxEntries = maxEntries;
         config.worldStoreBatchMaxDelayMillis = delayMillis;
+        config.worldStoreBatchMaxAttempts = maxAttempts;
     }
 
     private static CompoundTag payload(String marker) {
