@@ -1,0 +1,1578 @@
+#!/usr/bin/env python3
+'''Four-node EasyTier NAS real-client player-data failover and reconnect acceptance.
+
+The script runs on the workstation and drives node-a..node-d over SSH.  It was
+added without touching the real NAS; the only local verification is py_compile.
+
+Flow (node-a and node-b own Region 100,100; node-c owns 112,100 and node-d
+owns 124,100, all three dimensions):
+  1. deploy or verify the M2 ShreddedPaper jar and Loom binaries on all nodes;
+     fresh Loom identities are generated locally; coordinator metadata assigns
+     100,100 to node-a, 112,100 to node-c and 124,100 to node-d;
+  2. node-b runs the coordinator/authority and four sidecars run with
+     --player-sessions; node-a, node-c and node-d start online WorldStore
+     servers with player-data replication enabled; node-b stays a standby;
+  3. a real LoomRealPlayerClient JVM joins node-a through an SSH loopback
+     tunnel, places a gold block at 12806,101,12806 and disconnects; node-a
+     writes the player files and publishes a player-data snapshot;
+  4. node-a is killed with SIGKILL; the loom-failover supervisor on node-b
+     detects the failed SSH health check, moves the 3x3x3 placement footprint
+     to node-b and starts node-b, which ForceHandoffs the leases and becomes
+     READY;
+  5. the same offline UUID joins node-b; the script asserts the restored
+     player position (the client verifies its initial teleport), the restored
+     .dat/stats/advancements files match node-a byte-for-byte, and node-b logs
+     LOOM_PLAYER_DATA_RESTORED with the published version/source/size;
+  6. after disconnect node-b publishes a strictly newer snapshot from source
+     node-b; console checks prove the platform stone and both player-placed
+     gold blocks survive; node-c and node-d must still answer console commands
+     and keep their placement ownership.
+
+Known boundaries (agreed with t1 world-meta and t4 verifier):
+  * only player data is replicated: world/players/.../<uuid>.dat plus stats
+    and advancements JSON.  level.dat, world UUID/seed, SavedData and server
+    configs are not copied; node-b keeps its own level.dat and world spawn and
+    the player NBT position is what restores the login position;
+  * the headless LoomRealPlayerClient supports loopback TCP only, so the
+    script forwards 127.0.0.1:<local-port> to each node loopback server port
+    over SSH -L; it is a real separate-JVM Minecraft protocol client, not the
+    official Mojang launcher client;
+  * player-data publication is not fenced by a session epoch or owner check:
+    the authority increments a per-player version and accepts PutPlayerData
+    from any authorized worker.  RPO is the last successfully PUBLISHED
+    snapshot; the script waits for that publication before killing node-a and
+    never claims RPO=0;
+  * node-b uses a fresh level.dat and its own world spawn; the restored NBT
+    position is asserted instead of world spawn metadata;
+  * this Region journal has only a few chunks; RTO is not a large-journal
+    performance baseline.  Watchdog lines are collected after graceful stop as
+    well as during startup, play and failover, and become fatal with
+    --fail-on-watchdog; per-node graceful stop seconds are recorded in summary.
+
+Usage:
+  python3 -B scripts/test_worldstore_online_nas_player_failover.py
+      --paperclip shreddedpaper-server/build/libs/shreddedpaper-*.jar
+      --loom /path/to/loom
+      --ssh-askpass /tmp/nas-askpass.sh
+      [--vanilla-jar /path/to/mojang_26.3.jar]
+      [--evidence-dir logs/m2-nas-player-failover-evidence-YYYYMMDD-HHMMSS]
+      [--skip-deploy] [--check-stale-node-a] [--fail-on-watchdog]
+
+Prerequisites: Go (to build Loom and loom-transport), an SSH login that reaches
+node-a..node-d, Java 25 at the remote paths below, sha256sum/find/pkill/pgrep/
+timeout on the nodes, and an existing node-b -> node-a SSH key at
+<remote-root>/keys/node-b-supervisor (the key used by loom-failover in M1).
+--skip-deploy requires pre-deployed M2 Loom binaries at --remote-bin and the
+M2 paperclip jar at <remote-root>/common/paperclip.jar.
+'''
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def load_module(filename, name):
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f'cannot load helper module from {path}')
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+GAMEPLAY = load_module('test_real_player_gameplay.py', '_loom_nas_player_gameplay')
+
+NODE_NAMES = ('node-a', 'node-b', 'node-c', 'node-d')
+DEFAULT_HOSTS = {
+    'node-a': '10.126.126.9',
+    'node-b': '10.126.126.17',
+    'node-c': '10.126.126.8',
+    'node-d': '10.126.126.6',
+}
+DEFAULT_JAVA = {
+    'node-a': '/var/services/homes/jimo/loom-jdk25-m4-20261214/bin/java',
+    'node-b': '/var/services/homes/jimo/loom-jdk25-m4-20261214/bin/java',
+    'node-c': '/var/services/homes/jimo/loom-jdk25/bin/java',
+    'node-d': '/var/services/homes/jimo/loom-jdk25/bin/java',
+}
+WORLDS = ('minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end')
+MAIN_CENTER = (100, 100)
+NODE_C_CENTER = (112, 100)
+NODE_D_CENTER = (124, 100)
+PLAYER_NAME = 'LoomOnlinePlayer'
+PLAYER_SPAWN_A = (12804.5, 101.0, 12804.5)
+PLAYER_TARGET_A = (12806, 101, 12806)
+PLAYER_SAVED_POSITION = (12805.5, 101.0, 12805.5)
+PLAYER_TARGET_B = (12805, 101, 12806)
+PLATFORM_BLOCK = (12804, 100, 12804)
+NODE_C_BLOCK = (14336, 100, 12800)
+NODE_D_BLOCK = (15872, 100, 12800)
+
+READY_RE = re.compile(r'LOOM_WORLDSTORE_ONLINE_READY\b[^\n]*')
+FORCE_HANDOFF_RE = re.compile(r'LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF\b[^\n]*')
+PUBLISHED_RE = re.compile(r'LOOM_PLAYER_DATA_PUBLISHED player=([0-9a-fA-F-]{32,36}) version=(\d+) source=(\S+) size=(\d+)')
+RESTORED_RE = re.compile(r'LOOM_PLAYER_DATA_RESTORED player=([0-9a-fA-F-]{32,36}) version=(\d+) source=(\S+) size=(\d+)')
+RESTORE_SKIPPED_RE = re.compile(r'LOOM_PLAYER_DATA_RESTORE_SKIPPED player=([0-9a-fA-F-]{32,36}) reason=(\S+)')
+PLAYER_FAILURE_RE = re.compile(r'LOOM_PLAYER_DATA_(?:PUBLISH|CAPTURE)_FAILED player=([0-9a-fA-F-]{32,36})')
+CLIENT_READY_RE = re.compile(r'LOOM_REAL_PLAYER READY name=(\S+) uuid=([0-9a-fA-F-]{32,36})')
+CLIENT_PLACED_RE = re.compile(r'LOOM_REAL_PLAYER PLACED name=(\S+) x=(-?\d+) y=(-?\d+) z=(-?\d+)')
+
+
+def parse_fields(line):
+    return dict(item.split('=', 1) for item in line.split() if '=' in item)
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as source:
+        for block in iter(lambda: source.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def bracket_pattern(literal):
+    escaped = re.escape(literal)
+    return '[' + re.escape(literal[0]) + ']' + escaped[1:]
+
+
+def commit_pattern(center, chunk_x, chunk_z):
+    region = f'{center[0]},{center[1]}'
+    chunk = f'{chunk_x},{chunk_z}'
+    return re.compile(r'LOOM_WORLDSTORE_ONLINE_COMMITTED world=\S+ region=' + re.escape(region)
+                      + r' chunk=' + re.escape(chunk) + r' type=CHUNK_DATA\b')
+
+
+def parse_published(text, player):
+    events = []
+    for line in text.splitlines():
+        match = PUBLISHED_RE.search(line)
+        if match and match.group(1).lower() == player.lower():
+            events.append({'line': line, 'version': int(match.group(2)), 'source': match.group(3), 'size': int(match.group(4))})
+    return events
+
+
+def parse_restored(text, player):
+    events = []
+    for line in text.splitlines():
+        match = RESTORED_RE.search(line)
+        if match and match.group(1).lower() == player.lower():
+            events.append({'line': line, 'version': int(match.group(2)), 'source': match.group(3), 'size': int(match.group(4))})
+    return events
+
+
+def parse_restore_skipped(text, player):
+    events = []
+    for line in text.splitlines():
+        match = RESTORE_SKIPPED_RE.search(line)
+        if match and match.group(1).lower() == player.lower():
+            events.append({'line': line, 'reason': match.group(2)})
+    return events
+
+
+def parse_player_failures(text, player):
+    events = []
+    for line in text.splitlines():
+        match = PLAYER_FAILURE_RE.search(line)
+        if match and match.group(1).lower() == player.lower():
+            events.append(line)
+    return events
+
+
+def parse_force_handoffs(text):
+    events = []
+    for line in text.splitlines():
+        match = FORCE_HANDOFF_RE.search(line)
+        if match:
+            fields = parse_fields(line)
+            events.append({'world': fields.get('world'), 'region': fields.get('region'),
+                           'epoch': int(fields.get('epoch', '0')), 'owner': fields.get('owner')})
+    return events
+
+
+def wait_player_event(nas, node, path, extractor, player, predicate, timeout, description, offset=0):
+    deadline = time.monotonic() + timeout
+    while True:
+        text = nas.read_log(node, path)
+        chunk = text[offset:] if len(text) >= offset else text
+        events = extractor(chunk, player)
+        selected = [event for event in events if predicate(event)]
+        if selected:
+            return selected[-1], text
+        if time.monotonic() >= deadline:
+            snippets = [event.get('line', str(event)) for event in events[-3:]]
+            raise RuntimeError(f'timed out after {timeout}s waiting for {description} for {player} in {node}:{path}; events={snippets}\n{chunk[-4000:]}')
+        time.sleep(0.5)
+
+
+def expected_placements():
+    expected = {}
+    for owner, center in (('node-b', MAIN_CENTER), ('node-c', NODE_C_CENTER), ('node-d', NODE_D_CENTER)):
+        for world in WORLDS:
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    expected[(world, center[0] + dx, center[1] + dz)] = owner
+    return expected
+
+
+def assert_placements(document):
+    placements = document.get('placements')
+    if not isinstance(placements, list):
+        raise RuntimeError('coordinator status has no placements list: ' + str(document)[:1200])
+    actual = {}
+    for item in placements:
+        if not isinstance(item, dict):
+            continue
+        try:
+            key = (str(item['world']), int(item['x']), int(item['z']))
+        except (KeyError, TypeError, ValueError):
+            continue
+        actual[key] = (item.get('owner_node_id'), item.get('state'))
+    problems = []
+    for key, owner in expected_placements().items():
+        value = actual.get(key)
+        if value != (owner, 'active'):
+            problems.append(f'{key}: expected {owner}/active, got {value}')
+    if problems:
+        raise RuntimeError('unexpected placement ownership after failover: ' + '; '.join(problems[:12]))
+
+
+def server_properties(server_port, level_type):
+    lines = [
+        'server-ip=127.0.0.1',
+        f'server-port={server_port}',
+        'online-mode=false',
+        'white-list=false',
+        'enforce-secure-profile=false',
+        'gamemode=creative',
+        'max-players=4',
+        'view-distance=2',
+        'simulation-distance=2',
+        'spawn-protection=0',
+        'allow-flight=true',
+        'enable-query=false',
+        'enable-rcon=false',
+        'level-name=world',
+        'level-seed=848269240',
+    ]
+    if level_type:
+        lines.append(f'level-type={level_type}')
+    return '\n'.join(lines) + '\n'
+
+
+def shreddedpaper_config(node, owned_region, restore_timeout_ms):
+    return (
+        'loom:\n'
+        '  enabled: true\n'
+        '  world-store-enabled: true\n'
+        '  owned-regions:\n'
+        f'    - \'{owned_region}\'\n'
+        f'  node-id: \'{node}\'\n'
+        '  sidecar-address: \'127.0.0.1:50051\'\n'
+        '  lease-duration-millis: 300000\n'
+        '  rpc-timeout-millis: 5000\n'
+        f'  world-store-auto-restore-timeout-millis: {restore_timeout_ms}\n'
+        '  player-data-replication-enabled: true\n'
+        'optimizations:\n'
+        '  write-player-saves-async: false\n'
+    )
+
+
+def server_script(java, paperclip, server_dir, foreground):
+    launch = f'{shlex.quote(java)} -Xms256m -Xmx2g -XX:ActiveProcessorCount=4 -jar {shlex.quote(paperclip)} --nogui'
+    lines = [
+        '#!/bin/bash',
+        'set -e',
+        f'cd {shlex.quote(server_dir)}',
+        'rm -f console.in server.log server.pid console-holder.pid',
+        'mkfifo console.in',
+        'nohup bash -c \'echo $$ > console-holder.pid; exec sleep 7200\' > console.in 2>/dev/null < /dev/null &',
+        'sleep 0.2',
+    ]
+    if foreground:
+        lines.extend(['echo $$ > server.pid', f'exec {launch} < console.in > server.log 2>&1'])
+    else:
+        lines.extend([f'nohup {launch} < console.in > server.log 2>&1 &', 'echo $! > server.pid'])
+    return '\n'.join(lines) + '\n'
+
+
+class Nas:
+    def __init__(self, args, local_root):
+        self.args = args
+        self.local_root = local_root
+        self.env = os.environ.copy()
+        if args.ssh_askpass:
+            self.env['SSH_ASKPASS'] = str(args.ssh_askpass)
+            self.env['SSH_ASKPASS_REQUIRE'] = 'force'
+            self.env.setdefault('DISPLAY', ':0')
+
+    def ssh_argv(self, node, command=None, extra=None):
+        argv = ['ssh']
+        if self.args.ssh_askpass:
+            options = ['-p', str(self.args.ssh_port), '-o', 'StrictHostKeyChecking=no',
+                       '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=10',
+                       '-o', 'PubkeyAuthentication=no', '-o', 'PasswordAuthentication=yes',
+                       '-o', 'PreferredAuthentications=password', '-o', 'IdentitiesOnly=yes',
+                       '-o', 'IdentityAgent=none', '-o', 'IdentityFile=/dev/null',
+                       '-o', 'NumberOfPasswordPrompts=1', '-o', 'LogLevel=ERROR']
+        elif self.args.ssh_key:
+            options = ['-i', str(self.args.ssh_key), '-p', str(self.args.ssh_port),
+                       '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+                       '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+                       '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR']
+        else:
+            options = ['-p', str(self.args.ssh_port), '-o', 'BatchMode=yes',
+                       '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+                       '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR']
+        if extra:
+            options = list(extra) + options
+        argv.extend(options)
+        argv.append(self.args.ssh_user + '@' + self.args.hosts[node])
+        if command is not None:
+            argv.append(command)
+        return argv
+
+    def run(self, node, command, timeout=60, check=True, input_data=None):
+        argv = self.ssh_argv(node, command=command)
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding='utf-8', errors='replace', env=self.env, start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(input=input_data, timeout=timeout)
+        except subprocess.TimeoutExpired as exception:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                process.kill()
+            process.communicate()
+            raise RuntimeError(f'ssh {node} timed out after {timeout}s: {command}') from exception
+        if check and process.returncode != 0:
+            raise RuntimeError(f'ssh {node} failed ({process.returncode}): {command}\nSTDOUT:\n{stdout[-4000:]}\nSTDERR:\n{stderr[-4000:]}')
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+    def remote_sha256(self, node, path):
+        command = f'sha256sum {shlex.quote(path)} 2>/dev/null | cut -d\' \' -f1'
+        process = self.run(node, command, timeout=60, check=False)
+        digest = process.stdout.strip()
+        if re.fullmatch(r'[0-9a-f]{64}', digest):
+            return digest
+        return None
+
+    def upload(self, node, local_path, remote_path, timeout=900):
+        local = Path(local_path)
+        digest = sha256_file(local)
+        if self.remote_sha256(node, remote_path) == digest:
+            return False
+        parent = shlex.quote(str(Path(remote_path).parent))
+        self.run(node, f'mkdir -p {parent}', timeout=30)
+        argv = self.ssh_argv(node, command=f'cat > {shlex.quote(remote_path)}')
+        with local.open('rb') as source:
+            process = subprocess.Popen(argv, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=self.env, start_new_session=True)
+            try:
+                _, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exception:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    process.kill()
+                process.communicate()
+                raise RuntimeError(f'upload to {node}:{remote_path} timed out after {timeout}s') from exception
+        if process.returncode != 0:
+            raise RuntimeError(f'upload to {node}:{remote_path} failed ({process.returncode}): ' + stderr.decode(errors='replace')[-2000:])
+        after = self.remote_sha256(node, remote_path)
+        if after is not None and after != digest:
+            raise RuntimeError(f'uploaded sha256 mismatch on {node}:{remote_path}: {after} != {digest}')
+        return True
+
+    def write(self, node, path, content):
+        parent = shlex.quote(str(Path(path).parent))
+        self.run(node, f'mkdir -p {parent} && cat > {shlex.quote(path)}', input_data=content, timeout=60)
+
+    def read_log(self, node, path):
+        return self.run(node, f'cat {shlex.quote(path)} 2>/dev/null || true', timeout=60, check=False).stdout
+
+    def tail_log(self, node, path, size=50000):
+        return self.run(node, f'tail -c {int(size)} {shlex.quote(path)} 2>/dev/null || true', timeout=30, check=False).stdout
+
+    def log_mark(self, node, path):
+        return len(self.read_log(node, path))
+
+    def wait_log(self, node, path, pattern, timeout, description, offset=0):
+        if isinstance(pattern, str):
+            pattern = re.compile(pattern)
+        deadline = time.monotonic() + timeout
+        text = ''
+        while True:
+            text = self.read_log(node, path)
+            chunk = text[offset:] if len(text) >= offset else text
+            match = pattern.search(chunk)
+            if match:
+                return match, text
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'timed out after {timeout}s waiting for {description} in {node}:{path}\n--- log tail ---\n{text[-4000:]}')
+            time.sleep(0.5)
+
+    def pid_alive(self, node, pid_file):
+        command = f'test -f {shlex.quote(pid_file)} && kill -0 $(cat {shlex.quote(pid_file)}) 2>/dev/null'
+        return self.run(node, command, timeout=30, check=False).returncode == 0
+
+    def remove(self, node, path):
+        self.run(node, f'rm -rf {shlex.quote(path)}', timeout=60)
+
+    def exists(self, node, path):
+        return self.run(node, f'test -e {shlex.quote(path)}', timeout=30, check=False).returncode == 0
+
+
+class Tunnel:
+    def __init__(self, nas, node, local_port, remote_port, log_path):
+        self.node = node
+        self.local_port = local_port
+        self.log_path = log_path
+        forward = f'127.0.0.1:{local_port}:127.0.0.1:{remote_port}'
+        argv = nas.ssh_argv(node, extra=['-N', '-L', forward])
+        with log_path.open('wb') as log:
+            self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                            start_new_session=True, env=nas.env)
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except OSError:
+                self.process.terminate()
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except OSError:
+                    self.process.kill()
+                self.process.wait(timeout=10)
+
+
+def wait_tunnel_ready(tunnel, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if tunnel.process.poll() is not None:
+            text = tunnel.log_path.read_text(errors='replace') if tunnel.log_path.exists() else ''
+            raise RuntimeError(f'SSH tunnel to {tunnel.node} exited with {tunnel.process.returncode}: {text[-2000:]}')
+        try:
+            with socket.create_connection(('127.0.0.1', tunnel.local_port), timeout=1):
+                return
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError(f'SSH tunnel to {tunnel.node} did not become reachable on 127.0.0.1:{tunnel.local_port}')
+
+
+class Context:
+    def __init__(self, args, local_root):
+        self.args = args
+        self.local_root = local_root
+        self.started = time.monotonic()
+        self.summary = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'nodes': args.hosts,
+                        'server_port': args.server_port, 'remote_root': args.remote_root,
+                        'evidence_dir': str(args.evidence_dir), 'timings': {}, 'checks': []}
+        self.remote_started = False
+        self.peers = {}
+        self.clients = []
+        self.tunnels = []
+        self.saved_logs = {}
+        self.stale_checked = False
+        self.player_uuid = None
+        self.published = None
+        self.restored_event = None
+        self.republished_event = None
+        self.player_files_a = None
+        self.player_files_b = None
+        self.placement_status_text = ''
+        self.authority = None
+
+
+def wait_pid_dead(nas, node, pid_file, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not nas.pid_alive(node, pid_file):
+            return True
+        time.sleep(0.5)
+    return not nas.pid_alive(node, pid_file)
+
+
+def kill_pid_file(nas, node, pid_file, signal_number='9'):
+    command = f'test -f {shlex.quote(pid_file)} && kill -{signal_number} $(cat {shlex.quote(pid_file)}) 2>/dev/null || true'
+    nas.run(node, command, check=False, timeout=30)
+
+
+def stop_process(nas, node, pid_file, timeout, problems, label):
+    if not nas.pid_alive(node, pid_file):
+        return
+    nas.run(node, f'kill -TERM $(cat {shlex.quote(pid_file)}) 2>/dev/null || true', check=False, timeout=30)
+    if not wait_pid_dead(nas, node, pid_file, timeout):
+        problems.append(f'{label} on {node} did not exit within {timeout}s after SIGTERM')
+        kill_pid_file(nas, node, pid_file, '9')
+        wait_pid_dead(nas, node, pid_file, 10)
+
+
+def attempt(problems, label, function):
+    try:
+        return function()
+    except Exception as exception:
+        problems.append(f'{label}: {exception}')
+        return None
+
+
+def send_console(nas, node, args, directory, command):
+    fifo = args.remote_root + '/' + directory + '/console.in'
+    quoted = shlex.quote(fifo)
+    nas.run(node, f"timeout 10 sh -c 'cat > {quoted}'", input_data=command + '\n', timeout=30)
+
+
+def start_detached(nas, node, args, command, log_path, pid_path):
+    quoted_log = shlex.quote(log_path)
+    quoted_pid = shlex.quote(pid_path)
+    remote = (f'cd {shlex.quote(args.remote_root)} && rm -f {quoted_log} {quoted_pid} && '
+              f'( nohup {command} > {quoted_log} 2>&1 < /dev/null & echo $! > {quoted_pid} )')
+    nas.run(node, remote, timeout=30)
+
+
+def wait_server_ready(args, nas, node, directory, name, timeout):
+    log_path = args.remote_root + '/' + directory + '/server.log'
+    match, text = nas.wait_log(node, log_path, READY_RE, timeout, f'{node} WorldStore READY', offset=0)
+    fields = parse_fields(match.group(0))
+    targets = fields.get('targets')
+    if targets != '27':
+        raise RuntimeError(f'{node} READY reported targets={targets}, expected 27: {match.group(0)}')
+    failed = re.search(r'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED[^\n]*', text)
+    if failed:
+        raise RuntimeError(f'{node} logged startup failure while becoming READY: {failed.group(0)}')
+    replication = re.compile(r'LOOM_PLAYER_DATA_REPLICATION_ENABLED node=' + re.escape(name) + r'\b')
+    nas.wait_log(node, log_path, replication, 60, f'{node} player-data replication enablement', offset=0)
+    nas.wait_log(node, log_path, re.compile(r'Done \('), 180, f'{node} server Done', offset=0)
+    pid_file = args.remote_root + '/' + directory + '/server.pid'
+    if not nas.pid_alive(node, pid_file):
+        raise RuntimeError(f'{node} server exited right after READY: ' + nas.tail_log(node, log_path, 3000))
+    return text
+
+
+def hash_player_files(nas, node, args, directory, player):
+    server_dir = shlex.quote(args.remote_root + '/' + directory)
+    dat = shlex.quote(player + '.dat')
+    json_file = shlex.quote(player + '.json')
+    command = (f'cd {server_dir} && find world -type f \\( -name {dat} -o -name {json_file} \\) '
+               '2>/dev/null | sort | while IFS= read -r f; do sha256sum $f; done')
+    process = nas.run(node, command, timeout=60)
+    files = {}
+    for line in process.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        digest = parts[0]
+        if len(parts) != 2 or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise RuntimeError(f'unexpected sha256sum output on {node}: {line}')
+        files[parts[1].strip()] = digest
+    if not any(path.endswith('.dat') for path in files):
+        raise RuntimeError(f'player data file for {player} not found on {node}: {files}')
+    return files
+
+
+def assert_player_files_match(source_files, restored_files, player):
+    if source_files == restored_files:
+        return
+    details = []
+    for path in sorted(set(source_files) | set(restored_files)):
+        left = source_files.get(path)
+        right = restored_files.get(path)
+        if left != right:
+            details.append(f'{path}: node-a={left} node-b={right}')
+    raise RuntimeError(f'restored player files differ for {player}: ' + '; '.join(details[:10]))
+
+
+def preflight(args, nas, ctx):
+    required = 'sha256sum find pkill pgrep timeout tail cat wc ssh'
+    root = args.remote_root
+    common = root + '/common'
+    keys = root + '/keys'
+    for node in NODE_NAMES:
+        nas.run(node, 'true', timeout=30)
+        nas.run(node, f'test -x {shlex.quote(args.javas[node])}', timeout=30)
+        probe = f'for tool in {required}; do command -v $tool >/dev/null 2>&1 || {{ echo missing:$tool; exit 1; }}; done'
+        nas.run(node, probe, timeout=30)
+        nas.run(node, f'mkdir -p {shlex.quote(root)} {shlex.quote(common)} {shlex.quote(keys)} {shlex.quote(args.remote_bin)}', timeout=30)
+    supervisor_key = args.supervisor_key
+    nas.run('node-b', f'test -f {shlex.quote(supervisor_key)} && test -r {shlex.quote(supervisor_key)}', timeout=30)
+    target_a = args.ssh_user + '@' + args.hosts['node-a']
+    nested = (f'ssh -i {shlex.quote(supervisor_key)} -p {args.ssh_port} -o BatchMode=yes '
+              f'-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 '
+              f'{shlex.quote(target_a)} true')
+    nas.run('node-b', nested, timeout=30)
+    ctx.summary['required_tools'] = required
+    print('preflight OK: SSH, Java, tools and the node-b -> node-a supervisor key are reachable', flush=True)
+
+
+def reset_remote(args, nas, ctx):
+    root = args.remote_root
+    patterns = [bracket_pattern(args.remote_bin + '/loom-'),
+                bracket_pattern(root + '/common/paperclip.jar'),
+                r'[s]leep 7200']
+    kills = '; '.join(f'pkill -9 -f {shlex.quote(pattern)} 2>/dev/null || true' for pattern in patterns)
+    for node in NODE_NAMES:
+        nas.run(node, kills, check=False, timeout=30)
+    time.sleep(1)
+    server_paths = ['server-a', 'server-b', 'server-c', 'server-d', 'start-a.sh', 'start-b.sh',
+                    'start-c.sh', 'start-d.sh', 'sidecar.log', 'sidecar.pid']
+    coordinator_paths = ['coordinator.log', 'coordinator.pid', 'failover.log', 'failover.pid',
+                         'failover.json', 'metadata.json', 'leases', 'journal', 'player-sessions']
+    for node in NODE_NAMES:
+        targets = [root + '/' + name for name in server_paths]
+        if node == 'node-b':
+            targets.extend(root + '/' + name for name in coordinator_paths)
+        nas.run(node, 'rm -rf ' + ' '.join(shlex.quote(path) for path in targets), timeout=60)
+    print('old test processes and per-run directories removed from all four nodes', flush=True)
+
+
+def deploy(args, nas, ctx):
+    go = shutil.which('go')
+    if not go:
+        raise RuntimeError('Go is required to build Loom binaries and loom-transport')
+    build_dir = ctx.local_root / 'bin'
+    build_dir.mkdir()
+    target_env = os.environ.copy()
+    target_env['GOOS'] = 'linux'
+    target_env['GOARCH'] = args.goarch
+    binaries = ('loom-coordinator', 'loom-sidecar', 'loom-failover')
+    if not args.skip_deploy:
+        for name in binaries:
+            subprocess.run([go, '-C', str(args.loom), 'build', '-o', str(build_dir / name), f'./cmd/{name}'],
+                           check=True, timeout=300, env=target_env)
+    subprocess.run([go, '-C', str(args.loom), 'build', '-o', str(build_dir / 'loom-transport'), './cmd/loom-transport'],
+                   check=True, timeout=300)
+    keys_dir = ctx.local_root / 'keys'
+    keys_dir.mkdir()
+    peers = {}
+    for name in ('coordinator', 'node-a', 'node-b', 'node-c', 'node-d'):
+        key_path = keys_dir / (name + '.key')
+        output = subprocess.check_output([str(build_dir / 'loom-transport'), 'id', '--identity', str(key_path)], timeout=30)
+        peers[name] = json.loads(output)['node_id']
+    ctx.peers = peers
+    ctx.summary['node_ids'] = peers
+    root = args.remote_root
+    common = root + '/common'
+    keys = root + '/keys'
+    if args.skip_deploy:
+        for node in NODE_NAMES:
+            for name in binaries:
+                nas.run(node, f'test -x {shlex.quote(args.remote_bin + "/" + name)}', timeout=30)
+            nas.run(node, f'test -f {shlex.quote(common + "/paperclip.jar")}', timeout=30)
+        if args.vanilla_jar:
+            for node in NODE_NAMES:
+                nas.upload(node, args.vanilla_jar, common + '/mojang_26.3.jar')
+        else:
+            for node in NODE_NAMES:
+                nas.run(node, f'test -f {shlex.quote(common + "/mojang_26.3.jar")}', timeout=30)
+    else:
+        deployed = []
+        for name in binaries:
+            for node in NODE_NAMES:
+                changed = nas.upload(node, build_dir / name, args.remote_bin + '/' + name)
+                nas.run(node, f'chmod 700 {shlex.quote(args.remote_bin + "/" + name)}', timeout=30)
+                state = 'uploaded' if changed else 'unchanged'
+                deployed.append(f'{node}:{name}:{state}')
+        for node in NODE_NAMES:
+            changed = nas.upload(node, args.paperclip, common + '/paperclip.jar')
+            state = 'uploaded' if changed else 'unchanged'
+            deployed.append(f'{node}:paperclip:{state}')
+            if args.vanilla_jar:
+                changed = nas.upload(node, args.vanilla_jar, common + '/mojang_26.3.jar')
+                state = 'uploaded' if changed else 'unchanged'
+                deployed.append(f'{node}:mojang_26.3.jar:{state}')
+            else:
+                nas.run(node, f'test -f {shlex.quote(common + "/mojang_26.3.jar")}', timeout=30)
+        ctx.summary['deployed'] = deployed
+    coordinator_bin = shlex.quote(args.remote_bin + '/loom-coordinator')
+    sidecar_bin = shlex.quote(args.remote_bin + '/loom-sidecar')
+    coordinator_help = nas.run('node-b', f'{coordinator_bin} serve-region-authority --help 2>&1 || true', check=False, timeout=30).stdout
+    if 'player-session-store' not in coordinator_help:
+        raise RuntimeError('deployed loom-coordinator lacks --player-session-store; deploy Loom with M2 player-session authority')
+    sidecar_help = nas.run('node-b', f'{sidecar_bin} --help 2>&1 || true', check=False, timeout=30).stdout
+    if 'player-sessions' not in sidecar_help:
+        raise RuntimeError('deployed loom-sidecar lacks --player-sessions; deploy Loom with M2 player-data support')
+    for node in NODE_NAMES:
+        key_remote = keys + '/' + node + '.key'
+        nas.upload(node, keys_dir / (node + '.key'), key_remote)
+        nas.run(node, f'chmod 600 {shlex.quote(key_remote)}', timeout=30)
+    coordinator_key = keys + '/coordinator.key'
+    nas.upload('node-b', keys_dir / 'coordinator.key', coordinator_key)
+    nas.run('node-b', f'chmod 600 {shlex.quote(coordinator_key)}', timeout=30)
+    print('binaries, jars and fresh Loom identities are in place', flush=True)
+
+
+def prepare_metadata(args, nas, ctx):
+    root = args.remote_root
+    metadata = root + '/metadata.json'
+    coordinator = shlex.quote(args.remote_bin + '/loom-coordinator')
+    commands = [f'{coordinator} init --node-id coordinator --store {shlex.quote(metadata)}']
+    for owner, center in (('node-a', MAIN_CENTER), ('node-c', NODE_C_CENTER), ('node-d', NODE_D_CENTER)):
+        for world in WORLDS:
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    x = center[0] + dx
+                    z = center[1] + dz
+                    commands.append(f'{coordinator} set-placement --node-id coordinator --store {shlex.quote(metadata)} --world {world} --x {x} --z {z} --owner {owner} --generation 1 --state active')
+    nas.run('node-b', 'set -e; ' + '; '.join(commands), timeout=120)
+    print('coordinator placement metadata initialized for 3 Regions x 3 dimensions x 3x3', flush=True)
+
+
+def prepare_server_configs(args, nas, ctx):
+    root = args.remote_root
+    common = root + '/common'
+    specs = (
+        ('node-a', 'server-a', 'node-a', '100,100', 'flat', True),
+        ('node-b', 'server-b', 'node-b', '100,100', 'flat', False),
+        ('node-c', 'server-c', 'node-c', '112,100', None, True),
+        ('node-d', 'server-d', 'node-d', '124,100', None, True),
+    )
+    for node, directory, name, region, level_type, foreground in specs:
+        server_dir = root + '/' + directory
+        cache = server_dir + '/cache'
+        vanilla_link = cache + '/mojang_26.3.jar'
+        vanilla_source = common + '/mojang_26.3.jar'
+        nas.run(node, f'rm -rf {shlex.quote(server_dir)} && mkdir -p {shlex.quote(cache)}', timeout=60)
+        nas.write(node, server_dir + '/eula.txt', 'eula=true' + chr(10))
+        nas.write(node, server_dir + '/server.properties', server_properties(args.server_port, level_type))
+        nas.write(node, server_dir + '/shreddedpaper.yml', shreddedpaper_config(name, region, args.restore_timeout_ms))
+        nas.run(node, f'ln -sf {shlex.quote(vanilla_source)} {shlex.quote(vanilla_link)}', timeout=30)
+        script_name = 'start-' + directory.split('-')[1] + '.sh'
+        script_path = root + '/' + script_name
+        nas.write(node, script_path, server_script(args.javas[node], common + '/paperclip.jar', server_dir, foreground))
+        nas.run(node, f'chmod 700 {shlex.quote(script_path)}', timeout=30)
+    print('server directories, properties, shreddedpaper.yml and start scripts are written', flush=True)
+
+
+def start_authority(args, nas, ctx):
+    root = args.remote_root
+    coordinator = shlex.quote(args.remote_bin + '/loom-coordinator')
+    allow = []
+    for node in NODE_NAMES:
+        allow.append('--allow-worker')
+        allow.append(node + '=' + ctx.peers[node])
+    command = ' '.join([coordinator, 'serve-region-authority',
+                        '--store', shlex.quote(root + '/leases'),
+                        '--world-store', shlex.quote(root + '/journal'),
+                        '--player-session-store', shlex.quote(root + '/player-sessions'),
+                        '--coordinator-metadata', shlex.quote(root + '/metadata.json'),
+                        '--identity', shlex.quote(root + '/keys/coordinator.key'),
+                        '--listen', '/ip4/0.0.0.0/udp/0/quic-v1'] + allow)
+    log_path = root + '/coordinator.log'
+    start_detached(nas, 'node-b', args, command, log_path, root + '/coordinator.pid')
+    _, text = nas.wait_log('node-b', log_path, re.compile(r'listen_addresses'), 45, 'coordinator startup', offset=0)
+    match = re.search(r'/udp/(\d+)/quic-v1', text)
+    if not match:
+        raise RuntimeError('coordinator did not advertise a UDP port: ' + text[-1000:])
+    host_b = args.hosts['node-b']
+    peer_coordinator = ctx.peers['coordinator']
+    authority = f'/ip4/{host_b}/udp/{match.group(1)}/quic-v1/p2p/{peer_coordinator}'
+    if not nas.pid_alive('node-b', root + '/coordinator.pid'):
+        raise RuntimeError('coordinator exited during startup: ' + nas.tail_log('node-b', log_path, 4000))
+    ctx.authority = authority
+    ctx.summary['authority'] = authority
+    print(f'coordinator authority: {authority}', flush=True)
+
+
+def start_sidecars(args, nas, ctx):
+    root = args.remote_root
+    sidecar = shlex.quote(args.remote_bin + '/loom-sidecar')
+    for node in NODE_NAMES:
+        identity = shlex.quote(root + '/keys/' + node + '.key')
+        command = ' '.join([sidecar, '--identity', identity, '--node-id', node,
+                            '--authority', shlex.quote(ctx.authority), '--player-sessions',
+                            '--listen', '/ip4/0.0.0.0/udp/0/quic-v1', '--grpc', '127.0.0.1:50051'])
+        start_detached(nas, node, args, command, root + '/sidecar.log', root + '/sidecar.pid')
+    for node in NODE_NAMES:
+        log_path = root + '/sidecar.log'
+        nas.wait_log(node, log_path, re.compile(r'grpc_address'), 40, f'{node} sidecar startup', offset=0)
+        if not nas.pid_alive(node, root + '/sidecar.pid'):
+            raise RuntimeError(f'{node} sidecar exited during startup: ' + nas.tail_log(node, log_path, 3000))
+    print('four sidecars are ready with player-session authority proxy', flush=True)
+
+
+def start_initial_servers(args, nas, ctx):
+    root = args.remote_root
+    started = time.monotonic()
+    specs = (('node-a', 'server-a', 'start-a.sh'), ('node-c', 'server-c', 'start-c.sh'), ('node-d', 'server-d', 'start-d.sh'))
+    for node, directory, script in specs:
+        script_path = root + '/' + script
+        server_dir = root + '/' + directory
+        start_detached(nas, node, args, f'bash {shlex.quote(script_path)}', server_dir + '/launcher.log', server_dir + '/launcher.pid')
+    for node, directory, script in specs:
+        wait_server_ready(args, nas, node, directory, node, 300)
+        ctx.summary['timings'][node + '_ready_seconds'] = round(time.monotonic() - started, 1)
+        ctx.summary['checks'].append(node + ':READY:27targets')
+    print('node-a, node-c and node-d servers are READY', flush=True)
+
+
+def setup_node_a_world(args, nas, ctx):
+    root = args.remote_root
+    log_path = root + '/server-a/server.log'
+    commands = (
+        'execute in minecraft:overworld run gamerule respawn_radius 0',
+        'execute in minecraft:overworld run forceload add 12800 12800 12815 12815',
+        'execute in minecraft:overworld run setworldspawn 12804 101 12804',
+        'execute in minecraft:overworld run fill 12802 100 12802 12806 100 12806 minecraft:stone',
+        'execute in minecraft:overworld run fill 12802 101 12802 12806 103 12806 minecraft:air',
+    )
+    for command in commands:
+        send_console(nas, 'node-a', args, 'server-a', command)
+        time.sleep(0.8)
+    mark = nas.log_mark('node-a', log_path)
+    started = time.monotonic()
+    send_console(nas, 'node-a', args, 'server-a', 'save-all flush')
+    nas.wait_log('node-a', log_path, re.compile(r'Saved the game'), 180, 'node-a platform save completion', offset=mark)
+    nas.wait_log('node-a', log_path, commit_pattern(MAIN_CENTER, 800, 800), 120, 'node-a platform CHUNK_DATA commit', offset=mark)
+    ctx.summary['timings']['node_a_platform_save_seconds'] = round(time.monotonic() - started, 1)
+    print('node-a platform ready and committed', flush=True)
+
+
+def setup_node_cd(args, nas, ctx):
+    root = args.remote_root
+    specs = (
+        ('node-c', 'server-c', NODE_C_BLOCK, NODE_C_CENTER, (896, 800)),
+        ('node-d', 'server-d', NODE_D_BLOCK, NODE_D_CENTER, (992, 800)),
+    )
+    started = time.monotonic()
+    for node, directory, block, center, chunk in specs:
+        log_path = root + '/' + directory + '/server.log'
+        mark = nas.log_mark(node, log_path)
+        send_console(nas, node, args, directory, f'forceload add {block[0]} {block[2]}')
+        time.sleep(2)
+        send_console(nas, node, args, directory, f'setblock {block[0]} {block[1]} {block[2]} stone')
+        time.sleep(1)
+        send_console(nas, node, args, directory, 'save-all flush')
+        nas.wait_log(node, log_path, re.compile(r'Saved the game'), 240, f'{node} workload save completion', offset=mark)
+        nas.wait_log(node, log_path, commit_pattern(center, chunk[0], chunk[1]), 60, f'{node} CHUNK_DATA commit', offset=mark)
+    ctx.summary['timings']['node_cd_workload_seconds'] = round(time.monotonic() - started, 1)
+    print('node-c and node-d committed their own Regions', flush=True)
+
+
+def run_client(args, ctx, name, port, spawn, target, log_name, on_placed=None):
+    gradle = GAMEPLAY.gradle_prefix()
+    log_path = ctx.local_root / log_name
+    client = GAMEPLAY.ClientProcess(GAMEPLAY.client_command(gradle, port, name, spawn, target),
+                                    GAMEPLAY.REPO_ROOT, log_path, name)
+    ctx.clients.append(client)
+    info = {'name': name}
+    ready_line = client.wait_for_text('LOOM_REAL_PLAYER READY', 900)
+    print('client: ' + ready_line.strip(), flush=True)
+    match = CLIENT_READY_RE.search(ready_line)
+    if not match:
+        raise RuntimeError('could not parse client READY line: ' + ready_line.strip())
+    info['name'] = match.group(1)
+    info['uuid'] = match.group(2)
+    placed_line = client.wait_for_text('LOOM_REAL_PLAYER PLACED', 300)
+    print('client: ' + placed_line.strip(), flush=True)
+    match = CLIENT_PLACED_RE.search(placed_line)
+    if not match:
+        raise RuntimeError('could not parse client PLACED line: ' + placed_line.strip())
+    info['placed'] = (int(match.group(2)), int(match.group(3)), int(match.group(4)))
+    if on_placed is not None:
+        on_placed(info)
+    client.assert_no_token('LOOM_REAL_PLAYER ERROR', 'active session')
+    client.send_line('')
+    disconnected_line = client.wait_for_text('LOOM_REAL_PLAYER DISCONNECTED', 120)
+    print('client: ' + disconnected_line.strip(), flush=True)
+    code = client.wait_exit(120)
+    if code != 0:
+        raise RuntimeError(f'client {name} failed with exit code {code}')
+    client.assert_no_token('LOOM_REAL_PLAYER ERROR', 'completed session')
+    return info
+
+
+def run_client_a(args, nas, ctx):
+    tunnel = Tunnel(nas, 'node-a', free_port(), args.server_port, ctx.local_root / 'tunnel-node-a.log')
+    ctx.tunnels.append(tunnel)
+    wait_tunnel_ready(tunnel)
+    started = time.monotonic()
+    info = run_client(args, ctx, PLAYER_NAME, tunnel.local_port, PLAYER_SPAWN_A, PLAYER_TARGET_A, 'client-a.log')
+    ctx.summary['timings']['client_a_seconds'] = round(time.monotonic() - started, 1)
+    if info.get('name') != PLAYER_NAME:
+        raise RuntimeError('client A joined with unexpected name: ' + str(info))
+    placed = info.get('placed')
+    if placed != PLAYER_TARGET_A:
+        raise RuntimeError(f'client A placed {placed} != {PLAYER_TARGET_A}')
+    ctx.player_uuid = info['uuid']
+    ctx.summary['client_a'] = {'name': info['name'], 'uuid': info['uuid'], 'placed': list(placed),
+                               'expected_spawn': list(PLAYER_SPAWN_A)}
+    print(f'client A uuid={info["uuid"]} placed={placed}', flush=True)
+
+
+def wait_player_data_published(args, nas, ctx):
+    root = args.remote_root
+    log_path = root + '/server-a/server.log'
+    player = ctx.player_uuid
+    mark = nas.log_mark('node-a', log_path)
+    started = time.monotonic()
+    send_console(nas, 'node-a', args, 'server-a', 'save-all flush')
+    nas.wait_log('node-a', log_path, re.compile(r'Saved the game'), 180, 'node-a player save completion', offset=mark)
+    nas.wait_log('node-a', log_path, commit_pattern(MAIN_CENTER, 800, 800), 120, 'node-a player chunk commit', offset=mark)
+    event, text = wait_player_event(nas, 'node-a', log_path, parse_published, player,
+                                    lambda item: item['source'] == 'node-a', 120, 'node-a player-data publication')
+    failures = parse_player_failures(text, player)
+    if failures:
+        raise RuntimeError('node-a reported player-data failure: ' + failures[-1])
+    ctx.published = event
+    version = event['version']
+    size = event['size']
+    source = event['source']
+    ctx.summary['player_data'] = {'player': player, 'published_version': version,
+                                  'published_source': source, 'published_size': size,
+                                  'rpo_note': 'RPO is the last successfully PUBLISHED snapshot before the node-a kill; player-data publication is not fenced by a session epoch or owner check'}
+    files = hash_player_files(nas, 'node-a', args, 'server-a', player)
+    ctx.player_files_a = files
+    ctx.summary['player_data']['node_a_files'] = files
+    ctx.summary['timings']['node_a_save_publish_seconds'] = round(time.monotonic() - started, 1)
+    print(f'node-a published player snapshot version={version} size={size} source={source}', flush=True)
+
+
+def start_supervisor(args, nas, ctx):
+    root = args.remote_root
+    start_b = root + '/start-b.sh'
+    server_b_log = root + '/server-b/server.log'
+    key = args.supervisor_key
+    target_a = args.ssh_user + '@' + args.hosts['node-a']
+    pid_a = shlex.quote(root + '/server-a/server.pid')
+    check_a = ['ssh', '-i', key, '-p', str(args.ssh_port), '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no',
+               '-o', 'UserKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=5', target_a,
+               f'kill -0 $(cat {pid_a})']
+    check_b = ['sh', '-c', f'grep -q LOOM_WORLDSTORE_ONLINE_READY {shlex.quote(server_b_log)}']
+    config = {
+        'metadata_path': root + '/metadata.json',
+        'coordinator_node_id': 'coordinator',
+        'check_interval_millis': 1000,
+        'failure_threshold': 2,
+        'ready_timeout_millis': 180000,
+        'command_timeout_millis': 15000,
+        'units': [{
+            'name': 'main-region',
+            'worlds': list(WORLDS),
+            'x': MAIN_CENTER[0],
+            'z': MAIN_CENTER[1],
+            'nodes': [
+                {'id': 'node-a', 'check': check_a},
+                {'id': 'node-b', 'check': check_b, 'start': ['bash', start_b]},
+            ],
+        }],
+    }
+    nas.write('node-b', root + '/failover.json', json.dumps(config, indent=2) + '\n')
+    failover_bin = shlex.quote(args.remote_bin + '/loom-failover')
+    config_path = shlex.quote(root + '/failover.json')
+    start_detached(nas, 'node-b', args, f'{failover_bin} --config {config_path}', root + '/failover.log', root + '/failover.pid')
+    time.sleep(2)
+    if not nas.pid_alive('node-b', root + '/failover.pid'):
+        raise RuntimeError('loom-failover supervisor exited immediately: ' + nas.tail_log('node-b', root + '/failover.log', 4000))
+    print('loom-failover supervisor started on node-b', flush=True)
+
+
+def kill_node_a_and_wait_failover(args, nas, ctx):
+    root = args.remote_root
+    server_a_log = root + '/server-a/server.log'
+    server_b_log = root + '/server-b/server.log'
+    pid_a = shlex.quote(root + '/server-a/server.pid')
+    kill_started = time.monotonic()
+    nas.run('node-a', f'kill -9 $(cat {pid_a})', timeout=30)
+    nas.wait_log('node-b', root + '/failover.log', re.compile(r'failed over from node-a to node-b\b'), 300,
+                 'supervisor failover to node-b', offset=0)
+    failover_seconds = round(time.monotonic() - kill_started, 1)
+    ctx.summary['timings']['failover_seconds'] = failover_seconds
+    print(f'node-b took over in {failover_seconds}s', flush=True)
+    nas.wait_log('node-b', server_b_log, FORCE_HANDOFF_RE, 120, 'node-b ForceHandoff', offset=0)
+    text = wait_server_ready(args, nas, 'node-b', 'server-b', 'node-b', 300)
+    ctx.summary['timings']['node_b_ready_after_kill_seconds'] = round(time.monotonic() - kill_started, 1)
+    handoffs = parse_force_handoffs(text)
+    if not handoffs:
+        raise RuntimeError('node-b logged no ForceHandoff records')
+    bad_owners = [event for event in handoffs if event['owner'] != 'node-b']
+    if bad_owners:
+        raise RuntimeError('node-b ForceHandoff has unexpected owner: ' + str(bad_owners[0]))
+    invalid = [event for event in handoffs if event['epoch'] <= 0]
+    if invalid:
+        raise RuntimeError('node-b ForceHandoff has invalid epoch: ' + str(invalid[0]))
+    if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
+        raise RuntimeError('node-b logged STARTUP_FAILED while becoming READY')
+    epochs = sorted({event['epoch'] for event in handoffs})
+    regions = len({(event['world'], event['region']) for event in handoffs})
+    ctx.summary['force_handoff'] = {'count': len(handoffs), 'epochs': epochs, 'regions': regions}
+    if not wait_pid_dead(nas, 'node-a', root + '/server-a/server.pid', 30):
+        raise RuntimeError('node-a server process survived kill -9')
+    print(f'node-b READY with {len(handoffs)} ForceHandoff records', flush=True)
+
+
+def run_client_b_and_verify(args, nas, ctx):
+    root = args.remote_root
+    server_b_log = root + '/server-b/server.log'
+    player = ctx.player_uuid
+    published = ctx.published
+    tunnel = Tunnel(nas, 'node-b', free_port(), args.server_port, ctx.local_root / 'tunnel-node-b.log')
+    ctx.tunnels.append(tunnel)
+    wait_tunnel_ready(tunnel)
+    def on_placed(info):
+        event, text = wait_player_event(nas, 'node-b', server_b_log, parse_restored, player,
+                                        lambda item: True, 60, 'node-b player-data restore')
+        skipped = parse_restore_skipped(text, player)
+        if skipped:
+            raise RuntimeError('node-b skipped restoring player data: ' + str(skipped[-1]))
+        if event['source'] != published['source']:
+            raise RuntimeError('node-b restored player data from source ' + str(event['source']) + ', expected ' + str(published['source']))
+        if event['version'] != published['version'] or event['size'] != published['size']:
+            raise RuntimeError('node-b restored a different snapshot: restored=' + str(event) + ' published=' + str(published))
+        ctx.restored_event = event
+        files_b = hash_player_files(nas, 'node-b', args, 'server-b', player)
+        assert_player_files_match(ctx.player_files_a, files_b, player)
+        ctx.player_files_b = files_b
+        restored_version = event['version']
+        restored_source = event['source']
+        print(f'node-b restored player snapshot version={restored_version} source={restored_source} and files match node-a', flush=True)
+    started = time.monotonic()
+    info = run_client(args, ctx, PLAYER_NAME, tunnel.local_port, PLAYER_SAVED_POSITION, PLAYER_TARGET_B,
+                      'client-b.log', on_placed=on_placed)
+    ctx.summary['timings']['client_b_seconds'] = round(time.monotonic() - started, 1)
+    uuid_b = info.get('uuid', '')
+    if uuid_b.lower() != player.lower():
+        raise RuntimeError(f'client B UUID {uuid_b} != client A UUID {player}')
+    placed_b = info.get('placed')
+    if placed_b != PLAYER_TARGET_B:
+        raise RuntimeError(f'client B placed {placed_b} != {PLAYER_TARGET_B}')
+    if ctx.restored_event is None:
+        raise RuntimeError('client B did not verify restored player data')
+    ctx.summary['client_b'] = {'name': info['name'], 'uuid': info['uuid'], 'placed': list(placed_b),
+                               'expected_spawn': list(PLAYER_SAVED_POSITION)}
+    mark = nas.log_mark('node-b', server_b_log)
+    started = time.monotonic()
+    send_console(nas, 'node-b', args, 'server-b', 'save-all flush')
+    nas.wait_log('node-b', server_b_log, re.compile(r'Saved the game'), 180, 'node-b player save completion', offset=mark)
+    ctx.summary['timings']['node_b_save_all_seconds'] = round(time.monotonic() - started, 1)
+    nas.wait_log('node-b', server_b_log, commit_pattern(MAIN_CENTER, 800, 800), 120, 'node-b player chunk commit', offset=mark)
+    restored = ctx.restored_event
+    restored_version = restored['version']
+    new_event, text = wait_player_event(nas, 'node-b', server_b_log, parse_published, player,
+                                        lambda item: item['source'] == 'node-b' and item['version'] > restored_version,
+                                        120, 'node-b player-data republish')
+    failures = parse_player_failures(text, player)
+    if failures:
+        raise RuntimeError('node-b reported player-data failure: ' + failures[-1])
+    if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
+        raise RuntimeError('node-b logged STARTUP_FAILED')
+    restored_pos = text.find(restored['line'])
+    published_pos = text.find(new_event['line'])
+    ready_pos = text.find('LOOM_WORLDSTORE_ONLINE_READY')
+    if restored_pos < 0 or published_pos < 0 or ready_pos < 0:
+        raise RuntimeError('node-b log is missing READY or player-data lines')
+    if not (ready_pos < restored_pos < published_pos):
+        raise RuntimeError(f'node-b ordering invalid: ready={ready_pos} restored={restored_pos} published={published_pos}')
+    data = ctx.summary['player_data']
+    data.update({
+        'restored_version': restored['version'],
+        'restored_source': restored['source'],
+        'restored_size': restored['size'],
+        'node_b_files': ctx.player_files_b,
+        'files_match': True,
+        'republished_version': new_event['version'],
+        'republished_source': new_event['source'],
+        'republished_size': new_event['size'],
+    })
+    ctx.republished_event = new_event
+    new_version = new_event['version']
+    new_source = new_event['source']
+    print(f'node-b republished snapshot version={new_version} source={new_source}', flush=True)
+
+
+def verify_blocks_on_node_b(args, nas, ctx):
+    log_path = args.remote_root + '/server-b/server.log'
+    send_console(nas, 'node-b', args, 'server-b', 'forceload add 12800 12800')
+    time.sleep(1)
+    checks = (
+        ('NAS_PLAYER_FAILOVER_PLATFORM_STONE', f'execute in minecraft:overworld if block {PLATFORM_BLOCK[0]} {PLATFORM_BLOCK[1]} {PLATFORM_BLOCK[2]} minecraft:stone run say NAS_PLAYER_FAILOVER_PLATFORM_STONE'),
+        ('NAS_PLAYER_FAILOVER_GOLD_A', f'execute in minecraft:overworld if block {PLAYER_TARGET_A[0]} {PLAYER_TARGET_A[1]} {PLAYER_TARGET_A[2]} minecraft:gold_block run say NAS_PLAYER_FAILOVER_GOLD_A'),
+        ('NAS_PLAYER_FAILOVER_GOLD_B', f'execute in minecraft:overworld if block {PLAYER_TARGET_B[0]} {PLAYER_TARGET_B[1]} {PLAYER_TARGET_B[2]} minecraft:gold_block run say NAS_PLAYER_FAILOVER_GOLD_B'),
+    )
+    verified = []
+    for token, command in checks:
+        mark = nas.log_mark('node-b', log_path)
+        send_console(nas, 'node-b', args, 'server-b', command)
+        nas.wait_log('node-b', log_path, re.compile(re.escape(token) + r'\b'), 60, f'node-b block check {token}', offset=mark)
+        verified.append(token)
+    ctx.summary['blocks_verified'] = verified
+    print('node-b verified platform stone, gold block A and gold block B', flush=True)
+
+
+def verify_node_cd_alive(args, nas, ctx):
+    root = args.remote_root
+    for node, directory, token in (('node-c', 'server-c', 'NAS_NODE_C_STILL_ALIVE'),
+                                   ('node-d', 'server-d', 'NAS_NODE_D_STILL_ALIVE')):
+        log_path = root + '/' + directory + '/server.log'
+        pid_file = root + '/' + directory + '/server.pid'
+        if not nas.pid_alive(node, pid_file):
+            raise RuntimeError(f'{node} server is no longer alive after failover')
+        text = nas.read_log(node, log_path)
+        if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
+            raise RuntimeError(f'{node} logged STARTUP_FAILED')
+        if 'Stopping server' in text:
+            raise RuntimeError(f'{node} logged Stopping server during the test')
+        mark = nas.log_mark(node, log_path)
+        send_console(nas, node, args, directory, f'say {token}')
+        nas.wait_log(node, log_path, re.compile(re.escape(token) + r'\b'), 60, f'{node} liveness reply', offset=mark)
+    ctx.summary['node_c_alive'] = True
+    ctx.summary['node_d_alive'] = True
+    ctx.summary['checks'].append('node-c:alive')
+    ctx.summary['checks'].append('node-d:alive')
+    print('node-c and node-d answered console commands after failover', flush=True)
+
+
+def verify_placements(args, nas, ctx):
+    root = args.remote_root
+    coordinator = shlex.quote(args.remote_bin + '/loom-coordinator')
+    metadata = shlex.quote(root + '/metadata.json')
+    process = nas.run('node-b', f'{coordinator} status --node-id coordinator --store {metadata}', timeout=60)
+    ctx.placement_status_text = process.stdout
+    try:
+        document = json.loads(process.stdout)
+    except json.JSONDecodeError as exception:
+        raise RuntimeError('coordinator status did not return JSON: ' + process.stdout[-2000:]) from exception
+    assert_placements(document)
+    ctx.summary['placement_owners'] = {'main': ['node-b'], 'node_c': ['node-c'], 'node_d': ['node-d']}
+    ctx.summary['placement_regions_verified'] = len(expected_placements())
+    print('placement ownership verified: main=node-b, node-c=node-c, node-d=node-d', flush=True)
+
+
+def collect_watchdog(args, nas, ctx):
+    root = args.remote_root
+    events = {node: list(lines) for node, lines in ctx.summary.get('watchdog_events', {}).items()}
+    for node, directory in (('node-a', 'server-a'), ('node-b', 'server-b'), ('node-c', 'server-c'), ('node-d', 'server-d')):
+        saved_name = node + '-' + directory + '-server.log'
+        if saved_name in ctx.saved_logs:
+            text = ctx.saved_logs[saved_name]
+        else:
+            try:
+                text = nas.read_log(node, root + '/' + directory + '/server.log')
+            except Exception:
+                continue
+        lines = [line for line in text.splitlines() if 'The server has not responded for' in line or 'Creating thread dump' in line]
+        if not lines:
+            continue
+        existing = events.setdefault(node, [])
+        for line in lines:
+            if line not in existing:
+                existing.append(line)
+    if ctx.stale_checked:
+        try:
+            stale_text = nas.read_log('node-a', root + '/server-a/server.log')
+        except Exception:
+            stale_text = ''
+        stale_lines = [line for line in stale_text.splitlines() if 'The server has not responded for' in line or 'Creating thread dump' in line]
+        if stale_lines:
+            existing = events.setdefault('node-a-stale', [])
+            for line in stale_lines:
+                if line not in existing:
+                    existing.append(line)
+    events = {node: lines for node, lines in events.items() if lines}
+    count = sum(len(lines) for lines in events.values())
+    ctx.summary['watchdog_events'] = events
+    ctx.summary['watchdog_event_count'] = count
+    ctx.summary['watchdog_policy'] = 'recorded as warnings; pass --fail-on-watchdog to fail the run'
+    if count:
+        print(f'WARNING: {count} server watchdog lines recorded in the test and stop window: ' + json.dumps(events)[:500], flush=True)
+    return count
+
+
+def maybe_check_stale_node_a(args, nas, ctx):
+    if not args.check_stale_node_a:
+        return
+    root = args.remote_root
+    log_path = root + '/server-a/server.log'
+    ctx.saved_logs['node-a-server-a-server.log'] = nas.read_log('node-a', log_path)
+    kill_pid_file(nas, 'node-a', root + '/server-a/console-holder.pid', '9')
+    script_path = root + '/start-a.sh'
+    started = time.monotonic()
+    start_detached(nas, 'node-a', args, f'bash {shlex.quote(script_path)}', root + '/server-a/launcher.log', root + '/server-a/launcher.pid')
+    deadline = time.monotonic() + 300
+    outcome = None
+    while time.monotonic() < deadline:
+        text = nas.read_log('node-a', log_path)
+        if 'LOOM_WORLDSTORE_ONLINE_READY' in text:
+            raise RuntimeError('stale node-a became READY after placement moved to node-b')
+        if 'LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED' in text:
+            outcome = text
+            break
+        time.sleep(0.5)
+    if outcome is None:
+        raise RuntimeError('stale node-a did not fail startup within 300s: ' + nas.tail_log('node-a', log_path, 3000))
+    stale_published = parse_published(outcome, ctx.player_uuid) if ctx.player_uuid else []
+    if stale_published:
+        raise RuntimeError('stale node-a published player data after failover: ' + str(stale_published[-1]))
+    seconds = round(time.monotonic() - started, 1)
+    ctx.stale_checked = True
+    ctx.summary['stale_node_a'] = {
+        'rejected': True,
+        'ready': False,
+        'seconds': seconds,
+        'note': 'startup failed before READY; placement and lease rejection are implicit in the authority retry loop, no explicit denial log line is emitted, player-data publication is not fenced',
+    }
+    print(f'stale node-a was not READY and failed startup in {seconds}s', flush=True)
+
+
+def record_versions(args, ctx):
+    ctx.summary['paperclip_sha256'] = sha256_file(args.paperclip)
+    repo_root = Path(__file__).resolve().parent.parent
+    for label, directory in (('shreddedpaper_commit', repo_root), ('loom_commit', args.loom)):
+        try:
+            head = subprocess.check_output(['git', '-c', 'safe.directory=*', '-C', str(directory), 'rev-parse', 'HEAD'],
+                                           timeout=20, text=True).strip()
+            ctx.summary[label] = head
+        except Exception as exception:
+            ctx.summary[label + '_error'] = str(exception)
+
+
+def run(args, nas, ctx):
+    record_versions(args, ctx)
+    preflight(args, nas, ctx)
+    reset_remote(args, nas, ctx)
+    ctx.remote_started = True
+    deploy(args, nas, ctx)
+    prepare_metadata(args, nas, ctx)
+    prepare_server_configs(args, nas, ctx)
+    start_authority(args, nas, ctx)
+    start_sidecars(args, nas, ctx)
+    start_initial_servers(args, nas, ctx)
+    setup_node_a_world(args, nas, ctx)
+    setup_node_cd(args, nas, ctx)
+    run_client_a(args, nas, ctx)
+    wait_player_data_published(args, nas, ctx)
+    start_supervisor(args, nas, ctx)
+    kill_node_a_and_wait_failover(args, nas, ctx)
+    run_client_b_and_verify(args, nas, ctx)
+    verify_blocks_on_node_b(args, nas, ctx)
+    verify_node_cd_alive(args, nas, ctx)
+    verify_placements(args, nas, ctx)
+    maybe_check_stale_node_a(args, nas, ctx)
+    if ctx.stale_checked:
+        verify_placements(args, nas, ctx)
+
+
+def cleanup(args, nas, ctx):
+    problems = []
+    for client in ctx.clients:
+        attempt(problems, 'client close', client.close)
+    for tunnel in ctx.tunnels:
+        attempt(problems, 'tunnel close', tunnel.close)
+    if not ctx.remote_started:
+        return problems
+    root = args.remote_root
+    attempt(problems, 'stop supervisor', lambda: stop_process(nas, 'node-b', root + '/failover.pid', 20, problems, 'loom-failover supervisor'))
+    servers = (('node-a', 'server-a'), ('node-b', 'server-b'), ('node-c', 'server-c'), ('node-d', 'server-d'))
+    live = []
+    marks = {}
+    stop_report = {node: {'status': 'not_running'} for node, directory in servers}
+    for node, directory in servers:
+        pid_file = root + '/' + directory + '/server.pid'
+        try:
+            alive = nas.pid_alive(node, pid_file)
+        except Exception as exception:
+            problems.append(f'cannot check {node}/{directory} pid: {exception}')
+            stop_report[node] = {'status': 'check_failed'}
+            continue
+        if not alive:
+            continue
+        live.append((node, directory, pid_file))
+        marks[node] = time.monotonic()
+        try:
+            send_console(nas, node, args, directory, 'stop')
+        except Exception as exception:
+            problems.append(f'failed to send stop to {node}/{directory}: {exception}')
+    stop_timeout = 180
+    deadline = time.monotonic() + stop_timeout
+    pending = list(live)
+    finished = {}
+    while pending and time.monotonic() < deadline:
+        remaining = []
+        now = time.monotonic()
+        for node, directory, pid_file in pending:
+            try:
+                if nas.pid_alive(node, pid_file):
+                    remaining.append((node, directory, pid_file))
+                else:
+                    finished[node] = round(now - marks[node], 1)
+            except Exception as exception:
+                problems.append(f'cannot poll {node}/{directory} pid: {exception}')
+                remaining.append((node, directory, pid_file))
+        pending = remaining
+        if pending:
+            time.sleep(0.5)
+    timed_out = []
+    for node, directory, pid_file in pending:
+        timed_out.append(node)
+        finished[node] = round(time.monotonic() - marks[node], 1)
+        problems.append(f'{node}/{directory} server did not exit within {stop_timeout}s after console stop')
+        attempt(problems, f'kill {node}/{directory}', lambda node=node, pid_file=pid_file: kill_pid_file(nas, node, pid_file, '9'))
+        attempt(problems, f'wait {node}/{directory}', lambda node=node, pid_file=pid_file: wait_pid_dead(nas, node, pid_file, 10))
+    for node, directory, pid_file in live:
+        seconds = finished.get(node)
+        if node in timed_out:
+            stop_report[node] = {'status': 'timeout', 'seconds': seconds, 'timed_out': True}
+        else:
+            stop_report[node] = {'status': 'stopped', 'seconds': seconds, 'timed_out': False}
+        if seconds is not None:
+            ctx.summary['timings'][node + '_stop_seconds'] = seconds
+    ctx.summary['stop'] = stop_report
+    ctx.summary['stop_timeout_seconds'] = stop_timeout
+    for node, directory in servers:
+        holder = root + '/' + directory + '/console-holder.pid'
+        attempt(problems, f'kill {node} console holder', lambda node=node, holder=holder: kill_pid_file(nas, node, holder, '9'))
+    for node in NODE_NAMES:
+        attempt(problems, f'stop {node} sidecar', lambda node=node: stop_process(nas, node, root + '/sidecar.pid', 20, problems, node + ' sidecar'))
+    attempt(problems, 'stop coordinator', lambda: stop_process(nas, 'node-b', root + '/coordinator.pid', 20, problems, 'coordinator'))
+    patterns = [bracket_pattern(args.remote_bin + '/loom-'),
+                bracket_pattern(root + '/common/paperclip.jar'),
+                r'[s]leep 7200']
+    for node in NODE_NAMES:
+        for pattern in patterns:
+            command = f'pgrep -f {shlex.quote(pattern)} 2>/dev/null || true'
+            output = attempt(problems, f'pgrep {node}', lambda node=node, command=command: nas.run(node, command, check=False, timeout=30).stdout.strip())
+            if output:
+                problems.append(f'residual process on {node} matching {pattern}: ' + ' | '.join(output.splitlines()[:5]))
+                kill_command = f'pkill -9 -f {shlex.quote(pattern)} 2>/dev/null || true'
+                attempt(problems, f'pkill {node}', lambda node=node, kill_command=kill_command: nas.run(node, kill_command, check=False, timeout=30))
+    time.sleep(1)
+    for node in NODE_NAMES:
+        for pattern in patterns:
+            command = f'pgrep -f {shlex.quote(pattern)} 2>/dev/null || true'
+            output = attempt(problems, f'pgrep after cleanup {node}', lambda node=node, command=command: nas.run(node, command, check=False, timeout=30).stdout.strip())
+            if output:
+                problems.append(f'residual process remained on {node} matching {pattern}: ' + ' | '.join(output.splitlines()[:5]))
+    return problems
+
+
+def collect_evidence(args, nas, ctx):
+    errors = []
+    evidence = args.evidence_dir
+    evidence.mkdir(parents=True, exist_ok=True)
+    for name in ('client-a.log', 'client-b.log', 'tunnel-node-a.log', 'tunnel-node-b.log'):
+        source = ctx.local_root / name
+        if source.exists():
+            try:
+                (evidence / name).write_bytes(source.read_bytes())
+            except Exception as exception:
+                errors.append(f'{name}: {exception}')
+    for name, text in ctx.saved_logs.items():
+        try:
+            (evidence / name).write_text(text)
+        except Exception as exception:
+            errors.append(f'{name}: {exception}')
+    remote = {
+        'node-a': [('server-a/server.log', 'node-a-server-a-server.log'), ('sidecar.log', 'node-a-sidecar.log')],
+        'node-b': [('server-b/server.log', 'node-b-server-b-server.log'), ('failover.log', 'node-b-failover.log'),
+                   ('coordinator.log', 'node-b-coordinator.log'), ('sidecar.log', 'node-b-sidecar.log')],
+        'node-c': [('server-c/server.log', 'node-c-server-c-server.log'), ('sidecar.log', 'node-c-sidecar.log')],
+        'node-d': [('server-d/server.log', 'node-d-server-d-server.log'), ('sidecar.log', 'node-d-sidecar.log')],
+    }
+    if ctx.stale_checked:
+        remote['node-a'].append(('server-a/server.log', 'node-a-stale-server.log'))
+    if not ctx.remote_started:
+        return errors
+    for node, entries in remote.items():
+        for relative, name in entries:
+            if name in ctx.saved_logs:
+                continue
+            try:
+                text = nas.read_log(node, args.remote_root + '/' + relative)
+                if text:
+                    (evidence / name).write_text(text)
+            except Exception as exception:
+                errors.append(f'{node}:{relative}: {exception}')
+    if ctx.placement_status_text:
+        try:
+            (evidence / 'node-b-placement-status.json').write_text(ctx.placement_status_text)
+        except Exception as exception:
+            errors.append(f'placement status: {exception}')
+    return errors
+
+
+def write_summary(args, ctx):
+    ctx.summary['total_seconds'] = round(time.monotonic() - ctx.started, 1)
+    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+    (args.evidence_dir / 'summary.json').write_text(json.dumps(ctx.summary, indent=2, ensure_ascii=False) + '\n')
+
+
+def print_diagnostics(args, nas, ctx):
+    for name in ('client-a.log', 'client-b.log', 'tunnel-node-a.log', 'tunnel-node-b.log'):
+        path = ctx.local_root / name
+        if path.exists():
+            lines = path.read_text(errors='replace').splitlines()
+            print(f'--- {name} (tail) ---', flush=True)
+            print('\n'.join(lines[-120:]), flush=True)
+    if not ctx.remote_started:
+        return
+    for node, relative in (('node-b', 'failover.log'), ('node-b', 'coordinator.log'),
+                           ('node-b', 'server-b/server.log'), ('node-a', 'server-a/server.log'),
+                           ('node-c', 'server-c/server.log'), ('node-d', 'server-d/server.log')):
+        try:
+            text = nas.tail_log(node, args.remote_root + '/' + relative, 12000)
+        except Exception as exception:
+            print(f'--- {node}:{relative} unavailable: {exception} ---', flush=True)
+            continue
+        if text:
+            print(f'--- {node}:{relative} (tail) ---', flush=True)
+            print('\n'.join(text.splitlines()[-120:]), flush=True)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('paperclip', type=lambda value: Path(value).resolve(strict=True),
+                        help='local ShreddedPaper M2 server jar')
+    parser.add_argument('loom', type=lambda value: Path(value).resolve(strict=True),
+                        help='local Loom checkout with M2 player-session authority')
+    parser.add_argument('--vanilla-jar', type=lambda value: Path(value).resolve(strict=True),
+                        help='optional local mojang_26.3.jar uploaded to <remote-root>/common/')
+    parser.add_argument('--ssh-user', default='jimo')
+    parser.add_argument('--ssh-port', type=int, default=22)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--ssh-key', type=lambda value: Path(value).resolve(strict=True))
+    group.add_argument('--ssh-askpass', type=lambda value: Path(value).resolve(strict=True))
+    parser.add_argument('--node-a-host', default=DEFAULT_HOSTS['node-a'])
+    parser.add_argument('--node-b-host', default=DEFAULT_HOSTS['node-b'])
+    parser.add_argument('--node-c-host', default=DEFAULT_HOSTS['node-c'])
+    parser.add_argument('--node-d-host', default=DEFAULT_HOSTS['node-d'])
+    parser.add_argument('--node-a-java', default=DEFAULT_JAVA['node-a'])
+    parser.add_argument('--node-b-java', default=DEFAULT_JAVA['node-b'])
+    parser.add_argument('--node-c-java', default=DEFAULT_JAVA['node-c'])
+    parser.add_argument('--node-d-java', default=DEFAULT_JAVA['node-d'])
+    parser.add_argument('--remote-root', default='/tmp/loom-nas-m5a')
+    parser.add_argument('--remote-bin', default='/var/services/homes/jimo/loom-nas-m5a/bin')
+    parser.add_argument('--supervisor-key', default=None,
+                        help='remote path on node-b of the SSH key used by loom-failover; default <remote-root>/keys/node-b-supervisor')
+    parser.add_argument('--server-port', type=int, default=25575)
+    parser.add_argument('--restore-timeout-ms', type=int, default=60000)
+    parser.add_argument('--goarch', default='amd64', help='GOARCH for Loom binaries built for the NAS nodes')
+    parser.add_argument('--evidence-dir', type=lambda value: Path(value).expanduser().resolve(), default=None)
+    parser.add_argument('--skip-deploy', action='store_true',
+                        help='reuse pre-deployed M2 Loom binaries and server jar; still builds loom-transport and regenerates identities')
+    parser.add_argument('--check-stale-node-a', action='store_true',
+                        help='after the acceptance, restart node-a and require that it cannot become READY')
+    parser.add_argument('--fail-on-watchdog', action='store_true',
+                        help='treat server watchdog thread-dump lines in the start, play, failover and stop window as a failure')
+    args = parser.parse_args()
+    if not (1 <= args.ssh_port <= 65535):
+        parser.error('--ssh-port must be between 1 and 65535')
+    if not (1 <= args.server_port <= 65535):
+        parser.error('--server-port must be between 1 and 65535')
+    if args.restore_timeout_ms <= 0:
+        parser.error('--restore-timeout-ms must be positive')
+    for name in ('remote_root', 'remote_bin'):
+        value = getattr(args, name)
+        if not value.startswith('/'):
+            parser.error('--' + name.replace('_', '-') + ' must be absolute')
+        setattr(args, name, value.rstrip('/') or '/')
+    args.hosts = {'node-a': args.node_a_host, 'node-b': args.node_b_host, 'node-c': args.node_c_host, 'node-d': args.node_d_host}
+    args.javas = {'node-a': args.node_a_java, 'node-b': args.node_b_java, 'node-c': args.node_c_java, 'node-d': args.node_d_java}
+    if args.supervisor_key is None:
+        args.supervisor_key = args.remote_root + '/keys/node-b-supervisor'
+    if len(set(args.hosts.values())) != 4:
+        parser.error('node-a..node-d hosts must be four distinct hosts')
+    return args
+
+
+def main():
+    args = parse_args()
+    if args.evidence_dir is None:
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        args.evidence_dir = (Path.cwd() / 'logs' / ('m2-nas-player-failover-evidence-' + stamp)).resolve()
+    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+    local_root = Path(tempfile.mkdtemp(prefix='loom-nas-player-failover-'))
+    ctx = Context(args, local_root)
+    nas = Nas(args, local_root)
+    print(f'evidence directory: {args.evidence_dir}', flush=True)
+    print('nodes: ' + json.dumps(args.hosts), flush=True)
+    error = None
+    cleanup_problems = []
+    evidence_errors = []
+    try:
+        run(args, nas, ctx)
+    except BaseException as exception:
+        error = exception
+        print(f'--- test failed: {exception} ---', file=sys.stderr, flush=True)
+    try:
+        cleanup_problems = cleanup(args, nas, ctx)
+    except BaseException as exception:
+        cleanup_problems = [f'cleanup crashed: {exception}']
+        print(f'--- cleanup crashed: {exception} ---', file=sys.stderr, flush=True)
+    watchdog_errors = []
+    if ctx.remote_started:
+        try:
+            collect_watchdog(args, nas, ctx)
+        except BaseException as exception:
+            watchdog_errors = [f'watchdog collection crashed: {exception}']
+    watchdog_count = ctx.summary.get('watchdog_event_count', 0)
+    if args.fail_on_watchdog and watchdog_count:
+        ctx.summary['watchdog_gate'] = 'fail'
+    elif watchdog_count:
+        ctx.summary['watchdog_gate'] = 'warn'
+    else:
+        ctx.summary['watchdog_gate'] = 'clean'
+    if error is None and args.fail_on_watchdog and watchdog_count:
+        error = RuntimeError('server watchdog detected in the test and stop window: ' + str(watchdog_count) + ' lines; see summary.watchdog_events')
+    try:
+        evidence_errors = collect_evidence(args, nas, ctx)
+    except BaseException as exception:
+        evidence_errors = [f'evidence collection crashed: {exception}']
+    evidence_errors = watchdog_errors + evidence_errors
+    ctx.summary['cleanup_problems'] = cleanup_problems
+    ctx.summary['evidence_errors'] = evidence_errors
+    ctx.summary['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    if error is None and not cleanup_problems and not evidence_errors:
+        ctx.summary['result'] = 'PASS'
+        write_summary(args, ctx)
+        suffix = ''
+        if watchdog_count:
+            suffix = f'; WARNING: {watchdog_count} watchdog lines recorded in the test and stop window, strict M3 gate requires --fail-on-watchdog'
+        print(f'PASS: 4-node NAS real-client player-data failover and reconnect verified; evidence={args.evidence_dir}{suffix}', flush=True)
+        shutil.rmtree(local_root, ignore_errors=True)
+        return
+    ctx.summary['result'] = 'FAIL'
+    if error is not None:
+        ctx.summary['error'] = str(error)
+    elif cleanup_problems:
+        ctx.summary['error'] = 'cleanup problems: ' + '; '.join(cleanup_problems)
+    else:
+        ctx.summary['error'] = 'evidence errors: ' + '; '.join(evidence_errors)
+    write_summary(args, ctx)
+    print_diagnostics(args, nas, ctx)
+    print(f'evidence directory retained for inspection: {args.evidence_dir}', file=sys.stderr, flush=True)
+    if error is not None:
+        raise error
+    if cleanup_problems:
+        raise RuntimeError('cleanup left problems: ' + '; '.join(cleanup_problems))
+    raise RuntimeError('evidence collection failed: ' + '; '.join(evidence_errors))
+
+
+if __name__ == '__main__':
+    main()
