@@ -72,6 +72,8 @@ RECONNECT_TIMEOUT = MARKER + 'RECONNECT_TIMEOUT'
 RECONNECT_TARGET = MARKER + 'RECONNECT_TARGET'
 RECONNECT_CANCELLED = MARKER + 'RECONNECT_CANCELLED'
 RECONNECT_TIMING = MARKER + 'RECONNECT_TIMING'
+DIMENSION = MARKER + 'DIMENSION '
+TELEPORTED = MARKER + 'TELEPORTED '
 DONE_RE = re.compile(r'Done \([^)]*\)!')
 T_MS_RE = re.compile(r'\bt_ms=(\d+)')
 ATTEMPT_RE = re.compile(r'\battempt=(\d+)')
@@ -425,6 +427,52 @@ def start_client(args, mode_dir, work_root, mode, port, reconnect_spawn, reconne
                                        mode_dir / 'client.log', args.player_name)
 
 
+def build_dimension_client_command(args, host, port, spawn, target):
+    arguments = (f'{host} {port} {args.player_name} {spawn[0]} {spawn[1]} {spawn[2]} '
+                 f'{target[0]} {target[1]} {target[2]} --accept-dimension-changes')
+    if args.client_classpath:
+        command = [args.client_java, '--enable-native-access=ALL-UNNAMED', '-cp', args.client_classpath, CLIENT_MAIN]
+        command.extend(arguments.split())
+        return command
+    gradle = args.gameplay.gradle_prefix()
+    return gradle + [
+        ':shreddedpaper-server:realPlayerClient',
+        *args.gameplay.gradle_disposable_flags(gradle),
+        f'--args={arguments}',
+    ]
+
+
+def require_close(actual, expected, label, tolerance=0.001):
+    require(abs(actual - expected) <= tolerance,
+            f'{label}: expected {expected}, got {actual}')
+
+
+def wait_dimension_marker(client, dimension, previous, coordinates, timeout=20):
+    line = client.wait_for_text(DIMENSION, timeout)
+    fields = marker_fields(line)
+    require(fields.get('dimension') == dimension,
+            f'DIMENSION marker has wrong dimension: {line}')
+    if previous is not None:
+        require(fields.get('previous_dimension') == previous,
+                f'DIMENSION marker has wrong previous_dimension: {line}')
+    for axis, expected in zip(('x', 'y', 'z'), coordinates):
+        require(axis in fields, f'DIMENSION marker missing {axis}=: {line}')
+        require_close(float(fields[axis]), expected, f'DIMENSION {axis}')
+    require(int(fields.get('respawn_to_position_ms', '-1')) >= 0,
+            f'DIMENSION marker missing non-negative respawn_to_position_ms: {line}')
+    require('t_ms' in fields, f'DIMENSION marker missing t_ms: {line}')
+    teleported = client.wait_for_text(TELEPORTED, 5)
+    teleported_fields = marker_fields(teleported)
+    require(teleported_fields.get('dimension') == dimension,
+            f'TELEPORTED marker has wrong dimension: {teleported}')
+    require(teleported_fields.get('cause') == 'dimension_change',
+            f'TELEPORTED marker has unexpected cause: {teleported}')
+    for axis, expected in zip(('x', 'y', 'z'), coordinates):
+        require(axis in teleported_fields, f'TELEPORTED marker missing {axis}=: {teleported}')
+        require_close(float(teleported_fields[axis]), expected, f'TELEPORTED {axis}')
+    return line, teleported
+
+
 def start_initial_server(args, server_dir, port, log_name='server-a.log'):
     server = Server(args.java, args.server_jar, server_dir, port, log_name, args.vanilla_jar)
     server.write_config()
@@ -752,6 +800,108 @@ def run_cancel_mode(args, work_root, evidence_root):
     return result
 
 
+def run_dimension_mode(args, work_root, evidence_root):
+    mode = 'dimension'
+    mode_dir = evidence_root / mode
+    mode_dir.mkdir(parents=True, exist_ok=True)
+    server_dir = work_root / mode
+    port = free_port()
+    server, ready_a = start_initial_server(args, server_dir, port)
+    clients = []
+    result = {'mode': mode, 'port': port, 'server_a_ready_ms': round(ready_a)}
+    try:
+        spawn_a = (0.5, -60.0, 0.5)
+        target_a = (0, -60, 0)
+        command_a = build_dimension_client_command(args, '127.0.0.1', port, spawn_a, target_a)
+        client_a = args.gameplay.ClientProcess(command_a, client_cwd(args, work_root, mode),
+                                               mode_dir / 'client-a.log', args.player_name)
+        clients.append(client_a)
+        ready_a_line = wait_client_marker(client_a, READY, 120)
+        placed_a_line = wait_client_marker(client_a, PLACED, 120)
+        ready_a_fields = marker_fields(ready_a_line)
+        placed_a_fields = marker_fields(placed_a_line)
+        require(ready_a_fields.get('dimension') == 'minecraft:overworld',
+                f'initial READY missing overworld dimension: {ready_a_line}')
+        require(placed_a_fields.get('dimension') == 'minecraft:overworld',
+                f'initial PLACED missing overworld dimension: {placed_a_line}')
+        result['initial_ready'] = ready_a_line
+        result['initial_placed'] = placed_a_line
+
+        server.command(f'execute in minecraft:the_nether run tp {args.player_name} 1.5 64.0 1.5')
+        nether_dimension = wait_dimension_marker(client_a, 'minecraft:the_nether',
+                                                 'minecraft:overworld', (1.5, 64.0, 1.5))
+        result['nether_dimension'] = nether_dimension[0]
+        result['nether_teleported'] = nether_dimension[1]
+
+        server.command(f'execute in minecraft:the_end run tp {args.player_name} 2.5 64.0 2.5')
+        end_dimension = wait_dimension_marker(client_a, 'minecraft:the_end',
+                                              'minecraft:the_nether', (2.5, 64.0, 2.5))
+        result['end_dimension'] = end_dimension[0]
+        result['end_teleported'] = end_dimension[1]
+        require(len(client_marker_lines(client_a, DIMENSION)) == 2,
+                'expected exactly 2 DIMENSION markers: ' + str(client_marker_lines(client_a, DIMENSION)))
+        require(len(client_marker_lines(client_a, TELEPORTED)) == 2,
+                'expected exactly 2 TELEPORTED markers: ' + str(client_marker_lines(client_a, TELEPORTED)))
+        client_a.assert_no_token(ERROR, 'dimension client A')
+
+        server.command('save-all flush')
+        time.sleep(0.5)
+        client_a.send_line('')
+        wait_client_marker(client_a, DISCONNECTED, 15)
+        require(client_a.wait_exit(20) == 0, 'dimension client A exited non-zero after disconnect')
+        server.command('save-all flush')
+        time.sleep(0.5)
+
+        server.command('execute in minecraft:the_end run forceload add 2 2')
+        time.sleep(0.5)
+        server.command('execute in minecraft:the_end run setblock 2 63 2 minecraft:stone')
+        time.sleep(0.3)
+        spawn_b = (2.5, 64.0, 2.5)
+        target_b = (2, 64, 2)
+        command_b = build_dimension_client_command(args, '127.0.0.1', port, spawn_b, target_b)
+        client_b = args.gameplay.ClientProcess(command_b, client_cwd(args, work_root, mode),
+                                               mode_dir / 'client-b-end.log', args.player_name)
+        clients.append(client_b)
+        ready_b_line = wait_client_marker(client_b, READY, 120)
+        placed_b_line = wait_client_marker(client_b, PLACED, 120)
+        ready_b_fields = marker_fields(ready_b_line)
+        placed_b_fields = marker_fields(placed_b_line)
+        require(ready_b_fields.get('dimension') == 'minecraft:the_end',
+                f'new login in the end has wrong READY dimension: {ready_b_line}')
+        require(placed_b_fields.get('dimension') == 'minecraft:the_end',
+                f'new login in the end has wrong PLACED dimension: {placed_b_line}')
+        for axis, expected in zip(('x', 'y', 'z'), spawn_b):
+            require_close(float(ready_b_fields.get(axis, 'nan')), expected, f'client B READY spawn {axis}')
+        result['client_b_ready'] = ready_b_line
+        result['client_b_placed'] = placed_b_line
+
+        token = 'T60_END_GOLD_OK_' + str(int(time.time() * 1000))
+        server.command(f'execute in minecraft:the_end if block 2 64 2 minecraft:gold_block run say {token}')
+        require(wait_log_token(server.log_path, token, 10), 'client B did not place gold block in the_end')
+        client_b.assert_no_token(ERROR, 'dimension client B')
+        client_b.send_line('')
+        wait_client_marker(client_b, DISCONNECTED, 15)
+        require(client_b.wait_exit(20) == 0, 'dimension client B exited non-zero after disconnect')
+        result['result'] = 'PASS'
+    except Exception as exception:
+        result['result'] = 'FAIL'
+        result['error'] = str(exception)
+        raise
+    finally:
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        try:
+            server.stop()
+        except Exception:
+            pass
+        (mode_dir / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+        copy_server_logs(server_dir, mode_dir, ('server-a.log',))
+    return result
+
+
 def run_timeout_mode(args, work_root, evidence_root):
     mode = 'timeout'
     mode_dir = evidence_root / mode
@@ -1018,7 +1168,7 @@ def parse_args():
                         help='optional cache/mojang_26.3.jar seed to avoid a paperclip download')
     parser.add_argument('--player-name', default='AutoReconP1')
     parser.add_argument('--mode', choices=('same-port', 'target-file', 'target-file-stale', 'forwarder',
-                                         'multi-cycle', 'cancel', 'timeout', 'post-join-abort', 'all'),
+                                         'multi-cycle', 'cancel', 'timeout', 'post-join-abort', 'dimension', 'all'),
                         default='same-port')
     parser.add_argument('--evidence-dir', type=lambda value: Path(value).expanduser().resolve(), default=None)
     parser.add_argument('--reconnect-timeout', type=int, default=120)
@@ -1047,7 +1197,7 @@ def main():
     evidence_root = args.evidence_dir or (Path.cwd() / 'logs' / ('m3-auto-reconnect-evidence-' + stamp))
     if args.mode == 'all':
         modes = ['same-port', 'target-file', 'target-file-stale', 'forwarder', 'multi-cycle', 'cancel',
-                 'timeout', 'post-join-abort']
+                 'timeout', 'post-join-abort', 'dimension']
     else:
         modes = [args.mode]
     evidence_root.mkdir(parents=True, exist_ok=True)
@@ -1075,6 +1225,8 @@ def main():
                     summary = run_timeout_mode(args, work_root, evidence_root)
                 elif mode == 'post-join-abort':
                     summary = run_post_join_abort_mode(args, work_root, evidence_root)
+                elif mode == 'dimension':
+                    summary = run_dimension_mode(args, work_root, evidence_root)
                 else:
                     raise RuntimeError('unknown mode ' + mode)
                 summaries.append(summary)
