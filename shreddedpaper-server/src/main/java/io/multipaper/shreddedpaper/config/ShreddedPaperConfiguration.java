@@ -119,6 +119,12 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public long standbyWaitTimeoutMillis = 0;
         @Comment("Interval in milliseconds between periodic LOOM_STANDBY_WAITING log lines (1000-3600000).")
         public long standbyWaitLogIntervalMillis = 30000;
+        @Comment("Require signed protocol_version=2 standby activation tokens. Unsigned v1 tokens are rejected when true (prototype default false).")
+        public boolean standbyRequireSignature = false;
+        @Comment("Trusted Ed25519 public keys for signed activation tokens, as key_id=<base64 raw 32-byte public key> entries.")
+        public Set<String> standbyTrustKeys = Set.of();
+        @Comment("Optional expected coordinator_node_id for signed activation tokens; empty accepts any signed value.")
+        public String standbyCoordinatorId = "";
         @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The built-in SavedData allowlist is 5 global files plus 12 per-dimension files, so 3 dimensions (overworld/nether/end) use 41 keys; the default 64 covers that set. The queue coalesces repeated saves of the same file to the latest exact bytes; new asynchronous keys beyond this bound are rejected/fail-closed. Flush publications are prioritised and wait for drain outside this bound.")
         public int worldDataMaxPendingPublishes = 64;
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
