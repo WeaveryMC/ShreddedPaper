@@ -41,6 +41,7 @@ public final class LoomGameplayAdmission {
         if (!config.enabled) {
             LoomPlayerSession.start(config);
             LoomPlayerDataReplication.start(config);
+            LoomStandbyGate.markReady();
             return;
         }
         RegionId[] current = new RegionId[1];
@@ -67,6 +68,7 @@ public final class LoomGameplayAdmission {
             }, ready -> LOGGER.info("{}", ready.logRecord()));
             LOGGER.info("LOOM_GAMEPLAY_ADMISSION_DONE targets={} duration_ms={}", targets.size(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - admissionStarted));
+            LoomStandbyGate.markReady();
         } catch (RuntimeException failure) {
             server.abnormalExit = true;
             if (current[0] == null) {

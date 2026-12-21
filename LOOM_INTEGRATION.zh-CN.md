@@ -216,7 +216,8 @@ loom:
 
 - 等待期间不做 authority/WorldStore RPC、不 tick、不做准入；调用点 `validateAndCreateAccess` 产生的 `session.lock` 是原型对零世界目录写入的唯一豁免，standby 停止时释放。
 - 激活通过本地 token 文件（原子写，如 tmp+rename；放在世界目录之外），`key=value` 行：`protocol_version=1`、`node_id`、`owner_node_id`（均等于 `loom.node-id`）、`unit`、`placement_generation`（>=1）、`expected_lease_epoch`（>=0）、`activation_nonce`（32–64 位小写 hex）、`issued_at_ms`、`ttl_ms`（1..3600000）。
-- 门校验并原子消费 token（`.consumed-<nonce>`），输出 `LOOM_STANDBY_ACTIVATION_ACCEPTED`/`LOOM_STANDBY_ACTIVATED`，随后走正常恢复/启动路径；非法/过期/节点或 owner 不匹配输出 `LOOM_STANDBY_ACTIVATION_REJECTED reason=...` 并把 token 移走（`.rejected-<millis>`），不激活。token 只负责开门：placement/epoch 授权仍由既有 acquire/ForceHandoff/恢复路径强制，非 owner fail-closed。
+- 门先原子认领 token（`.claim-<uuid>`）再校验并消费（`.consumed-<nonce>`）；已消费 nonce 追加写入 `<token-file>.used`（FileChannel.force(true) + 父目录 fsync 尽力而为）；已存在的 `.used` 文件读取失败时激活 fail-closed（不当作空集合），standby 重启后在 TTL 内重放同一 token 会被拒绝（`reason=replayed_nonce`）。通过后输出 `LOOM_STANDBY_ACTIVATION_ACCEPTED`/`LOOM_STANDBY_ACTIVATED`，随后走正常恢复/启动路径；非法/过期/节点或 owner/unit 不匹配/重放输出 `LOOM_STANDBY_ACTIVATION_REJECTED reason=...` 并把 token 移走（`.rejected-<millis>`），不激活。token 只负责开门：placement/epoch 授权仍由既有 acquire/ForceHandoff/恢复路径强制，非 owner fail-closed。
+- `loom.standby-unit`（默认 `main-region`）须匹配 token 的 `unit`；`loom.standby-wait-timeout-millis`（默认 0=等待至激活/进程停止；最大 86400000）超时输出 `LOOM_STANDBY_TIMEOUT` 并失败；`loom.standby-wait-log-interval-millis`（默认 30000）周期输出 `LOOM_STANDBY_WAITING`。`loom.standby-activation-file` 必须在真实世界目录（`LevelStorageAccess.getLevelPath(ROOT)`，解析 symlink）之外（启动时校验）。激活后若在 `LoomGameplayAdmission` 完成前退出，JVM shutdown hook 输出 `LOOM_STANDBY_ACTIVATION_FAILED stage=post_main exit_before_ready=true`。
 - 激活后任一步恢复失败输出 `LOOM_STANDBY_ACTIVATION_FAILED stage=main_restore` 并抛出（非零退出），不回退本地 tick/写。该门尚非认证 agent 协议，原型由验收 harness/操作员写 token；负向用例（激活前零 authority/零写入、stale/重复/双 standby、分区、回滚、final9 顺序、strict SavedData/E1）见 `logs/m3-fast-failover-design.md`。
 
 ## 限制
