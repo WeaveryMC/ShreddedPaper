@@ -203,6 +203,22 @@ loom:
 - **发布：** 打过补丁的 `SavedDataStorage` 序列化确切字节、原子写盘，只有本地写入成功后才调用 publisher。相邻保存周期按 storage 串行：写任务只在前一个 `pendingWriteFuture` 完成后创建，旧快照不会覆盖更新的本地文件或被晚提交。启用 SavedData 复制时，写失败、发布失败或队列拒绝会重新标脏；异步发布 future 会被跟踪，异步发布失败会重新标脏并记录 `LOOM_WORLD_DATA_SAVED_ASYNC_FAILED`，下一次保存周期（含 `saveAndJoin()`）会先重新应用 worker 线程记录的失败再收集脏数据；`saveAndJoin()` 还会等待先前已调度但尚未完成的写周期、等待其进行中的异步发布、用 `flush=true` 重新发布脏数据，并在此前有异步失败时报告失败。`flush=true`（`saveAndJoin`、`/save-all flush`、停服）真正等待 Loom 发布（不只是本地写+入队）并传播失败，使 save-all 报告失败；`flush=false`（自动保存）使用有界合并队列。`world-data-saveddata-enabled=true` 时，被打补丁的 `SavedDataStorage` 写出的**所有** SavedData——包括非 allowlist 的本地文件（如 `maps/*`、`command_storage` 与插件 PDC）——都走同一 temp 文件 + fsync + 严格原子 rename 路径，本地写失败会把该数据重新标脏并让本次保存（含 `saveAndJoin()` / `/save-all flush`）报告失败，而不再只记日志；发布仍只限于 allowlist id，非 allowlist 文件不访问网络。SavedData 禁用时保留原先 Loom 前写入路径、吞 IOException、返回值与异常语义（含 WorldData 关闭时的 legacy `saveDataTag` 返回语义）。`UNCONFIRMED`/pending 按 `(world,name)` 独立记录，一个文件的 pending 不阻塞其他文件。
 - **首次启用 / baseline：** 本切片没有自动 baseline 模式。在已有世界上启用 SavedData 时，若本地 allowlist 文件没有匹配的 marker/远端记录，恢复将 fail-closed；请使用全新世界（文件首次写入即发布）、预先写入 Loom WorldData 记录，或完整备份后移走 allowlist 文件再首次启动。不要用 `world-data-restore-fallback-enabled` 绕过（该开关只对 `level.dat` 生效）。
 
+## standby 激活门原型（t21 Option A）
+
+`loom.standby-enabled: true`（默认 false）启动一个预热的 standby JVM，并在早期 `Main` 恢复钩子（`LoomWorldData.restoreBeforeWorldLoad`）开头暂停——位于 `level.dat`/SavedData 恢复、level 数据/`WorldStem` 读取、`MinecraftServer` 构造、level 加载、WorldStore 恢复、authority RPC、tick/游戏准入之前；等待时输出 `LOOM_STANDBY_WAITING`。仅原型；勿在已有/公共服务器启用。
+
+```yaml
+loom:
+  standby-enabled: false
+  standby-activation-file: loom-standby.activation
+  standby-poll-millis: 200        # 50..5000
+```
+
+- 等待期间不做 authority/WorldStore RPC、不 tick、不做准入；调用点 `validateAndCreateAccess` 产生的 `session.lock` 是原型对零世界目录写入的唯一豁免，standby 停止时释放。
+- 激活通过本地 token 文件（原子写，如 tmp+rename；放在世界目录之外），`key=value` 行：`protocol_version=1`、`node_id`、`owner_node_id`（均等于 `loom.node-id`）、`unit`、`placement_generation`（>=1）、`expected_lease_epoch`（>=0）、`activation_nonce`（32–64 位小写 hex）、`issued_at_ms`、`ttl_ms`（1..3600000）。
+- 门校验并原子消费 token（`.consumed-<nonce>`），输出 `LOOM_STANDBY_ACTIVATION_ACCEPTED`/`LOOM_STANDBY_ACTIVATED`，随后走正常恢复/启动路径；非法/过期/节点或 owner 不匹配输出 `LOOM_STANDBY_ACTIVATION_REJECTED reason=...` 并把 token 移走（`.rejected-<millis>`），不激活。token 只负责开门：placement/epoch 授权仍由既有 acquire/ForceHandoff/恢复路径强制，非 owner fail-closed。
+- 激活后任一步恢复失败输出 `LOOM_STANDBY_ACTIVATION_FAILED stage=main_restore` 并抛出（非零退出），不回退本地 tick/写。该门尚非认证 agent 协议，原型由验收 harness/操作员写 token；负向用例（激活前零 authority/零写入、stale/重复/双 standby、分区、回滚、final9 顺序、strict SavedData/E1）见 `logs/m3-fast-failover-design.md`。
+
 ## 限制
 
 这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、批量 SavedData 或插件状态；可选的 WorldData 切片覆盖全局 `level.dat`，以及显式开启后的固定 SavedData allowlist（每文件独立，不是跨文件原子）。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
