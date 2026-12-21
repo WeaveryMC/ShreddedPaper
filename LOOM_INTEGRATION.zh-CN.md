@@ -220,6 +220,14 @@ loom:
 - `loom.standby-unit`（默认 `main-region`）须匹配 token 的 `unit`；`loom.standby-wait-timeout-millis`（默认 0=等待至激活/进程停止；最大 86400000）超时输出 `LOOM_STANDBY_TIMEOUT` 并失败；`loom.standby-wait-log-interval-millis`（默认 30000）周期输出 `LOOM_STANDBY_WAITING`。`loom.standby-activation-file` 必须在真实世界目录（`LevelStorageAccess.getLevelPath(ROOT)`，解析 symlink）之外（启动时校验）。激活后若在 `LoomGameplayAdmission` 完成前退出，JVM shutdown hook 输出 `LOOM_STANDBY_ACTIVATION_FAILED stage=post_main exit_before_ready=true`。
 - 激活后任一步恢复失败输出 `LOOM_STANDBY_ACTIVATION_FAILED stage=main_restore` 并抛出（非零退出），不回退本地 tick/写。该门尚非认证 agent 协议，原型由验收 harness/操作员写 token；负向用例（激活前零 authority/零写入、stale/重复/双 standby、分区、回滚、final9 顺序、strict SavedData/E1）见 `logs/m3-fast-failover-design.md`。
 
+
+### 签名的 standby 激活 token（Phase 2b，可选）
+
+- `loom.standby-require-signature: true` 时拒绝无签名 `protocol_version=1` token（`reason=signature_required`）。
+- `loom.standby-trust-keys` 配置 `key_id=<base64 原始 32 字节 Ed25519 公钥>`；签名 `protocol_version=2` token 携带 `coordinator_node_id`、`placement_revision`、`authority_epoch`、`key_id`、`signature`（hex Ed25519，签名内容为 `loom-standby-activation-v2` + 固定字段顺序）。门对缺失/不可信 token 报 `signature_key_unknown`、`signature_invalid`、`coordinator_node_id`、`coordinator_mismatch`（配置 `loom.standby-coordinator-id` 时）、`placement_revision`、`authority_epoch`。
+- 签名 v2 token 会持久化 `<token>.state`（`generation`/`epoch`/`placement_revision`/`coordinator_node_id`/`nonce`），拒绝 `stale_generation`（`placement_generation <= last`）与 `stale_epoch`（`authority_epoch < last`）；state 不可读/损坏 fail-closed 启动失败。无签名 v1 token 保持原型语义（TTL、used nonce、claim/consume），不做 state 单调性检查。
+- `expected_lease_epoch` 仍为 advisory（supervisor 写 0）；激活后 authority 的 Acquire/ForceHandoff/WorldStore/WorldData 仍强制 placement/lease/epoch。签名绑定 coordinator 授权的 placement_revision/generation；coordinator/authority 只读校验 RPC 属于后续 Phase 2b 步骤。
+
 ## 限制
 
 这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、批量 SavedData 或插件状态；可选的 WorldData 切片覆盖全局 `level.dat`，以及显式开启后的固定 SavedData allowlist（每文件独立，不是跨文件原子）。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
