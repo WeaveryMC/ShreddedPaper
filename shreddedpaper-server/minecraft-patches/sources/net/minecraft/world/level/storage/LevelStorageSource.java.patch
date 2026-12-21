@@ -1,0 +1,52 @@
+--- a/net/minecraft/world/level/storage/LevelStorageSource.java
++++ b/net/minecraft/world/level/storage/LevelStorageSource.java
+@@ -604,25 +_,25 @@
+             return useFallback ? this.levelDirectory.oldDataFile() : this.levelDirectory.dataFile();
+         }
+ 
+-        public void saveDataTag(final WorldData levelData) {
+-            this.saveDataTag(levelData, null);
+-        }
+-
+-        public void saveDataTag(final WorldData levelData, final @Nullable UUID singleplayerUUID) {
++        public boolean saveDataTag(final WorldData levelData) {
++            return this.saveDataTag(levelData, null);
++        }
++
++        public boolean saveDataTag(final WorldData levelData, final @Nullable UUID singleplayerUUID) {
+             CompoundTag dataTag = levelData.createTag(singleplayerUUID);
+             CompoundTag root = new CompoundTag();
+             root.put("Data", dataTag);
+-            this.saveLevelData(root);
+-        }
+-
+-        public void saveLevelData(final Dynamic<?> tag) {
++            return this.saveLevelData(root);
++        }
++
++        public boolean saveLevelData(final Dynamic<?> tag) {
+             Tag genericTag = tag.convert(NbtOps.INSTANCE).getValue();
+             CompoundTag root = new CompoundTag();
+             root.put("Data", genericTag);
+-            this.saveLevelData(root);
+-        }
+-
+-        private void saveLevelData(final CompoundTag root) {
++            return this.saveLevelData(root);
++        }
++
++        private boolean saveLevelData(final CompoundTag root) { // ShreddedPaper - report save success
+             Path worldDir = this.levelDirectory.path();
+ 
+             try {
+@@ -631,8 +_,10 @@
+                 Path oldDataFile = this.levelDirectory.oldDataFile();
+                 Path currentFile = this.levelDirectory.dataFile();
+                 Util.safeReplaceFile(currentFile, dataFile, oldDataFile);
++                return true; // ShreddedPaper
+             } catch (Exception e) {
+                 LevelStorageSource.LOGGER.error("Failed to save level {}", worldDir, e);
++                return false; // ShreddedPaper
+             }
+         }
+ 

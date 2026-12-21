@@ -313,10 +313,12 @@
          profiler.popPush("blockEvents");
          if (runs) {
 -            this.runBlockEvents();
-+            // this.runBlockEvents(); // ShreddedPaper - moved into each region
-         }
- 
+-        }
+-
 -        this.handlingTick = false;
++            // this.runBlockEvents(); // ShreddedPaper - moved into each region
++        }
++
 +        this.handlingTickThreadLocal.set(false); // ShreddedPaper
          profiler.pop();
          boolean isActive = !paperConfig().unsupportedSettings.disableWorldTickingWhenEmpty || this.chunkSource.hasActiveTickets(); // CraftBukkit - this prevents entity cleanup, other issues on servers with no players // Paper - restore this
@@ -467,6 +469,55 @@
              ProfilerFiller profiler = Profiler.get();
              profiler.push(entity.typeHolder()::getRegisteredName);
              profiler.incrementCounter("tickPassenger");
+@@ -1553,20 +_,21 @@
+     }
+     // Paper end - Incremental chunk and player saving
+ 
+-    public void save(final @Nullable ProgressListener progressListener, final boolean flush, final boolean noSave) {
++    public boolean save(final @Nullable ProgressListener progressListener, final boolean flush, final boolean noSave) {
+         // Paper start - add close param
+-        this.save(progressListener, flush, noSave, false);
+-    }
+-    public void save(final @Nullable ProgressListener progressListener, final boolean flush, final boolean noSave, final boolean close) {
++        return this.save(progressListener, flush, noSave, false);
++    }
++    public boolean save(final @Nullable ProgressListener progressListener, final boolean flush, final boolean noSave, final boolean close) {
+         // Paper end - add close param
+         ServerChunkCache chunkSource = this.getChunkSource();
++        boolean savedDataOk = true;
+         if (!noSave) {
+             new org.bukkit.event.world.WorldSaveEvent(this.getWorld()).callEvent(); // CraftBukkit
+             if (progressListener != null) {
+                 progressListener.progressStartNoAbort(Component.translatable("menu.savingLevel"));
+             }
+ 
+-            this.saveLevelData(flush);
++            savedDataOk = this.saveLevelData(flush); // ShreddedPaper - propagate SavedData flush publication result
+             if (progressListener != null) {
+                 progressListener.progressStage(Component.translatable("menu.savingChunks"));
+             }
+@@ -1583,15 +_,17 @@
+             }
+         }
+         // Paper end - add close param
+-    }
+-
+-    private void saveLevelData(final boolean sync) {
++        return savedDataOk; // ShreddedPaper
++    }
++
++    private boolean saveLevelData(final boolean sync) { // ShreddedPaper - return SavedData flush publication success
+         SavedDataStorage savedDataStorage = this.getChunkSource().getDataStorage();
+         savedDataStorage.computeIfAbsent(io.papermc.paper.world.saveddata.PaperWorldPDC.TYPE).setFrom(this.persistentDataContainer); // Paper
+         if (sync) {
+-            savedDataStorage.saveAndJoin();
++            return savedDataStorage.saveAndJoin();
+         } else {
+             savedDataStorage.scheduleSave();
++            return true;
+         }
+     }
+ 
 @@ -1723,8 +_,8 @@
          } else {
              if (entity instanceof net.minecraft.world.entity.item.ItemEntity item && item.getItem().isEmpty()) return false; // Paper - Prevent empty items from being added
@@ -558,17 +609,20 @@
      @Override
      public void blockEvent(final BlockPos pos, final Block block, final int b0, final int b1) {
 -        this.blockEvents.add(new BlockEventData(pos, block, b0, b1));
-+        this.chunkSource.tickingRegions.addBlockEvent(new BlockEventData(pos, block, b0, b1)); // ShreddedPaper
-     }
- 
+-    }
+-
 -    private void runBlockEvents() {
 -        this.blockEventsToReschedule.clear();
+-
+-        while (!this.blockEvents.isEmpty()) {
+-            BlockEventData eventData = this.blockEvents.removeFirst();
++        this.chunkSource.tickingRegions.addBlockEvent(new BlockEventData(pos, block, b0, b1)); // ShreddedPaper
++    }
++
 +    public void runBlockEvents(final LevelChunkRegion region) { // ShreddedPaper
 +        List<BlockEventData> blockEventsToReschedule = blockEventsToRescheduleThreadLocal.get(); // ShreddedPaper
 +        blockEventsToReschedule.clear(); // ShreddedPaper
- 
--        while (!this.blockEvents.isEmpty()) {
--            BlockEventData eventData = this.blockEvents.removeFirst();
++
 +        while (region.hasBlockEvents()) { // ShreddedPaper
 +            BlockEventData eventData = region.removeFirstBlockEvent(); // ShreddedPaper
              if (this.shouldTickBlocksAt(eventData.pos())) {
@@ -579,11 +633,14 @@
                  }
              } else {
 -                this.blockEventsToReschedule.add(eventData);
-+                blockEventsToReschedule.add(eventData); // ShreddedPaper
-             }
-         }
- 
+-            }
+-        }
+-
 -        this.blockEvents.addAll(this.blockEventsToReschedule);
++                blockEventsToReschedule.add(eventData); // ShreddedPaper
++            }
++        }
++
 +        region.addAllBlockEvents(blockEventsToReschedule); // ShreddedPaper
      }
  

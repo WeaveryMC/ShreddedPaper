@@ -71,8 +71,36 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public String worldDataWorld = "minecraft:overworld";
         @Comment("Allow startup to keep a valid preserved local level.dat when the sidecar/authority is unavailable or has no level.dat yet. Default false (fail-closed). Version conflicts, invalid markers, corrupt local data and remote/auth rejection always fail closed regardless of this flag.")
         public boolean worldDataRestoreFallbackEnabled = false;
-        @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The queue coalesces repeated saves of the same file to the latest exact bytes; new keys beyond this bound are rejected/fail-closed. Default 16.")
-        public int worldDataMaxPendingPublishes = 16;
+        @Comment("""
+                Also replicate the fixed SavedData allowlist through Loom WorldData. Built-in global
+                files (world/data): world_clocks, scoreboard, custom_boss_events, random_sequences,
+                stopwatches. Built-in per-dimension files (dimensions/<ns>/<path>/data): game_rules,
+                weather, world_clocks, world_border, ender_dragon_fight, raids, wandering_trader,
+                scheduled_events, chunk_tickets, world_gen_settings, paper:level_overrides,
+                paper:metadata. 5 global + 12 per dimension = 41 queue keys for three dimensions;
+                world-data-max-pending-publishes defaults to 64 to cover that set. Default false.
+                Requires world-data-enabled=true; when world-data-enabled is false this flag has no
+                effect. SavedData restore never uses marker-ABSENT or offline fallback and refuses
+                startup on conflicts, bad data or an unreachable sidecar. The overworld dimension's
+                SavedData (notably world_gen_settings) is restored during the early Main startup
+                restore because it is read while loading level data. Each file is an independent
+                (world,name) entry: cross-file saves are not atomic. When enabled, every SavedData
+                file written by SavedDataStorage - including non-allowlisted local-only files such
+                as maps/*, command_storage and plugin PDC - uses the atomic temp-file+fsync+rename
+                write and propagates a local write failure (re-marks dirty and makes the save return
+                false); only allowlisted ids are published, and non-allowlisted files stay local.
+                """)
+        public boolean worldDataSaveddataEnabled = false;
+        @Comment("""
+                Optional extension of the built-in SavedData allowlist. Each entry is
+                'global:<namespace>:<path>' or 'dimension:<namespace>:<path>' and must be a fixed
+                SavedData identifier (for example 'dimension:minecraft:raids'). Entries are added to
+                the built-in global or per-dimension allowlist; dynamic names such as maps/* are not
+                enabled automatically. Default empty.
+                """)
+        public Set<String> worldDataSaveddataExtraAllowlist = Set.of();
+        @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The built-in SavedData allowlist is 5 global files plus 12 per-dimension files, so 3 dimensions (overworld/nether/end) use 41 keys; the default 64 covers that set. The queue coalesces repeated saves of the same file to the latest exact bytes; new asynchronous keys beyond this bound are rejected/fail-closed. Flush publications are prioritised and wait for drain outside this bound.")
+        public int worldDataMaxPendingPublishes = 64;
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
         public int worldDataMaxPendingBytes = 64 * 1024 * 1024;
         @Comment("""

@@ -58,6 +58,26 @@
      }
  
      @Override
+@@ -536,7 +_,11 @@
+             throw new IllegalStateException("Missing Overworld dimension data");
+         }
+ 
++        // ShreddedPaper start - restore and publish allowlisted global SavedData through Loom WorldData
++        io.multipaper.shreddedpaper.loom.LoomWorldData.restoreGlobalSavedData(storageSource.getLevelPath(LevelResource.ROOT), io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom); // ShreddedPaper
+         this.savedDataStorage = new SavedDataStorage(storageSource.getLevelPath(LevelResource.ROOT).resolve(LevelResource.DATA.id()), fixerUpper, this.registries.compositeAccess()); // Paper - save in level storage
++        io.multipaper.shreddedpaper.loom.LoomWorldData.attachGlobalSavedData(this.savedDataStorage, storageSource.getLevelPath(LevelResource.ROOT), io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom); // ShreddedPaper
++        // ShreddedPaper end
+         this.worldData = worldStem.worldDataAndGenSettings().data();
+         this.worldGenSettings = worldStem.worldDataAndGenSettings().genSettings();
+         // this.savedDataStorage.set(WorldGenSettings.TYPE, this.worldGenSettings); // Paper - save in level storage
+@@ -667,6 +_,7 @@
+         final WorldOptions worldOptions = worldDataAndGenSettings.genSettings().options();
+         final ResourceKey<Level> dimensionKey = loading.info().dimensionKey();
+         final SavedDataStorage savedDataStorage = new SavedDataStorage(this.storageSource.getDimensionPath(dimensionKey).resolve(LevelResource.DATA.id()), this.getFixerUpper(), this.registryAccess());
++        io.multipaper.shreddedpaper.loom.LoomWorldData.attachDimensionSavedData(savedDataStorage, dimensionKey.identifier().toString(), this.storageSource.getLevelPath(LevelResource.ROOT), io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom); // ShreddedPaper
+         savedDataStorage.set(WorldGenSettings.TYPE, new WorldGenSettings(worldDataAndGenSettings.genSettings().options(), worldDataAndGenSettings.genSettings().dimensions()));
+         long seed = worldOptions.seed();
+         long biomeZoomSeed = BiomeManager.obfuscateSeed(seed);
 @@ -882,6 +_,8 @@
  
      // CraftBukkit start
@@ -67,6 +87,76 @@
          this.forceTicks = true;
          // CraftBukkit end
          ChunkLoadCounter chunkLoadCounter = new ChunkLoadCounter();
+@@ -934,34 +_,62 @@
+     }
+     public boolean saveAllChunks(final boolean silent, final boolean flush, final boolean force, final boolean close) {
+         // Paper end - add close param
+-        this.saveGlobalData(flush); // Paper - move to saveGlobalData()
++        boolean globalSaved = this.saveGlobalData(flush, false); // ShreddedPaper - level.dat is published after all levels; propagate SavedData publication failure
+         boolean result = false;
++        boolean levelsSaved = true;
+ 
+         for (ServerLevel level : this.getAllLevels()) {
+             if (!silent) {
+                 LOGGER.info("Saving chunks for level '{}'/{}", level, level.dimension().identifier());
+             }
+ 
+-            level.save(null, flush, SharedConstants.DEBUG_DONT_SAVE_WORLD || level.noSave && !force, close); // Paper - add close param
++            levelsSaved &= level.save(null, flush, SharedConstants.DEBUG_DONT_SAVE_WORLD || level.noSave && !force, close); // Paper - add close param // ShreddedPaper - propagate SavedData flush publication result
+             result = true;
+         }
+ 
+         // Paper start - split out global level data
+-        return result;
++        return result && globalSaved && levelsSaved; // ShreddedPaper
+     }
+ 
+     public void saveGlobalData(final boolean flush) {
++        this.saveGlobalData(flush, true); // ShreddedPaper - autosave/external path also publishes level.dat
++    }
++
++    // ShreddedPaper start - return save success and optionally publish level.dat
++    private boolean saveGlobalData(final boolean flush, final boolean publishLevelData) {
+         this.scoreboard.storeToSaveDataIfDirty(this.getDataStorage().computeIfAbsent(ScoreboardSaveData.TYPE));
+         // Paper end - split out global level data
++        final io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.Loom loomConfig = io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get() == null ? null : io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom;
++        final boolean worldDataEnabled = loomConfig != null && loomConfig.worldDataEnabled;
+         GameProfile singleplayerProfile = this.getSingleplayerProfile();
+-        this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
++        boolean levelDataSaved = true;
++        if (worldDataEnabled) {
++            try {
++                levelDataSaved = this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
++            } catch (RuntimeException failure) {
++                LOGGER.error("Failed to save level data", failure);
++                levelDataSaved = false;
++            }
++        } else {
++            // ShreddedPaper - preserve legacy return/exception behavior when WorldData is disabled
++            this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
++        }
++        boolean savedDataOk = true;
+         if (flush) {
+-            this.savedDataStorage.saveAndJoin();
++            final boolean savedDataResult = this.savedDataStorage.saveAndJoin();
++            if (worldDataEnabled) {
++                savedDataOk = savedDataResult;
++            }
+         } else {
+             this.savedDataStorage.scheduleSave();
+         }
+-        // Paper - split out global level data
+-    }
++        boolean saved = worldDataEnabled ? (levelDataSaved && savedDataOk) : true;
++        if (publishLevelData && worldDataEnabled) {
++            saved = io.multipaper.shreddedpaper.loom.LoomWorldData.afterGlobalSave(this, loomConfig, flush, saved);
++        }
++        return saved;
++    }
++    // ShreddedPaper end
+ 
+     public boolean saveEverything(final boolean silent, final boolean flush, final boolean force) {
+         try {
 @@ -1009,6 +_,7 @@
  
          LOGGER.info("Stopping server");

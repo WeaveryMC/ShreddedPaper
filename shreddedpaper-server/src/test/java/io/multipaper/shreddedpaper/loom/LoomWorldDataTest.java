@@ -1379,6 +1379,6 @@ final class LoomWorldDataTest {
 }
 
 @Suite
-@SelectClasses(LoomWorldDataTest.class)
+@SelectClasses({LoomWorldDataTest.class, LoomWorldDataSavedDataTest.class})
 final class LoomWorldDataTestSuite {
 }
