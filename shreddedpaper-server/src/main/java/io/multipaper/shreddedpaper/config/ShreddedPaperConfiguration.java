@@ -71,6 +71,10 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public String worldDataWorld = "minecraft:overworld";
         @Comment("Allow startup to keep a valid preserved local level.dat when the sidecar/authority is unavailable or has no level.dat yet. Default false (fail-closed). Version conflicts, invalid markers, corrupt local data and remote/auth rejection always fail closed regardless of this flag.")
         public boolean worldDataRestoreFallbackEnabled = false;
+        @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The queue coalesces repeated saves of the same file to the latest exact bytes; new keys beyond this bound are rejected/fail-closed. Default 16.")
+        public int worldDataMaxPendingPublishes = 16;
+        @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
+        public int worldDataMaxPendingBytes = 64 * 1024 * 1024;
         @Comment("""
                 Group online WorldStore chunk writes into per-Region CommitBatch requests (same
                 world/Region/epoch, one bbolt transaction/fsync per batch). Default false keeps

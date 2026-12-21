@@ -26,12 +26,19 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,7 +48,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 import java.io.Reader;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Loom WorldData integration for the single per-server {@code level.dat}.
@@ -61,11 +67,22 @@ public final class LoomWorldData {
     private static final Pattern NODE_ID = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final Object PUBLISH_LOCK = new Object();
+    private static final Object QUEUE_LOCK = new Object();
+    private static final Object LEASE_LOCK = new Object();
     private static final ExecutorService PUBLISHER = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "LoomWorldData-publisher");
         thread.setDaemon(true);
         return thread;
     });
+    private static final Map<String, PendingCapture> PENDING_CAPTURES = new LinkedHashMap<>();
+    private static final Map<String, LoomWorldDataLeaseKeeper> LEASE_KEEPERS = new HashMap<>();
+    private static boolean publishWorkerScheduled;
+    private static long pendingPublishBytes;
+    private static long coalescedPublishes;
+    private static long rejectedPublishes;
+    private static int maxQueuedPublishes;
+    private static volatile CountDownLatch publishDrainGate;
+    private static volatile boolean shuttingDown;
     private static PendingPublish pending;
 
     private LoomWorldData() {
@@ -115,8 +132,21 @@ public final class LoomWorldData {
      */
     public static boolean afterSaveAll(MinecraftServer server, ShreddedPaperConfiguration.Loom config,
                                        boolean flush) {
+        return afterSaveAll(server, config, flush, true);
+    }
+
+    /**
+     * @param savedChunks result of {@code super.saveAllChunks}; when false the normal save
+     *                    already failed and no new level metadata is published (fail closed).
+     */
+    public static boolean afterSaveAll(MinecraftServer server, ShreddedPaperConfiguration.Loom config,
+                                       boolean flush, boolean savedChunks) {
         if (config == null || !config.worldDataEnabled) {
             return true;
+        }
+        if (!savedChunks) {
+            logSaveAllSkipped(config.worldDataWorld, flush);
+            return false;
         }
         final Settings settings;
         try {
@@ -127,6 +157,31 @@ public final class LoomWorldData {
             return false;
         }
         final Path levelDataFile = server.getWorldPath(LevelResource.LEVEL_DATA_FILE);
+        return afterSaveAll(levelDataFile, settings, flush);
+    }
+
+    /** Package-visible path entry point used by DedicatedServer via the overload above and focused tests. */
+    static boolean afterSaveAll(Path levelDataFile, ShreddedPaperConfiguration.Loom config,
+                                boolean flush, boolean savedChunks) {
+        if (config == null || !config.worldDataEnabled) {
+            return true;
+        }
+        if (!savedChunks) {
+            logSaveAllSkipped(config.worldDataWorld, flush);
+            return false;
+        }
+        final Settings settings;
+        try {
+            settings = Settings.from(config);
+        } catch (RuntimeException failure) {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=config_invalid error={}",
+                    config.worldDataWorld, failure.toString());
+            return false;
+        }
+        return afterSaveAll(levelDataFile, settings, flush);
+    }
+
+    private static boolean afterSaveAll(Path levelDataFile, Settings settings, boolean flush) {
         final byte[] payload;
         try {
             payload = readLevelDataFile(levelDataFile);
@@ -136,24 +191,10 @@ public final class LoomWorldData {
             return false;
         }
         if (!flush) {
-            try {
-                PUBLISHER.execute(() -> publishLevelData(levelDataFile, payload, settings));
-                return true;
-            } catch (RejectedExecutionException failure) {
-                LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=publisher_rejected error={}",
-                        settings.world(), failure.toString());
-                return false;
-            }
+            return submitAsyncPublish(levelDataFile, payload, settings);
         }
         final long waitMillis = Math.max(1000L, settings.timeout().toMillis() * 8L);
-        final Future<Boolean> future;
-        try {
-            future = PUBLISHER.submit(() -> publishLevelData(levelDataFile, payload, settings));
-        } catch (RejectedExecutionException failure) {
-            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=publisher_rejected error={}",
-                    settings.world(), failure.toString());
-            return false;
-        }
+        final CompletableFuture<Boolean> future = submitFlushPublish(levelDataFile, payload, settings);
         try {
             return future.get(waitMillis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException failure) {
@@ -169,6 +210,178 @@ public final class LoomWorldData {
             LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=publisher_exception error={}",
                     settings.world(), failure.getCause() == null ? failure.toString() : failure.getCause().toString());
             return false;
+        }
+    }
+
+    private static void logSaveAllSkipped(String world, boolean flush) {
+        LOGGER.error("LOOM_WORLD_DATA_PUBLISH_SKIPPED world={} reason=save_all_failed flush={}", world, flush);
+    }
+
+    /** Queues a coalesced asynchronous publish; returns false if the bounded queue rejects it. */
+    static boolean submitAsyncPublish(Path levelDataFile, byte[] payload, Settings settings) {
+        return enqueueCapture(levelDataFile, payload, settings) != null;
+    }
+
+    /** Alias used by focused tests to retain the completion future for the latest capture. */
+    static CompletableFuture<Boolean> submitAsyncPublishForTests(Path levelDataFile, byte[] payload, Settings settings) {
+        final PendingCapture capture = enqueueCapture(levelDataFile, payload, settings);
+        return capture == null ? CompletableFuture.completedFuture(false) : capture.completion;
+    }
+
+    /** Queues a flush capture and returns a future completed with the publish of the latest bytes. */
+    static CompletableFuture<Boolean> submitFlushPublish(Path levelDataFile, byte[] payload, Settings settings) {
+        final PendingCapture capture = enqueueCapture(levelDataFile, payload, settings);
+        return capture == null ? CompletableFuture.completedFuture(false) : capture.completion;
+    }
+
+    private static PendingCapture enqueueCapture(Path levelDataFile, byte[] payload, Settings settings) {
+        if (payload == null || payload.length == 0 || payload.length > MAX_PAYLOAD_BYTES) {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=payload_size size={}",
+                    settings.world(), payload == null ? -1 : payload.length);
+            return null;
+        }
+        final String key = settings.sidecarAddress() + "\u0000" + settings.nodeId() + "\u0000"
+                + settings.world() + "\u0000" + levelDataFile.toAbsolutePath().normalize();
+        final byte[] captured = payload.clone();
+        final PendingCapture capture;
+        boolean scheduleWorker = false;
+        synchronized (QUEUE_LOCK) {
+            if (shuttingDown) {
+                LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={} reason=shutting_down",
+                        settings.world());
+                return null;
+            }
+            final PendingCapture previous = PENDING_CAPTURES.get(key);
+            final long nextBytes = pendingPublishBytes - (previous == null ? 0L : previous.payload.length)
+                    + captured.length;
+            if (previous == null && PENDING_CAPTURES.size() >= settings.maxPendingPublishes()) {
+                rejectedPublishes++;
+                LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={} reason=max_pending_publishes depth={} coalesced={} rejected={}",
+                        settings.world(), PENDING_CAPTURES.size(), coalescedPublishes, rejectedPublishes);
+                return null;
+            }
+            if (nextBytes > settings.maxPendingBytes()) {
+                rejectedPublishes++;
+                LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={} reason=max_pending_bytes pendingBytes={} nextBytes={} coalesced={} rejected={}",
+                        settings.world(), pendingPublishBytes, nextBytes, coalescedPublishes, rejectedPublishes);
+                return null;
+            }
+            final CompletableFuture<Boolean> completion = previous == null
+                    ? new CompletableFuture<>() : previous.completion;
+            if (previous != null) {
+                coalescedPublishes++;
+                LOGGER.info("LOOM_WORLD_DATA_PUBLISH_QUEUE_COALESCED world={} depth={} pendingBytes={} coalesced={}",
+                        settings.world(), PENDING_CAPTURES.size(), nextBytes, coalescedPublishes);
+            }
+            capture = new PendingCapture(key, levelDataFile, captured, settings, completion);
+            PENDING_CAPTURES.put(key, capture);
+            pendingPublishBytes = nextBytes;
+            maxQueuedPublishes = Math.max(maxQueuedPublishes, PENDING_CAPTURES.size());
+            if (!publishWorkerScheduled) {
+                publishWorkerScheduled = true;
+                scheduleWorker = true;
+            }
+        }
+        if (scheduleWorker) {
+            try {
+                PUBLISHER.execute(LoomWorldData::drainPublishQueue);
+            } catch (RejectedExecutionException failure) {
+                synchronized (QUEUE_LOCK) {
+                    if (PENDING_CAPTURES.remove(key, capture)) {
+                        pendingPublishBytes -= capture.payload.length;
+                    }
+                    publishWorkerScheduled = false;
+                    rejectedPublishes++;
+                }
+                capture.completion.complete(false);
+                LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=publisher_rejected error={}",
+                        settings.world(), failure.toString());
+                return null;
+            }
+        }
+        return capture;
+    }
+
+    private static void drainPublishQueue() {
+        awaitPublishDrainGate();
+        for (;;) {
+            final PendingCapture next;
+            synchronized (QUEUE_LOCK) {
+                if (PENDING_CAPTURES.isEmpty()) {
+                    publishWorkerScheduled = false;
+                    LOGGER.info("LOOM_WORLD_DATA_PUBLISH_QUEUE_EMPTY depth=0 pendingBytes=0 coalesced={} rejected={} maxDepth={}",
+                            coalescedPublishes, rejectedPublishes, maxQueuedPublishes);
+                    return;
+                }
+                final Iterator<Map.Entry<String, PendingCapture>> iterator = PENDING_CAPTURES.entrySet().iterator();
+                final Map.Entry<String, PendingCapture> entry = iterator.next();
+                next = entry.getValue();
+                iterator.remove();
+                pendingPublishBytes -= next.payload.length;
+            }
+            boolean result = false;
+            try {
+                result = publishLevelData(next.levelDataFile, next.payload, next.settings);
+            } catch (Throwable failure) {
+                LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=worker_exception error={}",
+                        next.settings.world(), failure.toString());
+            }
+            next.completion.complete(result);
+        }
+    }
+
+    private static void awaitPublishDrainGate() {
+        final CountDownLatch gate = publishDrainGate;
+        if (gate == null) {
+            return;
+        }
+        try {
+            gate.await();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Test-only gate that holds the publish worker before it drains the next queued capture. */
+    static void setPublishDrainGateForTests(CountDownLatch gate) {
+        publishDrainGate = gate;
+    }
+
+    static boolean awaitPublishQueueIdleForTests(long timeoutMillis) {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
+        while (true) {
+            synchronized (QUEUE_LOCK) {
+                if (!publishWorkerScheduled && PENDING_CAPTURES.isEmpty()) {
+                    return true;
+                }
+            }
+            if (deadline - System.nanoTime() <= 0L) {
+                return false;
+            }
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    static long coalescedPublishesForTests() {
+        synchronized (QUEUE_LOCK) {
+            return coalescedPublishes;
+        }
+    }
+
+    static long rejectedPublishesForTests() {
+        synchronized (QUEUE_LOCK) {
+            return rejectedPublishes;
+        }
+    }
+
+    static int maxQueuedPublishesForTests() {
+        synchronized (QUEUE_LOCK) {
+            return maxQueuedPublishes;
         }
     }
 
@@ -198,26 +411,21 @@ public final class LoomWorldData {
             return false;
         }
         final String localChecksum = sha256Hex(payload);
-        try (RegionControlClient control = new RegionControlClient(settings.sidecarAddress(), settings.nodeId(),
-                settings.leaseDuration(), settings.timeout())) {
-            final Lease lease;
-            try {
-                lease = control.acquire(new RegionId(settings.world(), 0, 0));
-            } catch (StatusRuntimeException failure) {
-                LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=lease_failed status={} error={}",
-                        settings.world(), failure.getStatus().getCode(), failure.getMessage());
-                return false;
-            }
-            if (!settings.nodeId().equals(lease.owner()) || lease.epoch() <= 0
-                    || lease.state() != Lease.State.LEADER || !lease.expiresAt().isAfter(Instant.now())) {
-                LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FENCED world={} reason=lease_not_writable owner={} epoch={} state={}",
-                        settings.world(), lease.owner(), lease.epoch(), lease.state());
-                return false;
-            }
-            try (WorldStoreClient client = new WorldStoreClient(settings.sidecarAddress(), settings.nodeId(),
-                    settings.timeout())) {
-                return publishWithClient(client, lease.epoch(), marker, markerPath, localChecksum, payload, settings);
-            }
+        final Lease lease;
+        try {
+            lease = leaseKeeper(settings).ensureFresh();
+        } catch (StatusRuntimeException failure) {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} reason=lease_failed status={} error={}",
+                    settings.world(), failure.getStatus().getCode(), failure.getMessage());
+            return false;
+        } catch (RuntimeException failure) {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FENCED world={} reason=anchor_lease_invalid error={}",
+                    settings.world(), failure.toString());
+            return false;
+        }
+        try (WorldStoreClient client = new WorldStoreClient(settings.sidecarAddress(), settings.nodeId(),
+                settings.timeout())) {
+            return publishWithClient(client, lease.epoch(), marker, markerPath, localChecksum, payload, settings);
         }
     }
 
@@ -516,45 +724,55 @@ public final class LoomWorldData {
     }
 
     private static RemoteData fetchRemote(Settings settings) {
-        final RegionId anchor = new RegionId(settings.world(), 0, 0);
-        try (RegionControlClient control = new RegionControlClient(settings.sidecarAddress(), settings.nodeId(),
-                settings.leaseDuration(), settings.timeout())) {
-            final Lease lease;
+        final Lease lease;
+        try {
+            lease = leaseKeeper(settings).ensureFresh();
+        } catch (StatusRuntimeException failure) {
+            throw classifyRemote("lease.acquire", failure);
+        } catch (RuntimeException failure) {
+            throw new RemoteFailure(false, "lease.acquire failed: " + failure.getMessage());
+        }
+        final long epoch = lease.epoch();
+        try (WorldStoreClient journal = new WorldStoreClient(settings.sidecarAddress(), settings.nodeId(),
+                settings.timeout())) {
+            final WorldStoreClient.WorldDataHead head;
             try {
-                lease = control.acquire(anchor);
+                head = journal.readWorldHead(settings.world(), epoch);
             } catch (StatusRuntimeException failure) {
-                throw classifyRemote("lease.acquire", failure);
+                throw classifyRemote("worldhead.read", failure);
             }
-            if (lease.epoch() <= 0 || !settings.nodeId().equals(lease.owner())
-                    || lease.state() != Lease.State.LEADER || !lease.expiresAt().isAfter(Instant.now())) {
-                throw new RemoteFailure(false, "lease.acquire returned a non-writable lease: owner=" + lease.owner()
-                        + " epoch=" + lease.epoch() + " state=" + lease.state());
+            final WorldStoreClient.WorldDataNameHead entry = entryForName(head, NAME);
+            if (entry == null) {
+                return new RemoteData(null, null);
             }
-            final long epoch = lease.epoch();
-            try (WorldStoreClient journal = new WorldStoreClient(settings.sidecarAddress(), settings.nodeId(),
-                    settings.timeout())) {
-                final WorldStoreClient.WorldDataHead head;
-                try {
-                    head = journal.readWorldHead(settings.world(), epoch);
-                } catch (StatusRuntimeException failure) {
-                    throw classifyRemote("worldhead.read", failure);
-                }
-                final WorldStoreClient.WorldDataNameHead entry = entryForName(head, NAME);
-                if (entry == null) {
-                    return new RemoteData(null, null);
-                }
-                final WorldStoreClient.WorldDataSnapshot snapshot;
-                try {
-                    snapshot = journal.readWorldData(settings.world(), NAME, epoch);
-                } catch (StatusRuntimeException failure) {
-                    throw classifyRemote("worlddata.read", failure);
-                }
-                final DataVersion receipt = fromCommit(snapshot.receipt());
-                if (!receipt.equals(fromHeadEntry(entry))) {
-                    throw new RemoteFailure(false, "world-data head and read receipt disagree for level.dat");
-                }
-                return new RemoteData(receipt, snapshot.payload());
+            final WorldStoreClient.WorldDataSnapshot snapshot;
+            try {
+                snapshot = journal.readWorldData(settings.world(), NAME, epoch);
+            } catch (StatusRuntimeException failure) {
+                throw classifyRemote("worlddata.read", failure);
             }
+            final DataVersion receipt = fromCommit(snapshot.receipt());
+            if (!receipt.equals(fromHeadEntry(entry))) {
+                throw new RemoteFailure(false, "world-data head and read receipt disagree for level.dat");
+            }
+            return new RemoteData(receipt, snapshot.payload());
+        }
+    }
+
+    private static LoomWorldDataLeaseKeeper leaseKeeper(Settings settings) {
+        final String key = settings.sidecarAddress() + "\u0000" + settings.nodeId() + "\u0000" + settings.world()
+                + "\u0000" + settings.leaseDuration() + "\u0000" + settings.renewalInterval() + "\u0000"
+                + settings.renewalMargin() + "\u0000" + settings.timeout();
+        synchronized (LEASE_LOCK) {
+            if (shuttingDown) {
+                throw new IllegalStateException("Loom WorldData is shut down");
+            }
+            LoomWorldDataLeaseKeeper keeper = LEASE_KEEPERS.get(key);
+            if (keeper == null) {
+                keeper = new LoomWorldDataLeaseKeeper(settings, Clock.systemUTC(), true);
+                LEASE_KEEPERS.put(key, keeper);
+            }
+            return keeper;
         }
     }
 
@@ -802,9 +1020,52 @@ public final class LoomWorldData {
                 || code == Status.Code.INTERNAL || code == Status.Code.RESOURCE_EXHAUSTED;
     }
 
+    /** Stops the WorldData anchor keepers and drops any queued asynchronous captures at exit. */
+    public static void shutdown() {
+        synchronized (QUEUE_LOCK) {
+            if (shuttingDown) {
+                return;
+            }
+            shuttingDown = true;
+            for (PendingCapture capture : PENDING_CAPTURES.values()) {
+                capture.completion.complete(false);
+            }
+            PENDING_CAPTURES.clear();
+            pendingPublishBytes = 0L;
+        }
+        synchronized (LEASE_LOCK) {
+            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
+                keeper.close();
+            }
+            LEASE_KEEPERS.clear();
+        }
+        LOGGER.info("LOOM_WORLD_DATA_SHUTDOWN queuedDropped=true coalesced={} rejected={}",
+                coalescedPublishes, rejectedPublishes);
+    }
+
     static void resetForTests() {
+        awaitPublishQueueIdleForTests(5000L);
+        publishDrainGate = null;
         synchronized (PUBLISH_LOCK) {
             pending = null;
+        }
+        synchronized (QUEUE_LOCK) {
+            for (PendingCapture capture : PENDING_CAPTURES.values()) {
+                capture.completion.complete(false);
+            }
+            PENDING_CAPTURES.clear();
+            pendingPublishBytes = 0L;
+            coalescedPublishes = 0L;
+            rejectedPublishes = 0L;
+            maxQueuedPublishes = 0;
+            publishWorkerScheduled = false;
+            shuttingDown = false;
+        }
+        synchronized (LEASE_LOCK) {
+            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
+                keeper.close();
+            }
+            LEASE_KEEPERS.clear();
         }
     }
 
@@ -836,6 +1097,10 @@ public final class LoomWorldData {
         public byte[] payload() {
             return this.payload.clone();
         }
+    }
+
+    private record PendingCapture(String key, Path levelDataFile, byte[] payload, Settings settings,
+                                  CompletableFuture<Boolean> completion) {
     }
 
     enum ResolutionOutcome {
@@ -888,7 +1153,8 @@ public final class LoomWorldData {
     }
 
     record Settings(String sidecarAddress, String nodeId, String world, Duration leaseDuration, Duration timeout,
-                    boolean restoreFallback) {
+                    boolean restoreFallback, Duration renewalInterval, Duration renewalMargin,
+                    int maxPendingPublishes, int maxPendingBytes) {
         Settings {
             if (sidecarAddress == null || sidecarAddress.isBlank()) {
                 throw new IllegalArgumentException("loom.sidecar-address is required for world data");
@@ -907,12 +1173,38 @@ public final class LoomWorldData {
             if (timeout == null || timeout.isZero() || timeout.isNegative()) {
                 throw new IllegalArgumentException("loom.rpc-timeout-millis must be positive for world data");
             }
+            if (renewalInterval == null || renewalInterval.isZero() || renewalInterval.isNegative()) {
+                throw new IllegalArgumentException("loom.renewal-interval-millis must be positive for world data");
+            }
+            if (renewalMargin == null || renewalMargin.isZero() || renewalMargin.isNegative()) {
+                throw new IllegalArgumentException("loom.renewal-margin-millis must be positive for world data");
+            }
+            if (renewalMargin.compareTo(leaseDuration) > 0) {
+                throw new IllegalArgumentException("loom.renewal-margin-millis must not exceed loom.lease-duration-millis for world data");
+            }
+            if (renewalInterval.compareTo(renewalMargin) > 0) {
+                throw new IllegalArgumentException("loom.renewal-interval-millis must not exceed loom.renewal-margin-millis for world data");
+            }
+            if (renewalInterval.compareTo(leaseDuration) >= 0) {
+                throw new IllegalArgumentException("loom.renewal-interval-millis must be less than loom.lease-duration-millis for world data");
+            }
+            if (maxPendingPublishes < 1 || maxPendingBytes < 1) {
+                throw new IllegalArgumentException("WorldData pending publish limits must be positive");
+            }
+        }
+
+        Settings(String sidecarAddress, String nodeId, String world, Duration leaseDuration, Duration timeout,
+                 boolean restoreFallback) {
+            this(sidecarAddress, nodeId, world, leaseDuration, timeout, restoreFallback,
+                    Duration.ofMillis(2000), Duration.ofMillis(2000), 16, 64 * 1024 * 1024);
         }
 
         static Settings from(ShreddedPaperConfiguration.Loom config) {
             return new Settings(config.sidecarAddress, config.nodeId, config.worldDataWorld,
                     Duration.ofMillis(config.leaseDurationMillis), Duration.ofMillis(config.rpcTimeoutMillis),
-                    config.worldDataRestoreFallbackEnabled);
+                    config.worldDataRestoreFallbackEnabled, Duration.ofMillis(config.renewalIntervalMillis),
+                    Duration.ofMillis(config.renewalMarginMillis), config.worldDataMaxPendingPublishes,
+                    config.worldDataMaxPendingBytes);
         }
     }
 }

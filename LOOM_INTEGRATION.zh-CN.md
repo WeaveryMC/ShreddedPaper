@@ -153,11 +153,14 @@ loom:
   world-data-enabled: false
   world-data-world: "minecraft:overworld"
   world-data-restore-fallback-enabled: false
+  world-data-max-pending-publishes: 16
+  world-data-max-pending-bytes: 67108864
 ```
 
 - 本地 sidecar 必须通过 loopback 可达，并且**先于 JVM 启动**；必须填写 `node-id`。WorldData 读写由 spawn Region `(world-data-world,0,0)` lease 授权，因此本节点必须能够获得并持有该锚点 lease。非锚点 owner 默认 fail-closed，不会抢占所有权。
+ - 锚点 lease 由专用 keeper 持有：启动恢复与发布前都会 acquire 并紧接着 renew（Loom `Acquire` 不会延长已有 TTL），后台心跳在距离过期 `renewal-margin-millis` 前按 `renewal-interval-millis` 续租。续租失败、过期、owner/state 变化或 epoch 变化会标记锚点丢失（`LOOM_WORLD_DATA_ANCHOR_LOST`）、清除本地租约并 fail-closed，等待重新获得租约；不会用 force-handoff 抢占锚点。`renewal-margin-millis` 必须为正且不大于 `lease-duration-millis`，`renewal-interval-millis` 必须不大于 margin 且小于 lease 时长。Loom Region runtime 存在时也会把续租结果 adopt 到其租约表。
 - 启用前必须把 coordinator 和所有 sidecar 同步升级到包含 WorldData RPC 且 store schema v2 的 Loom 构建；升级后禁止降级。与 Loom schema runbook 一致：已有 v1+feature/manifest 库必须先用新二进制迁移，禁止先用旧 PR53 二进制打开。
-- **发布：** 钩子在 `DedicatedServer.saveAllChunks` 的 `super.saveAllChunks` 之后（全局 `level.dat` 与区块已写盘）、save-complete 通知之前运行。调用线程捕获此刻确切的 `level.dat` 字节。`flush=true`（`/save-all flush`、首次保存、停服 flush）提交到有序发布线程并等待结果；失败会让 `saveAllChunks` 返回 `false`，`/save-all flush` 报告失败。`flush=false`（自动保存）捕获同样字节并排队异步发布；不替换或阻塞磁盘保存，后台失败会记日志并留待重试。既有玩家数据保存/发布屏障不变。
+- **发布：** 钩子在 `DedicatedServer.saveAllChunks` 的 `super.saveAllChunks` 之后（全局 `level.dat` 与区块已写盘）、save-complete 通知之前运行。当 `super.saveAllChunks` 返回 `false` 时不发布新的 `level.dat` 元数据（`LOOM_WORLD_DATA_PUBLISH_SKIPPED reason=save_all_failed`）且钩子返回 `false`；`saveAllChunks` 返回 `savedChunks && worldDataSaved`，避免区块保存失败被一次成功的元数据发布掩盖。调用线程捕获此刻确切的 `level.dat` 字节。`flush=true`（`/save-all flush`、首次保存、停服 flush）提交到有序发布线程并等待结果；失败会让 `saveAllChunks` 返回 `false`，`/save-all flush` 报告失败。`flush=false`（自动保存）捕获同样字节并排队到有界后台队列：同一文件的重复保存会合并为最新字节并共享同一个 completion；不同 key 超过 `world-data-max-pending-publishes` 或队列总字节超过 `world-data-max-pending-bytes` 会被拒绝（`LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED`）并返回 `false`；`flush=true` 会等待最新合并结果。不替换或阻塞磁盘保存，后台失败会记日志并留待重试。停服会丢弃排队中的异步快照、以失败完成其 completion 并关闭锚点 keeper。既有玩家数据保存/发布屏障不变。
 - 每次提交使用 SHA-256 checksum、来自权威 head 的每 `level.dat` CAS `previousSequence`、世界级 `version`/`writtenEpoch` receipt、新的非零 16 字节 `operationId` 和权威 `(world-data-world,0,0)` epoch。若远端 head checksum 已与本机保存相同，不创建新版本，只把本地 marker 对齐到该 receipt（`LOOM_WORLD_DATA_PUBLISH_SKIPPED reason=already_current`）。
 - **UNCONFIRMED / 冲突语义：** `DEADLINE_EXCEEDED`、`UNAVAILABLE`、`UNKNOWN`、`CANCELLED`、`INTERNAL`、`RESOURCE_EXHAUSTED` 保留同一操作；marker 不推进。下一次发布会先读权威：如果已提交就从 receipt 解析；若 `level.dat` 不存在则用相同 `operationId`、`previousSequence` 和完全相同 payload 重试（幂等 replay），不会为不确定写入生成新操作。`ABORTED`/`ALREADY_EXISTS` 是版本冲突，`FAILED_PRECONDITION`/`PERMISSION_DENIED` 是 fence/lease 失败，其余拒绝是确定性失败；这些会清除 pending 并 fail-closed。无法解析的 pending（例如权威 head 已变为不同内容）会阻止后续发布，直到运维处理或重启。pending 不持久化；重启时由恢复比较和本地 checksum 决定 fail-closed，而不是假装写入成功。
 - **恢复：** 钩子在 `Main` 中创建 level access/lock 之后、首次读取 `level.dat` 之前（早于 `DedicatedServer.loadLevel`）。通过本地 sidecar 获取同一 spawn 锚点 lease，读取 `ReadWorldHead` 和 `ReadWorldData`，校验 receipt 与 head/checksum，并与本地 applied marker（`.loom-world-data-level.properties`，format 1：world/name、version、sequence、checksum、writtenEpoch、writerNodeId）及 `level.dat` 实际 SHA-256 比较。
@@ -169,7 +172,7 @@ loom:
   - marker 落后于远端但本地字节已等于远端 checksum（例如原子替换与 marker 写入之间崩溃）：恢复 marker 并跳过；
   - 只有显式设置 `world-data-restore-fallback-enabled: true` 时，才允许在权威不可达或远端尚无 `level.dat` 时保留本地 `level.dat`，且 marker 必须缺失或有效并与本地 checksum 一致。它不会覆盖已检测到的版本/内容冲突、无效 marker、本地/远端坏数据或授权失败。
 - **本地原子写：** 远端 payload 写入临时文件并 fsync；若存在常规 `level.dat`，先 fsync 复制到临时文件，再原子替换为 `level.dat_old`；新临时文件原子替换 `level.dat`；最后原子写 marker。`level.dat` 不会出现半写状态，失败时清理临时文件。数据替换与 marker 写入之间崩溃由上面的 marker 恢复分支修复；冲突/损坏状态 fail-closed 并保留本地证据。
-- 日志使用 `LOOM_WORLD_DATA_PUBLISHED`、`LOOM_WORLD_DATA_PUBLISH_SKIPPED`、`LOOM_WORLD_DATA_PUBLISH_UNCONFIRMED`、`LOOM_WORLD_DATA_PUBLISH_CONFLICT`、`LOOM_WORLD_DATA_PUBLISH_FENCED`、`LOOM_WORLD_DATA_PUBLISH_FAILED`、`LOOM_WORLD_DATA_RESTORED`/`LOOM_WORLD_DATA_RESTORE_SKIPPED`、`LOOM_WORLD_DATA_RESTORE_FALLBACK`、`LOOM_WORLD_DATA_RESTORE_FAILED`，并按情况带 world/version/sequence/checksum/epoch/operation。
+- 日志使用 `LOOM_WORLD_DATA_PUBLISHED`、`LOOM_WORLD_DATA_PUBLISH_SKIPPED`、`LOOM_WORLD_DATA_PUBLISH_UNCONFIRMED`、`LOOM_WORLD_DATA_PUBLISH_CONFLICT`、`LOOM_WORLD_DATA_PUBLISH_FENCED`、`LOOM_WORLD_DATA_PUBLISH_FAILED`、`LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED`、`LOOM_WORLD_DATA_PUBLISH_QUEUE_COALESCED`、`LOOM_WORLD_DATA_ANCHOR_LOST`、`LOOM_WORLD_DATA_SHUTDOWN`、`LOOM_WORLD_DATA_RESTORED`/`LOOM_WORLD_DATA_RESTORE_SKIPPED`、`LOOM_WORLD_DATA_RESTORE_FALLBACK`、`LOOM_WORLD_DATA_RESTORE_FAILED`，并按情况带 world/version/sequence/checksum/epoch/operation。
 
 ### WorldData level.dat 运维说明
 

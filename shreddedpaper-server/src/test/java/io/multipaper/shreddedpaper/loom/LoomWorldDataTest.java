@@ -7,9 +7,11 @@ import io.grpc.ServerBuilder;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
+import mc.weavery.loom.region.Lease;
 import mc.weavery.loom.region.v1.AcquireRequest;
 import mc.weavery.loom.region.v1.LeaseResponse;
 import mc.weavery.loom.region.v1.RegionServiceGrpc;
+import mc.weavery.loom.region.v1.RenewRequest;
 import mc.weavery.loom.worldstore.v1.CommitWorldDataRequest;
 import mc.weavery.loom.worldstore.v1.ReadWorldDataRequest;
 import mc.weavery.loom.worldstore.v1.ReadWorldHeadRequest;
@@ -33,7 +35,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -42,6 +48,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -50,6 +61,9 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -87,7 +101,7 @@ final class LoomWorldDataTest {
         config.worldDataWorld = WORLD;
         config.nodeId = "node-a";
         config.sidecarAddress = authority.address();
-        config.leaseDurationMillis = 5000;
+        config.leaseDurationMillis = 30000;
         config.rpcTimeoutMillis = 10_000;
         config.worldDataRestoreFallbackEnabled = fallback;
         return config;
@@ -399,6 +413,502 @@ final class LoomWorldDataTest {
         assertFalse(Files.exists(level));
     }
 
+    @Test
+    void afterSaveAllSkipsPublishWhenSaveFailedAndPreservesDisabledBehavior() throws Exception {
+        Path level = levelFile();
+        byte[] payload = "level-save-failed".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, payload);
+        ShreddedPaperConfiguration.Loom config = config(false);
+
+        assertFalse(LoomWorldData.afterSaveAll(level, config, true, false));
+        assertFalse(LoomWorldData.afterSaveAll(level, config, false, false));
+        assertFalse(LoomWorldData.afterSaveAll((net.minecraft.server.MinecraftServer) null, config, true, false));
+        assertEquals(0, authority.commitAttempts.size());
+        assertEquals(0, authority.acquireCalls());
+        assertEquals(0, authority.appliedCommits.get());
+        assertFalse(Files.exists(LoomWorldData.markerPath(level)));
+        assertEquals(LoomWorldData.MarkerState.ABSENT,
+                LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings(false)).state());
+
+        ShreddedPaperConfiguration.Loom disabled = new ShreddedPaperConfiguration().new Loom();
+        assertTrue(LoomWorldData.afterSaveAll((net.minecraft.server.MinecraftServer) null, disabled, true, false));
+        assertTrue(LoomWorldData.afterSaveAll((net.minecraft.server.MinecraftServer) null, disabled, false, true));
+
+        assertTrue(LoomWorldData.afterSaveAll(level, config, true, true));
+        assertEquals(1, authority.appliedCommits.get());
+        assertArrayEquals(payload, authority.record(NAME).payload);
+        assertEquals(LoomWorldData.MarkerState.VALID,
+                LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings(false)).state());
+    }
+
+    @Test
+    void startupRestoreAndPublishUseAnchorLeaseKeeperRenewal() throws Exception {
+        Path level = levelFile();
+        byte[] remote = "remote-seed".getBytes(StandardCharsets.UTF_8);
+        authority.putRemote(NAME, remote, "node-b");
+        LoomWorldData.restoreBeforeWorldLoad(level, config(false));
+        assertArrayEquals(remote, Files.readAllBytes(level));
+        assertTrue(authority.acquireCalls() > 0L);
+        long renewalsAfterRestore = authority.renewCalls();
+        assertTrue(renewalsAfterRestore > 0L);
+
+        byte[] local = "local-after-restore".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, local);
+        assertTrue(LoomWorldData.publishLevelData(level, local, settings(false)));
+        assertTrue(authority.renewCalls() > renewalsAfterRestore);
+        assertEquals(2L, authority.record(NAME).receipt.getVersion());
+    }
+
+    @Test
+    void restoreAndPublishFailClosedWhenAnchorLeaseIsNotOwned() throws Exception {
+        Path level = levelFile();
+        byte[] payload = "preserved-local".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, payload);
+        authority.setAcquireOwnerOverride("node-b");
+        assertThrows(IllegalStateException.class,
+                () -> LoomWorldData.restoreBeforeWorldLoad(level, config(true)));
+        assertArrayEquals(payload, Files.readAllBytes(level));
+        assertFalse(Files.exists(LoomWorldData.markerPath(level)));
+
+        assertFalse(LoomWorldData.publishLevelData(level, payload, settings(false)));
+        assertEquals(0, authority.commitAttempts.size());
+        assertFalse(Files.exists(LoomWorldData.markerPath(level)));
+    }
+
+    @Test
+    void asyncQueueCoalescesSameKeyToLatestPayloadAndReusesCompletion() throws Exception {
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        try {
+            Path level = levelFile();
+            byte[] firstPayload = "queued-v1".getBytes(StandardCharsets.UTF_8);
+            byte[] secondPayload = "queued-v2".getBytes(StandardCharsets.UTF_8);
+            Files.write(level, secondPayload);
+            LoomWorldData.Settings settings = settings(false);
+            CompletableFuture<Boolean> first = LoomWorldData.submitAsyncPublishForTests(level, firstPayload,
+                    settings);
+            CompletableFuture<Boolean> second = LoomWorldData.submitAsyncPublishForTests(level, secondPayload,
+                    settings);
+            assertSame(first, second);
+            assertEquals(1L, LoomWorldData.coalescedPublishesForTests());
+            assertEquals(1, LoomWorldData.maxQueuedPublishesForTests());
+            gate.countDown();
+            assertTrue(second.get(10L, TimeUnit.SECONDS));
+            assertTrue(first.get(1L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+            assertEquals(1, authority.commitAttempts.size());
+            assertArrayEquals(secondPayload, authority.commitAttempts.get(0).getPayload().toByteArray());
+            assertEquals(1, authority.appliedCommits.get());
+            assertEquals(1L, authority.record(NAME).receipt.getVersion());
+            assertEquals(LoomWorldData.sha256Hex(secondPayload),
+                    LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().checksum());
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    @Test
+    void asyncQueueRejectsWhenPendingPublishBoundReached() throws Exception {
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        try {
+            ShreddedPaperConfiguration.Loom config = config(false);
+            config.worldDataMaxPendingPublishes = 1;
+            LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+            Path firstPath = temporary.resolve("first/level.dat");
+            Path secondPath = temporary.resolve("second/level.dat");
+            byte[] firstPayload = "first".getBytes(StandardCharsets.UTF_8);
+            byte[] secondPayload = "second".getBytes(StandardCharsets.UTF_8);
+            CompletableFuture<Boolean> first = LoomWorldData.submitAsyncPublishForTests(firstPath, firstPayload,
+                    settings);
+            assertFalse(LoomWorldData.submitAsyncPublish(secondPath, secondPayload, settings));
+            assertEquals(1L, LoomWorldData.rejectedPublishesForTests());
+            assertEquals(1, LoomWorldData.maxQueuedPublishesForTests());
+            gate.countDown();
+            assertTrue(first.get(10L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+            assertEquals(1, authority.commitAttempts.size());
+            assertArrayEquals(firstPayload, authority.record(NAME).payload);
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    @Test
+    void asyncQueueRejectsWhenPendingByteBudgetWouldBeExceeded() throws Exception {
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        try {
+            ShreddedPaperConfiguration.Loom config = config(false);
+            config.worldDataMaxPendingPublishes = 16;
+            config.worldDataMaxPendingBytes = 8;
+            LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+            byte[] payload = "123456".getBytes(StandardCharsets.UTF_8);
+            Path firstPath = temporary.resolve("bytes-a/level.dat");
+            Path secondPath = temporary.resolve("bytes-b/level.dat");
+            CompletableFuture<Boolean> first = LoomWorldData.submitAsyncPublishForTests(firstPath, payload,
+                    settings);
+            assertFalse(LoomWorldData.submitAsyncPublish(secondPath, payload, settings));
+            assertEquals(1L, LoomWorldData.rejectedPublishesForTests());
+            CompletableFuture<Boolean> rejectedReplacement = LoomWorldData.submitAsyncPublishForTests(firstPath,
+                    "1234567890".getBytes(StandardCharsets.UTF_8), settings);
+            assertFalse(rejectedReplacement.get(1L, TimeUnit.SECONDS));
+            assertEquals(2L, LoomWorldData.rejectedPublishesForTests());
+            gate.countDown();
+            assertTrue(first.get(10L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+            assertEquals(1, authority.commitAttempts.size());
+            assertArrayEquals(payload, authority.record(NAME).payload);
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    @Test
+    void flushWaitsForLatestCoalescedPublishAndBlocksUntilComplete() throws Exception {
+        Path level = levelFile();
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        try {
+            byte[] oldPayload = "flush-old".getBytes(StandardCharsets.UTF_8);
+            byte[] newPayload = "flush-new".getBytes(StandardCharsets.UTF_8);
+            Files.write(level, newPayload);
+            LoomWorldData.Settings settings = settings(false);
+            CompletableFuture<Boolean> async = LoomWorldData.submitAsyncPublishForTests(level, oldPayload,
+                    settings);
+            CompletableFuture<Boolean> flush = LoomWorldData.submitFlushPublish(level, newPayload, settings);
+            assertSame(async, flush);
+            assertEquals(1L, LoomWorldData.coalescedPublishesForTests());
+            gate.countDown();
+            assertTrue(flush.get(10L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+            assertEquals(1, authority.commitAttempts.size());
+            assertArrayEquals(newPayload, authority.commitAttempts.get(0).getPayload().toByteArray());
+            assertEquals(1, authority.appliedCommits.get());
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+
+        byte[] payload = "flush-blocking".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, payload);
+        ShreddedPaperConfiguration.Loom config = config(false);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        authority.blockNextCommit(entered, release);
+        ExecutorService callers = Executors.newSingleThreadExecutor();
+        try {
+            Future<Boolean> result = callers.submit(
+                    () -> LoomWorldData.afterSaveAll(level, config, true, true));
+            assertTrue(entered.await(10L, TimeUnit.SECONDS));
+            assertFalse(result.isDone());
+            release.countDown();
+            assertTrue(result.get(10L, TimeUnit.SECONDS));
+            assertEquals(2, authority.commitAttempts.size());
+            assertEquals(2, authority.appliedCommits.get());
+            assertTrue(Files.exists(LoomWorldData.markerPath(level)));
+        } finally {
+            release.countDown();
+            callers.shutdownNow();
+        }
+    }
+
+    @Test
+    void asyncQueueCompletesFalseOnPublishFailureAndWorkerKeepsRunning() throws Exception {
+        Path level = levelFile();
+        byte[] first = "worker-fail".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, first);
+        LoomWorldData.Settings settings = settings(false);
+        authority.failCommit(Status.Code.FAILED_PRECONDITION, false);
+        CompletableFuture<Boolean> failed = LoomWorldData.submitAsyncPublishForTests(level, first, settings);
+        assertFalse(failed.get(10L, TimeUnit.SECONDS));
+        assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+        assertEquals(1, authority.commitAttempts.size());
+        assertEquals(0, authority.appliedCommits.get());
+        assertEquals(LoomWorldData.MarkerState.ABSENT,
+                LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).state());
+
+        authority.clearCommitFailure();
+        byte[] second = "worker-ok".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, second);
+        CompletableFuture<Boolean> ok = LoomWorldData.submitAsyncPublishForTests(level, second, settings);
+        assertTrue(ok.get(10L, TimeUnit.SECONDS));
+        assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+        assertEquals(2, authority.commitAttempts.size());
+        assertEquals(1, authority.appliedCommits.get());
+        assertEquals(1L, authority.record(NAME).receipt.getVersion());
+    }
+
+    @Test
+    void asyncQueuePreservesUnconfirmedPendingAcrossPublishes() throws Exception {
+        Path level = levelFile();
+        byte[] payload = "async-unconfirmed".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, payload);
+        LoomWorldData.Settings settings = settings(false);
+        authority.failCommit(Status.Code.UNAVAILABLE, false);
+        CompletableFuture<Boolean> first = LoomWorldData.submitAsyncPublishForTests(level, payload, settings);
+        assertFalse(first.get(10L, TimeUnit.SECONDS));
+        assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+        assertEquals(1, authority.commitAttempts.size());
+        UUID operation = uuid(authority.commitAttempts.get(0).getOperationId());
+        assertEquals(LoomWorldData.MarkerState.ABSENT,
+                LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).state());
+
+        authority.clearCommitFailure();
+        CompletableFuture<Boolean> second = LoomWorldData.submitAsyncPublishForTests(level, payload, settings);
+        assertTrue(second.get(10L, TimeUnit.SECONDS));
+        assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+        assertEquals(2, authority.commitAttempts.size());
+        assertEquals(operation, uuid(authority.commitAttempts.get(1).getOperationId()));
+        assertEquals(1, authority.appliedCommits.get());
+        assertEquals(LoomWorldData.MarkerState.VALID,
+                LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).state());
+    }
+
+    @Test
+    void leaseKeeperRenewsTtlAndRenewsBeforeExpiry() throws Exception {
+        Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        authority.setClock(clock);
+        authority.seedLease("node-a", 7L, t0.plusSeconds(1L));
+        ShreddedPaperConfiguration.Loom config = config(false);
+        config.leaseDurationMillis = 10_000;
+        config.renewalIntervalMillis = 2_000;
+        config.renewalMarginMillis = 2_000;
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, clock, false);
+        try {
+            Lease lease = keeper.ensureFresh();
+            assertEquals(7L, lease.epoch());
+            assertEquals("node-a", lease.owner());
+            assertEquals(Lease.State.LEADER, lease.state());
+            assertEquals(t0.plusSeconds(10L), lease.expiresAt());
+            assertEquals(1L, authority.renewCalls());
+            assertNotNull(keeper.current());
+
+            clock.advance(Duration.ofSeconds(6L));
+            keeper.renewDue();
+            assertEquals(1L, authority.renewCalls());
+            assertEquals(t0.plusSeconds(10L), keeper.current().expiresAt());
+
+            clock.advance(Duration.ofSeconds(2L));
+            keeper.renewDue();
+            assertEquals(2L, authority.renewCalls());
+            assertEquals(t0.plusSeconds(18L), keeper.current().expiresAt());
+            assertEquals(0L, keeper.lostCountForTests());
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
+    void leaseKeeperBackgroundHeartbeatRenewsWithoutOperations() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(false);
+        config.leaseDurationMillis = 1_000;
+        config.renewalIntervalMillis = 200;
+        config.renewalMarginMillis = 300;
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, Clock.systemUTC(), true);
+        try {
+            Lease lease = keeper.ensureFresh();
+            assertEquals(7L, lease.epoch());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6L);
+            while (authority.renewCalls() < 3L && System.nanoTime() < deadline) {
+                Thread.sleep(25L);
+            }
+            assertTrue(authority.renewCalls() >= 3L, "background heartbeat did not renew the anchor lease");
+            assertNotNull(keeper.current());
+            assertEquals(0L, keeper.lostCountForTests());
+        } finally {
+            keeper.close();
+        }
+        long afterClose = authority.renewCalls();
+        Thread.sleep(400L);
+        assertEquals(afterClose, authority.renewCalls(), "closed keeper kept renewing");
+    }
+
+    @Test
+    void leaseKeeperFailsClosedWhenLeaseIsNotWritableOrChangesEpoch() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(false);
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+
+        authority.setAcquireOwnerOverride("node-b");
+        LoomWorldDataLeaseKeeper nonOwnerKeeper = new LoomWorldDataLeaseKeeper(settings, Clock.systemUTC(), false);
+        try {
+            assertThrows(IllegalStateException.class, nonOwnerKeeper::ensureFresh);
+            assertNull(nonOwnerKeeper.current());
+            assertTrue(nonOwnerKeeper.lostCountForTests() > 0L);
+        } finally {
+            nonOwnerKeeper.close();
+        }
+
+        authority.setAcquireOwnerOverride(null);
+        authority.setAcquireExpired(true);
+        LoomWorldDataLeaseKeeper expiredKeeper = new LoomWorldDataLeaseKeeper(settings, Clock.systemUTC(), false);
+        try {
+            assertThrows(IllegalStateException.class, expiredKeeper::ensureFresh);
+            assertNull(expiredKeeper.current());
+            assertTrue(expiredKeeper.lostCountForTests() > 0L);
+        } finally {
+            expiredKeeper.close();
+        }
+
+        authority.setAcquireExpired(false);
+        authority.setRenewChangesEpoch(true);
+        LoomWorldDataLeaseKeeper epochKeeper = new LoomWorldDataLeaseKeeper(settings, Clock.systemUTC(), false);
+        try {
+            assertThrows(IllegalStateException.class, epochKeeper::ensureFresh);
+            assertNull(epochKeeper.current());
+            assertTrue(epochKeeper.lostCountForTests() > 0L);
+        } finally {
+            epochKeeper.close();
+        }
+    }
+
+    @Test
+    void leaseKeeperFailsClosedOnRenewalFailureAndLogsLost() throws Exception {
+        Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        authority.setClock(clock);
+        ShreddedPaperConfiguration.Loom config = config(false);
+        config.leaseDurationMillis = 10_000;
+        config.renewalIntervalMillis = 2_000;
+        config.renewalMarginMillis = 2_000;
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, clock, false);
+        try {
+            assertNotNull(keeper.ensureFresh());
+            authority.failRenew(Status.Code.FAILED_PRECONDITION);
+            clock.advance(Duration.ofSeconds(8L));
+            keeper.renewDue();
+            assertNull(keeper.current());
+            assertEquals(1L, keeper.lostCountForTests());
+
+            authority.setClock(Clock.systemUTC());
+            authority.clearRenewFailure();
+            authority.setRenewChangesEpoch(true);
+            Path level = levelFile();
+            byte[] payload = "fenced-after-lost".getBytes(StandardCharsets.UTF_8);
+            Files.write(level, payload);
+            assertFalse(LoomWorldData.publishLevelData(level, payload, settings));
+            assertEquals(0, authority.commitAttempts.size());
+            assertFalse(Files.exists(LoomWorldData.markerPath(level)));
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
+    void leaseKeeperRetriesTransientRenewalWhileLeaseStillValid() throws Exception {
+        Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        authority.setClock(clock);
+        ShreddedPaperConfiguration.Loom config = config(false);
+        config.leaseDurationMillis = 10_000;
+        config.renewalIntervalMillis = 2_000;
+        config.renewalMarginMillis = 2_000;
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, clock, false);
+        try {
+            assertNotNull(keeper.ensureFresh());
+            authority.failRenew(Status.Code.UNAVAILABLE);
+            clock.advance(Duration.ofSeconds(8L));
+            keeper.renewDue();
+            assertNotNull(keeper.current());
+            assertEquals(0L, keeper.lostCountForTests());
+
+            clock.advance(Duration.ofSeconds(3L));
+            keeper.renewDue();
+            assertNull(keeper.current());
+            assertEquals(1L, keeper.lostCountForTests());
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
+    void configurationValidatesLeaseRenewalAndQueueBounds() {
+        ShreddedPaperConfiguration.Loom config = config(false);
+        config.renewalIntervalMillis = 1500;
+        config.renewalMarginMillis = 2500;
+        config.worldDataMaxPendingPublishes = 3;
+        config.worldDataMaxPendingBytes = 1024;
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        assertEquals(Duration.ofMillis(1500), settings.renewalInterval());
+        assertEquals(Duration.ofMillis(2500), settings.renewalMargin());
+        assertEquals(3, settings.maxPendingPublishes());
+        assertEquals(1024, settings.maxPendingBytes());
+
+        ShreddedPaperConfiguration.Loom marginTooLarge = config(false);
+        marginTooLarge.renewalMarginMillis = marginTooLarge.leaseDurationMillis + 1;
+        assertThrows(IllegalArgumentException.class, () -> LoomWorldData.Settings.from(marginTooLarge));
+
+        ShreddedPaperConfiguration.Loom zeroMargin = config(false);
+        zeroMargin.renewalMarginMillis = 0;
+        assertThrows(IllegalArgumentException.class, () -> LoomWorldData.Settings.from(zeroMargin));
+
+        ShreddedPaperConfiguration.Loom intervalTooLarge = config(false);
+        intervalTooLarge.renewalIntervalMillis = intervalTooLarge.renewalMarginMillis + 1;
+        assertThrows(IllegalArgumentException.class, () -> LoomWorldData.Settings.from(intervalTooLarge));
+
+        ShreddedPaperConfiguration.Loom zeroQueue = config(false);
+        zeroQueue.worldDataMaxPendingPublishes = 0;
+        assertThrows(IllegalArgumentException.class, () -> LoomWorldData.Settings.from(zeroQueue));
+    }
+
+    @Test
+    void shutdownDropsQueuedAsyncPublishesAndIsIdempotent() throws Exception {
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        Path level = levelFile();
+        byte[] payload = "dropped-on-shutdown".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, payload);
+        LoomWorldData.Settings settings = settings(false);
+        try {
+            CompletableFuture<Boolean> queued = LoomWorldData.submitAsyncPublishForTests(level, payload,
+                    settings);
+            LoomWorldData.shutdown();
+            LoomWorldData.shutdown();
+            assertTrue(queued.isDone());
+            assertFalse(queued.get(1L, TimeUnit.SECONDS));
+            assertFalse(LoomWorldData.submitAsyncPublish(level, payload, settings));
+            assertEquals(0, authority.appliedCommits.get());
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        private volatile Instant current;
+
+        MutableClock(Instant start) {
+            this.current = start;
+        }
+
+        void advance(Duration duration) {
+            this.current = this.current.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return this.current;
+        }
+    }
+
     private static UUID uuid(ByteString value) {
         byte[] bytes = value.toByteArray();
         long most = 0L;
@@ -418,11 +928,22 @@ final class LoomWorldDataTest {
         private final List<CommitWorldDataRequest> commitAttempts = new CopyOnWriteArrayList<>();
         private final AtomicLong worldVersion = new AtomicLong();
         private final AtomicInteger appliedCommits = new AtomicInteger();
+        private final AtomicLong acquireCalls = new AtomicLong();
+        private final AtomicLong renewCalls = new AtomicLong();
+        private final Object leaseLock = new Object();
         private volatile Status.Code headFailure;
         private volatile Status.Code dataFailure;
         private volatile Status.Code commitFailure;
         private volatile boolean commitFailureAfterApply;
         private volatile boolean corruptReadReceipt;
+        private volatile Clock clock = Clock.systemUTC();
+        private volatile String acquireOwnerOverride;
+        private volatile boolean acquireExpired;
+        private volatile boolean renewChangesEpoch;
+        private volatile Status.Code renewFailure;
+        private volatile CountDownLatch commitEntered;
+        private volatile CountDownLatch commitRelease;
+        private LeaseState activeLease;
 
         FakeAuthority() throws IOException {
             ServerBuilder<?> builder = ServerBuilder.forPort(0);
@@ -481,6 +1002,49 @@ final class LoomWorldDataTest {
             this.corruptReadReceipt = corrupt;
         }
 
+        long acquireCalls() {
+            return this.acquireCalls.get();
+        }
+
+        long renewCalls() {
+            return this.renewCalls.get();
+        }
+
+        void setClock(Clock clock) {
+            this.clock = clock;
+        }
+
+        void seedLease(String owner, long epoch, Instant expiresAt) {
+            synchronized (this.leaseLock) {
+                this.activeLease = new LeaseState(epoch, owner, "leader", expiresAt, 1L);
+            }
+        }
+
+        void setAcquireOwnerOverride(String owner) {
+            this.acquireOwnerOverride = owner;
+        }
+
+        void setAcquireExpired(boolean expired) {
+            this.acquireExpired = expired;
+        }
+
+        void setRenewChangesEpoch(boolean changesEpoch) {
+            this.renewChangesEpoch = changesEpoch;
+        }
+
+        void failRenew(Status.Code code) {
+            this.renewFailure = code;
+        }
+
+        void clearRenewFailure() {
+            this.renewFailure = null;
+        }
+
+        void blockNextCommit(CountDownLatch entered, CountDownLatch release) {
+            this.commitEntered = entered;
+            this.commitRelease = release;
+        }
+
         @Override
         public void close() throws Exception {
             this.server.shutdownNow();
@@ -501,12 +1065,69 @@ final class LoomWorldDataTest {
                     observer.onError(Status.PERMISSION_DENIED.withDescription("node mismatch").asRuntimeException());
                     return;
                 }
-                observer.onNext(LeaseResponse.newBuilder().setEpoch(EPOCH).setOwner(nodeId).setState("leader")
-                        .setLeaseExpiresAt(Timestamp.newBuilder()
-                                .setSeconds(Instant.now().plusSeconds(120L).getEpochSecond()))
-                        .setSequence(1L).build());
+                final Instant now = clock.instant();
+                final LeaseState lease;
+                synchronized (leaseLock) {
+                    acquireCalls.incrementAndGet();
+                    if (acquireOwnerOverride != null) {
+                        lease = new LeaseState(EPOCH, acquireOwnerOverride, "leader", now.plusSeconds(120L), 1L);
+                        activeLease = lease;
+                    } else if (acquireExpired) {
+                        lease = new LeaseState(EPOCH, nodeId, "leader", now.minusSeconds(1L), 1L);
+                        activeLease = lease;
+                    } else if (activeLease != null && activeLease.expiresAt().isAfter(now)) {
+                        // Loom Acquire returns the current grant for the same owner without extending TTL.
+                        lease = activeLease;
+                    } else {
+                        long sequence = activeLease == null ? 1L : activeLease.sequence() + 1L;
+                        lease = new LeaseState(EPOCH, nodeId, "leader",
+                                now.plusMillis(request.getLeaseDurationMs()), sequence);
+                        activeLease = lease;
+                    }
+                }
+                observer.onNext(leaseResponse(lease));
                 observer.onCompleted();
             }
+
+            @Override
+            public void renew(RenewRequest request, StreamObserver<LeaseResponse> observer) {
+                if (!nodeId.equals(request.getNodeId())) {
+                    observer.onError(Status.PERMISSION_DENIED.withDescription("node mismatch").asRuntimeException());
+                    return;
+                }
+                if (renewFailure != null) {
+                    observer.onError(Status.fromCode(renewFailure).withDescription("injected renew failure")
+                            .asRuntimeException());
+                    return;
+                }
+                final Instant now = clock.instant();
+                final LeaseState lease;
+                synchronized (leaseLock) {
+                    renewCalls.incrementAndGet();
+                    final LeaseState current = activeLease;
+                    if (current == null || current.epoch() != request.getEpoch()
+                            || !current.owner().equals(request.getNodeId())
+                            || !current.expiresAt().isAfter(now)) {
+                        observer.onError(Status.FAILED_PRECONDITION
+                                .withDescription("anchor lease is not held or already expired").asRuntimeException());
+                        return;
+                    }
+                    long epoch = renewChangesEpoch ? current.epoch() + 1L : current.epoch();
+                    lease = new LeaseState(epoch, current.owner(), "leader",
+                            now.plusMillis(request.getLeaseDurationMs()), current.sequence());
+                    activeLease = lease;
+                }
+                observer.onNext(leaseResponse(lease));
+                observer.onCompleted();
+            }
+        }
+
+        private static LeaseResponse leaseResponse(LeaseState lease) {
+            return LeaseResponse.newBuilder().setEpoch(lease.epoch()).setOwner(lease.owner())
+                    .setState(lease.state())
+                    .setLeaseExpiresAt(Timestamp.newBuilder().setSeconds(lease.expiresAt().getEpochSecond())
+                            .setNanos(lease.expiresAt().getNano()))
+                    .setSequence(lease.sequence()).build();
         }
 
         private final class WorldService extends WorldStoreServiceGrpc.WorldStoreServiceImplBase {
@@ -541,6 +1162,25 @@ final class LoomWorldDataTest {
                     observer.onError(Status.fromCode(commitFailure).withDescription("injected before apply")
                             .asRuntimeException());
                     return;
+                }
+                CountDownLatch blockEntered = commitEntered;
+                CountDownLatch blockRelease = commitRelease;
+                if (blockEntered != null) {
+                    commitEntered = null;
+                    commitRelease = null;
+                    blockEntered.countDown();
+                    try {
+                        if (!blockRelease.await(15L, TimeUnit.SECONDS)) {
+                            observer.onError(Status.DEADLINE_EXCEEDED
+                                    .withDescription("blocked commit timed out").asRuntimeException());
+                            return;
+                        }
+                    } catch (InterruptedException failure) {
+                        Thread.currentThread().interrupt();
+                        observer.onError(Status.CANCELLED
+                                .withDescription("blocked commit interrupted").asRuntimeException());
+                        return;
+                    }
                 }
                 long sequence = request.getPreviousSequence() + 1L;
                 long version = worldVersion.incrementAndGet();
@@ -621,6 +1261,9 @@ final class LoomWorldDataTest {
         }
 
         private record Record(WorldDataReceipt receipt, byte[] payload, long previousSequence) {
+        }
+
+        private record LeaseState(long epoch, String owner, String state, Instant expiresAt, long sequence) {
         }
     }
 

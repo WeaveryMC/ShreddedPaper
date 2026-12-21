@@ -37,7 +37,7 @@
      public boolean saveAllChunks(final boolean silent, final boolean flush, final boolean force, final boolean close) { // Paper - rewrite chunk system - add close param
          this.notificationManager().serverSaveStarted();
          boolean savedChunks = super.saveAllChunks(silent, flush, force, close); // Paper - rewrite chunk system - add close param
-+        boolean worldDataSaved = io.multipaper.shreddedpaper.loom.LoomWorldData.afterSaveAll(this, io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom, flush); // ShreddedPaper
++        boolean worldDataSaved = io.multipaper.shreddedpaper.loom.LoomWorldData.afterSaveAll(this, io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom, flush, savedChunks); // ShreddedPaper
          this.notificationManager().serverSaveCompleted();
 -        return savedChunks;
 +        return savedChunks && worldDataSaved;
