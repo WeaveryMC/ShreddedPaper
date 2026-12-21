@@ -154,7 +154,21 @@ public final class LoomWorldData {
      */
     public static void restoreBeforeWorldLoad(LevelStorageSource.LevelStorageAccess access,
                                              ShreddedPaperConfiguration.Loom config) {
-        if (config == null || !config.worldDataEnabled) {
+        if (config == null) {
+            return;
+        }
+        if (config.standbyEnabled) {
+            // t21 Option A standby gate: pause before any WorldData/SavedData restore, level data
+            // read, MinecraftServer construction, level load, WorldStore restore or authority RPC.
+            try {
+                LoomStandbyGate.awaitActivation(config);
+            } catch (RuntimeException failure) {
+                LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=activation_gate error={}",
+                        config.nodeId, failure.toString());
+                throw failure;
+            }
+        }
+        if (!config.worldDataEnabled) {
             return;
         }
         try {
@@ -168,7 +182,17 @@ public final class LoomWorldData {
             }
             // ShreddedPaper end
         } catch (IOException failure) {
+            if (config.standbyEnabled) {
+                LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=main_restore error={}",
+                        config.nodeId, failure.toString());
+            }
             throw new UncheckedIOException("Loom WorldData restore failed; refusing to read level.dat", failure);
+        } catch (RuntimeException failure) {
+            if (config.standbyEnabled) {
+                LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=main_restore error={}",
+                        config.nodeId, failure.toString());
+            }
+            throw failure;
         }
     }
 

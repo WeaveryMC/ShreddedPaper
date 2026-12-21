@@ -99,6 +99,20 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 enabled automatically. Default empty.
                 """)
         public Set<String> worldDataSaveddataExtraAllowlist = Set.of();
+        @Comment("""
+                Standby activation gate prototype (t21 Option A). When true the server pauses in the
+                early Main restore hook (before level.dat/SavedData restore, level data read,
+                MinecraftServer construction, level loading, WorldStore restore and gameplay admission)
+                and waits for a local activation token produced after placement/epoch authorization.
+                While waiting it performs no authority/WorldStore RPC, no world-directory write (a
+                session.lock created by validateAndCreateAccess before the hook is exempt) and no
+                tick/admission. Prototype only; default false.
+                """)
+        public boolean standbyEnabled = false;
+        @Comment("Local activation token file for loom.standby-enabled (atomic write recommended; keep it outside the world directory).")
+        public String standbyActivationFile = "loom-standby.activation";
+        @Comment("Polling interval in milliseconds while waiting for standby activation (50-5000).")
+        public int standbyPollMillis = 200;
         @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The built-in SavedData allowlist is 5 global files plus 12 per-dimension files, so 3 dimensions (overworld/nether/end) use 41 keys; the default 64 covers that set. The queue coalesces repeated saves of the same file to the latest exact bytes; new asynchronous keys beyond this bound are rejected/fail-closed. Flush publications are prioritised and wait for drain outside this bound.")
         public int worldDataMaxPendingPublishes = 64;
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
