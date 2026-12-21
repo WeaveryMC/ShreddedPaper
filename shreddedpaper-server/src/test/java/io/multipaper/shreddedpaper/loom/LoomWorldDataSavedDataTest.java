@@ -1,10 +1,12 @@
 package io.multipaper.shreddedpaper.loom;
 
 import com.google.protobuf.ByteString;
+import com.mojang.serialization.Codec;
 import com.google.protobuf.Timestamp;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import mc.weavery.loom.region.Lease;
@@ -21,7 +23,14 @@ import mc.weavery.loom.worldstore.v1.WorldDataHeadEntry;
 import mc.weavery.loom.worldstore.v1.WorldDataReceipt;
 import mc.weavery.loom.worldstore.v1.WorldHead;
 import mc.weavery.loom.worldstore.v1.WorldStoreServiceGrpc;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.datafix.DataFixTypes;
+import net.minecraft.util.datafix.DataFixers;
+import net.minecraft.world.level.saveddata.SavedData;
+import net.minecraft.world.level.saveddata.SavedDataType;
+import net.minecraft.world.level.storage.SavedDataStorage;
 import net.minecraft.nbt.NbtIo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -53,6 +62,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -139,6 +149,14 @@ final class LoomWorldDataSavedDataTest {
         return out.toByteArray();
     }
 
+    private static byte[] emptyDataNbt() throws IOException {
+        CompoundTag root = new CompoundTag();
+        root.put("data", new CompoundTag());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        NbtIo.writeCompressed(root, out);
+        return out.toByteArray();
+    }
+
     private static Properties markerProperties(Path file, String name) throws IOException {
         Properties properties = new Properties();
         try (var reader = Files.newBufferedReader(LoomWorldData.markerPathFor(file, name),
@@ -148,6 +166,33 @@ final class LoomWorldDataSavedDataTest {
         return properties;
     }
 
+    private static final SavedDataType<TestSavedData> TEST_WEATHER_TYPE = new SavedDataType<>(
+            Identifier.withDefaultNamespace("weather"),
+            () -> new TestSavedData(""),
+            CompoundTag.CODEC.xmap(tag -> new TestSavedData(tag.getStringOr("value", "")), data -> {
+                CompoundTag tag = new CompoundTag();
+                tag.putString("value", data.value);
+                return tag;
+            }),
+            DataFixTypes.SAVED_DATA_WEATHER);
+
+    private static final class TestSavedData extends SavedData {
+        String value;
+
+        TestSavedData(final String value) {
+            this.value = value;
+        }
+    }
+
+    private SavedDataStorage storage(final Path dataFolder, final LoomWorldData.SavedDataContext context) {
+        final SavedDataStorage storage = new SavedDataStorage(dataFolder, DataFixers.getDataFixer(),
+                RegistryAccess.EMPTY);
+        if (context != null) {
+            storage.loomAttachWorldData(context);
+        }
+        return storage;
+    }
+
     @Test
     void savedDataAllowlistMatchesSourcePathsAndConfigDefaults() {
         ShreddedPaperConfiguration.Loom defaults = new ShreddedPaperConfiguration().new Loom();
@@ -155,6 +200,10 @@ final class LoomWorldDataSavedDataTest {
         assertTrue(defaults.worldDataSaveddataExtraAllowlist.isEmpty());
 
         assertTrue(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains(GLOBAL_CLOCK));
+        assertTrue(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains("minecraft:scoreboard"));
+        assertTrue(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains("minecraft:custom_boss_events"));
+        assertTrue(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains("minecraft:random_sequences"));
+        assertTrue(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains("minecraft:stopwatches"));
         assertFalse(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains(GAME_RULES));
         assertFalse(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains(WEATHER));
         assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains(GAME_RULES));
@@ -162,9 +211,25 @@ final class LoomWorldDataSavedDataTest {
         assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains(GLOBAL_CLOCK));
         assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:world_border"));
         assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:ender_dragon_fight"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:raids"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:wandering_trader"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:scheduled_events"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:chunk_tickets"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:world_gen_settings"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:level_overrides"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:metadata"));
+        assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:persistent_data_container"));
         assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:maps/0"));
         assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:command_storage"));
-        assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:persistent_data_container"));
+
+        // The built-in M2 allowlist is 5 global + 12 per-dimension ids; three dimensions need 41 queue
+        // keys. The default asynchronous queue bound must cover that whole default set.
+        assertEquals(5, LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.size());
+        assertEquals(12, LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.size());
+        assertEquals(64, defaults.worldDataMaxPendingPublishes);
+        assertTrue(defaults.worldDataMaxPendingPublishes >= LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.size()
+                + LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.size() * 3);
+        assertEquals(64 * 1024 * 1024, defaults.worldDataMaxPendingBytes);
 
         assertEquals("data/minecraft/world_clocks.dat", LoomWorldData.globalSavedDataRelativePath(GLOBAL_CLOCK));
         assertEquals("dimensions/minecraft/the_nether/data/minecraft/game_rules.dat",
@@ -179,11 +244,11 @@ final class LoomWorldDataSavedDataTest {
                 LoomWorldData.markerPathFor(clock, "data/minecraft/world_clocks.dat"));
 
         ShreddedPaperConfiguration.Loom extra = config(true);
-        extra.worldDataSaveddataExtraAllowlist = Set.of("dimension:minecraft:raids",
+        extra.worldDataSaveddataExtraAllowlist = Set.of("dimension:minecraft:custom_dimension_state",
                 "global:minecraft:custom_state");
         LoomWorldData.Settings settings = settings(extra);
         assertTrue(settings.savedDataEnabled());
-        assertTrue(settings.savedDataDimensionAllowlist().contains("minecraft:raids"));
+        assertTrue(settings.savedDataDimensionAllowlist().contains("minecraft:custom_dimension_state"));
         assertTrue(settings.savedDataGlobalAllowlist().contains("minecraft:custom_state"));
         assertTrue(settings.savedDataDimensionAllowlist().contains(GAME_RULES),
                 "extra allowlist must extend, not replace, the built-in allowlist");
@@ -408,8 +473,8 @@ final class LoomWorldDataSavedDataTest {
         assertFalse(Files.exists(LoomWorldData.markerPathFor(clock, "data/minecraft/world_clocks.dat")));
 
         byte[] valid = nbt("clock");
-        Path scoreboard = path("data/minecraft/scoreboard.dat");
-        assertTrue(LoomWorldData.afterSavedDataWrite(global, scoreboard, "minecraft:scoreboard", valid, true),
+        Path commandStorage = path("data/minecraft/command_storage.dat");
+        assertTrue(LoomWorldData.afterSavedDataWrite(global, commandStorage, "minecraft:command_storage", valid, true),
                 "non-allowlisted SavedData must remain local-only and return true");
         assertEquals(0, authority.commitAttempts.size());
 
@@ -425,8 +490,8 @@ final class LoomWorldDataSavedDataTest {
         assertFalse(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains("minecraft:maps/0"));
         assertFalse(LoomWorldData.DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST.contains("minecraft:command_storage"));
         assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:persistent_data_container"));
-        assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:metadata"));
-        assertFalse(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("minecraft:level_overrides"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:metadata"));
+        assertTrue(LoomWorldData.DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST.contains("paper:level_overrides"));
     }
 
     @Test
@@ -563,6 +628,465 @@ final class LoomWorldDataSavedDataTest {
         assertArrayEquals(levelBytes, Files.readAllBytes(level));
     }
 
+    @Test
+    void autosaveGlobalSaveHookSkipsPublishWhenLevelWriteFailedAndStaysInertWhenDisabled() {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        assertFalse(LoomWorldData.afterGlobalSave(null, config, false, false),
+                "a failed level.dat write must not publish the autosave level.dat");
+        assertFalse(LoomWorldData.afterGlobalSave(null, config, true, false));
+        assertEquals(0, authority.commitAttempts.size());
+        assertEquals(0L, authority.renewCalls());
+        ShreddedPaperConfiguration.Loom disabled = new ShreddedPaperConfiguration().new Loom();
+        assertTrue(LoomWorldData.afterGlobalSave(null, disabled, false, false));
+        assertTrue(LoomWorldData.afterGlobalSave(null, disabled, true, true));
+    }
+    @Test
+    void emptyDataCompoundIsAcceptedForSavedData() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        String name = LoomWorldData.globalSavedDataRelativePath(GLOBAL_CLOCK);
+        Path clock = path(name);
+        byte[] empty = emptyDataNbt();
+        write(clock, empty);
+        assertTrue(LoomWorldData.afterSavedDataWrite(globalContext(settings), clock, GLOBAL_CLOCK, empty, true),
+                "an existing but empty data compound must be accepted");
+        assertArrayEquals(empty, authority.record(OVERWORLD, name).payload);
+        Files.delete(clock);
+        Files.delete(LoomWorldData.markerPathFor(clock, name));
+        LoomWorldData.restoreGlobalSavedData(worldRoot, config);
+        assertArrayEquals(empty, Files.readAllBytes(clock));
+    }
+
+    @Test
+    void restoreRecoversMarkerWhenCrashLeftDifferentLengthLocalPayload() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        String name = LoomWorldData.globalSavedDataRelativePath(GLOBAL_CLOCK);
+        Path clock = path(name);
+        byte[] v1 = nbt("v1");
+        byte[] v2 = nbt("a-much-longer-second-payload-value");
+        assertTrue(v1.length != v2.length, "test needs different payload lengths");
+        authority.putRemote(OVERWORLD, name, v1, "node-b");
+        LoomWorldData.restoreGlobalSavedData(worldRoot, config);
+        assertArrayEquals(v1, Files.readAllBytes(clock));
+        assertEquals(v1.length, LoomWorldData.inspectMarker(LoomWorldData.markerPathFor(clock, name), settings, name)
+                .size());
+
+        authority.putRemote(OVERWORLD, name, v2, "node-b");
+        Files.write(clock, v2); // crash window: local data replaced, marker still has v1 size/checksum
+        LoomWorldData.restoreGlobalSavedData(worldRoot, config);
+        assertArrayEquals(v2, Files.readAllBytes(clock));
+        LoomWorldData.MarkerCheck marker = LoomWorldData.inspectMarker(LoomWorldData.markerPathFor(clock, name),
+                settings, name);
+        assertEquals(LoomWorldData.MarkerState.VALID, marker.state());
+        assertEquals(LoomWorldData.sha256Hex(v2), marker.version().checksum());
+        assertEquals(v2.length, marker.size());
+        try (var files = Files.list(clock.getParent())) {
+            assertFalse(files.anyMatch(path -> path.getFileName().toString().contains(".loom-quarantine-")));
+        }
+    }
+
+    @Test
+    void flushPublicationBypassesAsyncQueueBoundsAndIsPrioritised() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataMaxPendingPublishes = 1;
+        config.worldDataMaxPendingBytes = 4096;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        byte[] rules = nbt("rules");
+        byte[] weather = nbt("weather");
+        Path rulesFile = path(rulesName);
+        Path weatherFile = path(weatherName);
+        write(rulesFile, rules);
+        write(weatherFile, weather);
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES, rules, false));
+            Future<Boolean> flush = caller.submit(
+                    () -> LoomWorldData.afterSavedDataWrite(context, weatherFile, WEATHER, weather, true));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (!flush.isDone() && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertFalse(flush.isDone(), "flush publication must wait for the drained queue instead of being rejected");
+            Thread.sleep(200L);
+            gate.countDown();
+            assertTrue(flush.get(15L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+            assertNotNull(authority.record(NETHER, rulesName));
+            assertNotNull(authority.record(NETHER, weatherName));
+            assertEquals(weatherName, authority.commitAttempts.get(0).getName(),
+                    "flush capture should drain before older asynchronous captures");
+            assertEquals(0L, LoomWorldData.rejectedPublishesForTests());
+        } finally {
+            gate.countDown();
+            caller.shutdownNow();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    @Test
+    void productionSaveAndJoinWaitsForLoomPublicationAndPropagatesFailure() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        try {
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            authority.blockNextCommit(name, entered, release);
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            ExecutorService caller = Executors.newSingleThreadExecutor();
+            try {
+                Future<Boolean> result = caller.submit(storage::saveAndJoin);
+                assertTrue(entered.await(10L, TimeUnit.SECONDS));
+                assertFalse(result.isDone(), "production saveAndJoin must wait for Loom publication");
+                release.countDown();
+                assertTrue(result.get(15L, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+                caller.shutdownNow();
+            }
+            Path file = worldRoot.resolve(name);
+            assertArrayEquals(Files.readAllBytes(file), authority.record(NETHER, name).payload);
+            assertEquals(LoomWorldData.MarkerState.VALID,
+                    LoomWorldData.inspectMarker(LoomWorldData.markerPathFor(file, name), settings.withWorld(NETHER),
+                            name).state());
+
+            authority.failCommit(Status.Code.ABORTED, false, name);
+            data.value = "v2";
+            data.setDirty();
+            assertFalse(storage.saveAndJoin(), "flush publication failure must propagate through saveAndJoin");
+            assertTrue(data.isDirty(), "failed flush publication must re-mark the SavedData dirty");
+            authority.clearCommitFailure();
+            assertTrue(storage.saveAndJoin(), "the next saveAndJoin must retry and publish the dirty SavedData");
+            assertArrayEquals(Files.readAllBytes(file), authority.record(NETHER, name).payload);
+        } finally {
+            storage.close();
+        }
+    }
+
+    @Test
+    void productionAsyncPublishFailureRedirtiesAndNextFlushRetries() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        try {
+            authority.failCommit(Status.Code.UNAVAILABLE, false, name);
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            assertTrue(storage.scheduleSave().join());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+            while (!data.isDirty() && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(5000L));
+            assertTrue(data.isDirty(), "async publish failure must re-dirty the SavedData");
+            assertFalse(Files.exists(LoomWorldData.markerPathFor(worldRoot.resolve(name), name)));
+            assertTrue(authority.commitAttempts.size() >= 1);
+            authority.clearCommitFailure();
+            assertTrue(storage.saveAndJoin(), "flush must re-publish dirty data after an async failure");
+            assertArrayEquals(Files.readAllBytes(worldRoot.resolve(name)), authority.record(NETHER, name).payload);
+            assertEquals(1L, authority.record(NETHER, name).receipt().getSequence());
+        } finally {
+            storage.close();
+        }
+    }
+
+    @Test
+    void productionSaveAndJoinWaitsForInFlightAsyncPublication() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            authority.blockNextCommit(name, entered, release);
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            assertTrue(storage.scheduleSave().join());
+            assertTrue(entered.await(10L, TimeUnit.SECONDS));
+            Future<Boolean> flush = caller.submit(storage::saveAndJoin);
+            Thread.sleep(200L);
+            assertFalse(flush.isDone(), "saveAndJoin must wait for an in-flight async publication");
+            release.countDown();
+            assertTrue(flush.get(15L, TimeUnit.SECONDS));
+            assertArrayEquals(Files.readAllBytes(worldRoot.resolve(name)), authority.record(NETHER, name).payload);
+        } finally {
+            release.countDown();
+            caller.shutdownNow();
+            storage.close();
+        }
+    }
+
+    @Test
+    void flushWaitsForScheduledAsyncWriteCycleBeforeReturning() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        CountDownLatch writeEntered = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        CountDownLatch commitEntered = new CountDownLatch(1);
+        CountDownLatch releaseCommit = new CountDownLatch(1);
+        SavedDataStorage.loomTestWriteHook = path -> {
+            writeEntered.countDown();
+            try {
+                releaseWrite.await(10L, TimeUnit.SECONDS);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            authority.blockNextCommit(name, commitEntered, releaseCommit);
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            CompletableFuture<Boolean> scheduled = storage.scheduleSave();
+            assertTrue(writeEntered.await(10L, TimeUnit.SECONDS), "async save cycle must reach the local write");
+            Future<Boolean> flush = caller.submit(storage::saveAndJoin);
+            Thread.sleep(200L);
+            assertFalse(flush.isDone(),
+                    "saveAndJoin must wait for a scheduled async cycle that has not written or published yet");
+            releaseWrite.countDown();
+            assertTrue(commitEntered.await(10L, TimeUnit.SECONDS),
+                    "the scheduled cycle must publish after its local write");
+            assertFalse(flush.isDone(), "saveAndJoin must wait for the scheduled cycle's publication");
+            releaseCommit.countDown();
+            assertTrue(flush.get(15L, TimeUnit.SECONDS));
+            assertTrue(scheduled.join());
+            assertArrayEquals(Files.readAllBytes(worldRoot.resolve(name)), authority.record(NETHER, name).payload);
+        } finally {
+            SavedDataStorage.loomTestWriteHook = null;
+            releaseWrite.countDown();
+            releaseCommit.countDown();
+            caller.shutdownNow();
+            storage.close();
+        }
+    }
+
+    @Test
+    void workerThreadAsyncPublishFailureIsRetriedByNextSaveCycle() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        try {
+            authority.failCommit(Status.Code.UNAVAILABLE, false, name);
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            assertTrue(storage.scheduleSave().join());
+            // The worker fails the async publication after scheduleSave already completed. This test never
+            // reads SavedData#isDirty from its own thread: the next save cycle itself must observe the
+            // worker-thread failure (published under the storage lock) and retry the dirty data.
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L));
+            Path file = worldRoot.resolve(name);
+            assertFalse(Files.exists(LoomWorldData.markerPathFor(file, name)));
+            authority.clearCommitFailure();
+            assertTrue(storage.saveAndJoin(), "the next save cycle must re-publish after a worker-thread failure");
+            assertArrayEquals(Files.readAllBytes(file), authority.record(NETHER, name).payload);
+            assertEquals(LoomWorldData.MarkerState.VALID,
+                    LoomWorldData.inspectMarker(LoomWorldData.markerPathFor(file, name), settings.withWorld(NETHER),
+                            name).state());
+        } finally {
+            storage.close();
+        }
+    }
+    @Test
+    void adjacentScheduleSaveCyclesAreSerialisedInEnabledAndDisabledModes() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        SavedDataStorage.loomTestWriteHook = path -> {
+            int current = active.incrementAndGet();
+            maxActive.accumulateAndGet(current, Math::max);
+            try {
+                Thread.sleep(150L);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+            }
+            active.decrementAndGet();
+        };
+        try {
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            CompletableFuture<Boolean> first = storage.scheduleSave();
+            data.value = "v2";
+            data.setDirty();
+            CompletableFuture<Boolean> second = storage.scheduleSave();
+            assertTrue(first.join());
+            assertTrue(second.join());
+            assertEquals(1, maxActive.get(), "adjacent save cycles must not write the same storage concurrently");
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L));
+            Path file = worldRoot.resolve(name);
+            assertNotNull(authority.record(NETHER, name));
+            assertArrayEquals(Files.readAllBytes(file), authority.record(NETHER, name).payload,
+                    "the final local file must not be overwritten by an older save cycle");
+        } finally {
+            SavedDataStorage.loomTestWriteHook = null;
+            storage.close();
+        }
+
+        // Same serialisation guarantee on the legacy (integration disabled) path.
+        active.set(0);
+        maxActive.set(0);
+        Path legacyDataFolder = worldRoot.resolve("legacy-data");
+        SavedDataStorage legacy = storage(legacyDataFolder, null);
+        SavedDataStorage.loomTestWriteHook = path -> {
+            int current = active.incrementAndGet();
+            maxActive.accumulateAndGet(current, Math::max);
+            try {
+                Thread.sleep(150L);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+            }
+            active.decrementAndGet();
+        };
+        try {
+            TestSavedData data = new TestSavedData("v1");
+            legacy.set(TEST_WEATHER_TYPE, data);
+            CompletableFuture<Boolean> first = legacy.scheduleSave();
+            data.value = "v2";
+            data.setDirty();
+            CompletableFuture<Boolean> second = legacy.scheduleSave();
+            assertTrue(first.join());
+            assertTrue(second.join());
+            assertEquals(1, maxActive.get(), "legacy writes must also be serialized per storage");
+            assertTrue(Files.isRegularFile(legacyDataFolder.resolve("minecraft/weather.dat")));
+        } finally {
+            SavedDataStorage.loomTestWriteHook = null;
+            legacy.close();
+        }
+    }
+
+    @Test
+    void disabledStoragePreservesLegacySwallowAndReturnBehavior() throws Exception {
+        Path blocked = worldRoot.resolve("blocked-data");
+        Files.writeString(blocked, "regular-file-not-a-directory");
+        SavedDataStorage storage = storage(blocked, null);
+        try {
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_WEATHER_TYPE, data);
+            assertTrue(storage.saveAndJoin(), "disabled integration keeps legacy swallowed-write success");
+            assertTrue(Files.isRegularFile(blocked));
+        } finally {
+            storage.close();
+        }
+    }
+
+    @Test
+    void shutdownDropsCapturesAcrossWorldsAndClosesKeepers() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext global = globalContext(settings);
+        LoomWorldData.SavedDataContext dimension = dimensionContext(settings, NETHER);
+        String clockName = LoomWorldData.globalSavedDataRelativePath(GLOBAL_CLOCK);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        byte[] clock = nbt("clock");
+        byte[] rules = nbt("rules");
+        Path clockFile = path(clockName);
+        Path rulesFile = path(rulesName);
+        write(clockFile, clock);
+        write(rulesFile, rules);
+        // Create keepers for both world keys before shutdown.
+        assertTrue(LoomWorldData.afterSavedDataWrite(global, clockFile, GLOBAL_CLOCK, clock, true));
+        assertTrue(LoomWorldData.afterSavedDataWrite(dimension, rulesFile, GAME_RULES, rules, true));
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        try {
+            byte[] clock2 = nbt("clock2");
+            byte[] rules2 = nbt("rules2");
+            CompletableFuture<Boolean> globalCapture = LoomWorldData.submitSavedDataWrite(global, clockFile,
+                    GLOBAL_CLOCK, clock2, false);
+            CompletableFuture<Boolean> dimensionCapture = LoomWorldData.submitSavedDataWrite(dimension, rulesFile,
+                    GAME_RULES, rules2, false);
+            assertFalse(globalCapture.isDone());
+            assertFalse(dimensionCapture.isDone());
+            LoomWorldData.shutdown();
+            LoomWorldData.shutdown();
+            assertTrue(globalCapture.isDone());
+            assertFalse(globalCapture.get(1L, TimeUnit.SECONDS));
+            assertTrue(dimensionCapture.isDone());
+            assertFalse(dimensionCapture.get(1L, TimeUnit.SECONDS));
+            assertFalse(LoomWorldData.submitSavedDataWrite(global, clockFile, GLOBAL_CLOCK, clock2, false)
+                    .get(1L, TimeUnit.SECONDS), "submissions after shutdown must fail closed");
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    @Test
+    void leaseKeeperTransientFailuresPreserveValidCurrentLease() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, java.time.Clock.systemUTC(), false);
+        try {
+            Lease lease = keeper.ensureFresh();
+            assertEquals(7L, lease.epoch());
+            assertNotNull(keeper.current());
+            authority.failRenew(Status.Code.UNAVAILABLE);
+            assertThrows(StatusRuntimeException.class, keeper::ensureFresh);
+            assertNotNull(keeper.current(), "transient renew failure must preserve a valid current lease");
+            assertEquals(0L, keeper.lostCountForTests());
+            authority.clearRenewFailure();
+            authority.failAcquire(Status.Code.UNAVAILABLE);
+            assertThrows(StatusRuntimeException.class, keeper::ensureFresh);
+            assertNotNull(keeper.current(), "transient acquire failure must preserve a valid current lease");
+            assertEquals(0L, keeper.lostCountForTests());
+            authority.clearAcquireFailure();
+            assertNotNull(keeper.ensureFresh());
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
+    void leaseKeeperHeartbeatHonoursConfiguredSubHundredMillisecondInterval() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.leaseDurationMillis = 1000;
+        config.renewalIntervalMillis = 20;
+        config.renewalMarginMillis = 50;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, java.time.Clock.systemUTC(), true);
+        try {
+            assertNotNull(keeper.ensureFresh());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+            while (authority.renewCalls() < 2L && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertTrue(authority.renewCalls() >= 2L,
+                    "heartbeat must renew at the configured sub-100ms interval before expiry");
+            assertEquals(0L, keeper.lostCountForTests());
+            assertNotNull(keeper.current());
+        } finally {
+            keeper.close();
+        }
+    }
+
     private static UUID uuid(ByteString value) {
         byte[] bytes = value.toByteArray();
         long most = 0L;
@@ -583,7 +1107,10 @@ final class LoomWorldDataSavedDataTest {
         private final List<String> acquiredRegions = new CopyOnWriteArrayList<>();
         private final List<CommitWorldDataRequest> commitAttempts = new CopyOnWriteArrayList<>();
         private final AtomicLong worldVersion = new AtomicLong();
+        private final AtomicLong renewCalls = new AtomicLong();
         private final Object lock = new Object();
+        private volatile Status.Code acquireFailure;
+        private volatile Status.Code renewFailure;
         private volatile Status.Code commitFailure;
         private volatile boolean commitFailureAfterApply;
         private volatile String commitFailureName;
@@ -636,6 +1163,26 @@ final class LoomWorldDataSavedDataTest {
             }
         }
 
+        long renewCalls() {
+            return this.renewCalls.get();
+        }
+
+        void failAcquire(Status.Code code) {
+            this.acquireFailure = code;
+        }
+
+        void clearAcquireFailure() {
+            this.acquireFailure = null;
+        }
+
+        void failRenew(Status.Code code) {
+            this.renewFailure = code;
+        }
+
+        void clearRenewFailure() {
+            this.renewFailure = null;
+        }
+
         void failCommit(Status.Code code, boolean afterApply, String name) {
             this.commitFailure = code;
             this.commitFailureAfterApply = afterApply;
@@ -679,6 +1226,11 @@ final class LoomWorldDataSavedDataTest {
                     observer.onError(Status.PERMISSION_DENIED.withDescription("node mismatch").asRuntimeException());
                     return;
                 }
+                if (acquireFailure != null) {
+                    observer.onError(Status.fromCode(acquireFailure).withDescription("injected acquire failure")
+                            .asRuntimeException());
+                    return;
+                }
                 String region = regionKey(request);
                 Instant now = Instant.now();
                 LeaseState lease;
@@ -711,6 +1263,12 @@ final class LoomWorldDataSavedDataTest {
                 }
                 String region = request.getRegion().getWorld() + "|" + request.getRegion().getX() + "|"
                         + request.getRegion().getZ();
+                renewCalls.incrementAndGet();
+                if (renewFailure != null) {
+                    observer.onError(Status.fromCode(renewFailure).withDescription("injected renew failure")
+                            .asRuntimeException());
+                    return;
+                }
                 Instant now = Instant.now();
                 LeaseState lease;
                 synchronized (lock) {

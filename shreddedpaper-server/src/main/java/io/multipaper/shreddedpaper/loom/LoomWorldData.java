@@ -76,15 +76,26 @@ public final class LoomWorldData {
 
     /** SavedData ids in the global world data directory (data/minecraft/*.dat). */
     static final Set<String> DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST = Set.of(
-            "minecraft:world_clocks");
+            "minecraft:world_clocks",
+            "minecraft:custom_boss_events",
+            "minecraft:random_sequences",
+            "minecraft:scoreboard",
+            "minecraft:stopwatches");
 
     /** SavedData ids inside each dimension world data directory (dimensions/<ns>/<path>/data/minecraft/*.dat). */
     static final Set<String> DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST = Set.of(
+            "minecraft:chunk_tickets",
+            "minecraft:ender_dragon_fight",
             "minecraft:game_rules",
-            "minecraft:world_clocks",
+            "minecraft:raids",
+            "minecraft:scheduled_events",
+            "minecraft:wandering_trader",
             "minecraft:weather",
+            "minecraft:world_clocks",
             "minecraft:world_border",
-            "minecraft:ender_dragon_fight");
+            "minecraft:world_gen_settings",
+            "paper:level_overrides",
+            "paper:metadata");
 
     private static final Pattern CHECKSUM = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern NODE_ID = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
@@ -102,6 +113,7 @@ public final class LoomWorldData {
     private static final Map<String, LoomWorldDataLeaseKeeper> LEASE_KEEPERS = new HashMap<>();
     private static final Map<String, PendingPublish> PENDING_PUBLISHES = new HashMap<>();
     private static boolean publishWorkerScheduled;
+    private static int inFlightPublishes;
     private static long pendingPublishBytes;
     private static long coalescedPublishes;
     private static long rejectedPublishes;
@@ -128,7 +140,7 @@ public final class LoomWorldData {
         } catch (IOException | RuntimeException failure) {
             throw new IOException("invalid compressed NBT: " + failure.getMessage(), failure);
         }
-        if (tag == null || tag.getCompound("data").isEmpty()) {
+        if (tag == null || !(tag.get("data") instanceof CompoundTag)) {
             throw new IOException("SavedData root is missing the data compound");
         }
     };
@@ -294,17 +306,78 @@ public final class LoomWorldData {
             return true;
         }
         final Settings settings = context.settings;
+        final SavedDataWritePlan plan = planSavedDataWrite(context, localFile, savedDataId);
+        if (plan.disposition() == SavedDataWriteDisposition.NOT_MANAGED) {
+            return true;
+        }
+        if (plan.disposition() == SavedDataWriteDisposition.REJECTED) {
+            return false;
+        }
+        return publishOrWait(plan.target(), payload, settings, flush);
+    }
+
+    /**
+     * Returns a future completed with the real publication result for one SavedData write. The
+     * patched SavedDataStorage uses this for asynchronous (flush=false) saves so that a later
+     * publication failure can re-mark the data dirty and be observed by {@code saveAndJoin()}.
+     * Non-managed files and disabled integrations complete immediately with true; validation or
+     * path rejections complete immediately with false.
+     */
+    public static CompletableFuture<Boolean> submitSavedDataWrite(SavedDataContext context, Path localFile,
+                                                                  String savedDataId, byte[] payload,
+                                                                  boolean flush) {
+        if (context == null || !context.settings.savedDataEnabled()) {
+            return CompletableFuture.completedFuture(true);
+        }
+        final Settings settings = context.settings;
+        final SavedDataWritePlan plan = planSavedDataWrite(context, localFile, savedDataId);
+        if (plan.disposition() == SavedDataWriteDisposition.NOT_MANAGED) {
+            return CompletableFuture.completedFuture(true);
+        }
+        if (plan.disposition() == SavedDataWriteDisposition.REJECTED) {
+            return CompletableFuture.completedFuture(false);
+        }
+        final Target target = plan.target();
+        final Settings worldSettings = settings.withWorld(target.world());
+        if (payload == null || payload.length == 0 || payload.length > MAX_PAYLOAD_BYTES) {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={}{} reason=payload_size size={}",
+                    target.world(), logName(target), payload == null ? -1 : payload.length);
+            return CompletableFuture.completedFuture(false);
+        }
+        try {
+            target.validator().validate(payload);
+        } catch (IOException | RuntimeException failure) {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={}{} reason=payload_invalid error={}",
+                    target.world(), logName(target), failure.toString());
+            return CompletableFuture.completedFuture(false);
+        }
+        final PendingCapture capture = enqueueCapture(target, payload, worldSettings, flush);
+        return capture == null ? CompletableFuture.completedFuture(false) : capture.completion;
+    }
+
+    private enum SavedDataWriteDisposition {
+        NOT_MANAGED,
+        REJECTED,
+        TARGET
+    }
+
+    private record SavedDataWritePlan(SavedDataWriteDisposition disposition, Target target) {
+    }
+
+    private static SavedDataWritePlan planSavedDataWrite(SavedDataContext context, Path localFile,
+                                                         String savedDataId) {
+        final Settings settings = context.settings;
         final Set<String> allowlist = context.dimensionStorage
                 ? settings.savedDataDimensionAllowlist() : settings.savedDataGlobalAllowlist();
         if (!allowlist.contains(savedDataId)) {
-            return true;
+            return new SavedDataWritePlan(SavedDataWriteDisposition.NOT_MANAGED, null);
         }
         final Path root = context.worldRoot;
         final Path absolute = localFile.toAbsolutePath().normalize();
         if (!absolute.startsWith(root)) {
             LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} name={} reason=path_outside_world error=file={}",
                     context.worldKey, savedDataId, absolute);
-            return false;
+            return new SavedDataWritePlan(SavedDataWriteDisposition.REJECTED, null);
         }
         final String relative = toPosixRelative(root.relativize(absolute));
         final String expected;
@@ -315,15 +388,15 @@ public final class LoomWorldData {
         } catch (RuntimeException failure) {
             LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} name={} reason=invalid_allowlist error={}",
                     context.worldKey, savedDataId, failure.toString());
-            return false;
+            return new SavedDataWritePlan(SavedDataWriteDisposition.REJECTED, null);
         }
         if (!relative.equals(expected)) {
             LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={} name={} reason=path_mismatch expected={} actual={}",
                     context.worldKey, savedDataId, expected, relative);
-            return false;
+            return new SavedDataWritePlan(SavedDataWriteDisposition.REJECTED, null);
         }
         final Target target = new Target(context.worldKey, relative, absolute, false, false, SAVED_DATA_VALIDATOR);
-        return publishOrWait(target, payload, settings, flush);
+        return new SavedDataWritePlan(SavedDataWriteDisposition.TARGET, target);
     }
 
     /**
@@ -421,8 +494,14 @@ public final class LoomWorldData {
         if (!flush) {
             return submitAsyncPublish(target, payload, worldSettings) != null;
         }
-        final long waitMillis = Math.max(1000L, worldSettings.timeout().toMillis() * 8L);
-        final CompletableFuture<Boolean> future = submitFlushPublish(target, payload, worldSettings);
+        final PendingCapture capture = enqueueCapture(target, payload, worldSettings, true);
+        if (capture == null) {
+            return false;
+        }
+        // Flush captures are prioritised and may exceed the normal async queue bounds; the wait
+        // budget accounts for any captures already queued ahead of this one.
+        final long waitMillis = capture.flushWaitBudgetMillis;
+        final CompletableFuture<Boolean> future = capture.completion;
         try {
             return future.get(waitMillis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException failure) {
@@ -471,11 +550,11 @@ public final class LoomWorldData {
 
     /** Queues a coalesced asynchronous publish; returns null if the bounded queue rejects it. */
     private static PendingCapture submitAsyncPublish(Target target, byte[] payload, Settings settings) {
-        return enqueueCapture(target, payload, settings);
+        return enqueueCapture(target, payload, settings, false);
     }
 
     private static CompletableFuture<Boolean> submitFlushPublish(Target target, byte[] payload, Settings settings) {
-        final PendingCapture capture = enqueueCapture(target, payload, settings);
+        final PendingCapture capture = enqueueCapture(target, payload, settings, true);
         return capture == null ? CompletableFuture.completedFuture(false) : capture.completion;
     }
 
@@ -496,7 +575,7 @@ public final class LoomWorldData {
         return submitFlushPublish(levelTarget(levelDataFile, settings), payload, settings);
     }
 
-    private static PendingCapture enqueueCapture(Target target, byte[] payload, Settings settings) {
+    private static PendingCapture enqueueCapture(Target target, byte[] payload, Settings settings, boolean flush) {
         if (payload == null || payload.length == 0 || payload.length > MAX_PAYLOAD_BYTES) {
             LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={}{} reason=payload_size size={}",
                     target.world(), logName(target), payload == null ? -1 : payload.length);
@@ -525,14 +604,14 @@ public final class LoomWorldData {
             final PendingCapture previous = PENDING_CAPTURES.get(key);
             final long nextBytes = pendingPublishBytes - (previous == null ? 0L : previous.payload.length)
                     + captured.length;
-            if (previous == null && PENDING_CAPTURES.size() >= worldSettings.maxPendingPublishes()) {
+            if (!flush && previous == null && PENDING_CAPTURES.size() >= worldSettings.maxPendingPublishes()) {
                 rejectedPublishes++;
                 LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={}{} reason=max_pending_publishes depth={} coalesced={} rejected={}",
                         target.world(), logName(target), PENDING_CAPTURES.size(), coalescedPublishes,
                         rejectedPublishes);
                 return null;
             }
-            if (nextBytes > worldSettings.maxPendingBytes()) {
+            if (!flush && nextBytes > worldSettings.maxPendingBytes()) {
                 rejectedPublishes++;
                 LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={}{} reason=max_pending_bytes pendingBytes={} nextBytes={} coalesced={} rejected={}",
                         target.world(), logName(target), pendingPublishBytes, nextBytes, coalescedPublishes,
@@ -541,12 +620,17 @@ public final class LoomWorldData {
             }
             final CompletableFuture<Boolean> completion = previous == null
                     ? new CompletableFuture<>() : previous.completion;
+            final boolean flushPriority = flush || (previous != null && previous.flush);
             if (previous != null) {
                 coalescedPublishes++;
                 LOGGER.info("LOOM_WORLD_DATA_PUBLISH_QUEUE_COALESCED world={}{} depth={} pendingBytes={} coalesced={}",
                         target.world(), logName(target), PENDING_CAPTURES.size(), nextBytes, coalescedPublishes);
             }
-            capture = new PendingCapture(key, target, captured, worldSettings, completion);
+            final long queued = PENDING_CAPTURES.size() + 1L;
+            final long budget = Math.max(1000L, worldSettings.timeout().toMillis() * 8L
+                    * Math.max(1L, queued));
+            capture = new PendingCapture(key, target, captured, worldSettings, completion, flushPriority,
+                    Math.min(budget, TimeUnit.MINUTES.toMillis(10L)));
             PENDING_CAPTURES.put(key, capture);
             pendingPublishBytes = nextBytes;
             maxQueuedPublishes = Math.max(maxQueuedPublishes, PENDING_CAPTURES.size());
@@ -586,11 +670,19 @@ public final class LoomWorldData {
                             coalescedPublishes, rejectedPublishes, maxQueuedPublishes);
                     return;
                 }
-                final Iterator<Map.Entry<String, PendingCapture>> iterator = PENDING_CAPTURES.entrySet().iterator();
-                final Map.Entry<String, PendingCapture> entry = iterator.next();
-                next = entry.getValue();
-                iterator.remove();
+                String nextKey = null;
+                for (Map.Entry<String, PendingCapture> entry : PENDING_CAPTURES.entrySet()) {
+                    if (nextKey == null) {
+                        nextKey = entry.getKey();
+                    }
+                    if (entry.getValue().flush) {
+                        nextKey = entry.getKey();
+                        break;
+                    }
+                }
+                next = PENDING_CAPTURES.remove(nextKey);
                 pendingPublishBytes -= next.payload.length;
+                inFlightPublishes++;
             }
             boolean result = false;
             try {
@@ -600,6 +692,10 @@ public final class LoomWorldData {
                         next.target.world(), logName(next.target), failure.toString());
             }
             next.completion.complete(result);
+            synchronized (QUEUE_LOCK) {
+                inFlightPublishes--;
+                QUEUE_LOCK.notifyAll();
+            }
         }
     }
 
@@ -930,19 +1026,6 @@ public final class LoomWorldData {
         }
         final byte[] local = readOptionalFile(file, target.name());
         final String localChecksum = local == null ? null : sha256Hex(local);
-        if (local != null && marker.size() >= 0 && marker.size() != local.length) {
-            quarantineLocal(target);
-            throw failRestore(target, marker, "local_corrupt",
-                    "localSize=" + local.length + " markerSize=" + marker.size());
-        }
-        if (local != null) {
-            try {
-                target.validator().validate(local);
-            } catch (IOException | RuntimeException failure) {
-                quarantineLocal(target);
-                throw failRestore(target, marker, "local_corrupt", "localPayload=" + failure.getMessage());
-            }
-        }
         final RemoteData remote;
         try {
             remote = fetchRemote(settings, target.name());
@@ -1008,6 +1091,10 @@ public final class LoomWorldData {
         }
         final DataVersion applied = marker.version();
         if (!localChecksum.equals(applied.checksum())) {
+            // A crash between replacing the local file and updating its marker is a normal window.
+            // Recover the marker when the local bytes already equal the validated remote payload,
+            // even when the payload (and therefore marker size) changed length. Marker size is
+            // not used as a pre-check so this recovery is reachable for different-length saves.
             if (localChecksum.equals(remoteVersion.checksum()) && applied.version() <= remoteVersion.version()) {
                 writeMarker(markerPath, settings, target.name(), remoteVersion, local.length);
                 LOGGER.warn("LOOM_WORLD_DATA_RESTORE_MARKER_RECOVERED world={}{} version={} checksum={}",
@@ -1017,6 +1104,17 @@ public final class LoomWorldData {
             quarantineLocal(target);
             throw failRestore(target, marker, "local_corrupt",
                     "localChecksum=" + localChecksum + " markerChecksum=" + applied.checksum());
+        }
+        try {
+            target.validator().validate(local);
+        } catch (IOException | RuntimeException failure) {
+            quarantineLocal(target);
+            throw failRestore(target, marker, "local_corrupt", "localPayload=" + failure.getMessage());
+        }
+        if (marker.size() >= 0 && marker.size() != local.length) {
+            quarantineLocal(target);
+            throw failRestore(target, marker, "local_corrupt",
+                    "localSize=" + local.length + " markerSize=" + marker.size());
         }
         if (applied.version() > remoteVersion.version()) {
             throw failRestore(target, marker, "local_ahead",
@@ -1533,25 +1631,51 @@ public final class LoomWorldData {
 
     /** Stops the WorldData anchor keepers and drops any queued asynchronous captures at exit. */
     public static void shutdown() {
+        final int queuedDropped;
         synchronized (QUEUE_LOCK) {
             if (shuttingDown) {
                 return;
             }
             shuttingDown = true;
+            queuedDropped = PENDING_CAPTURES.size();
             for (PendingCapture capture : PENDING_CAPTURES.values()) {
                 capture.completion.complete(false);
             }
             PENDING_CAPTURES.clear();
             pendingPublishBytes = 0L;
+            QUEUE_LOCK.notifyAll();
+        }
+        boolean inFlightTimedOut = false;
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        synchronized (QUEUE_LOCK) {
+            while (inFlightPublishes > 0) {
+                final long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    inFlightTimedOut = true;
+                    break;
+                }
+                try {
+                    QUEUE_LOCK.wait(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    inFlightTimedOut = true;
+                    break;
+                }
+            }
         }
         synchronized (LEASE_LOCK) {
-            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
-                keeper.close();
+            for (Map.Entry<String, LoomWorldDataLeaseKeeper> entry : LEASE_KEEPERS.entrySet()) {
+                try {
+                    entry.getValue().close();
+                } catch (RuntimeException failure) {
+                    LOGGER.error("LOOM_WORLD_DATA_ANCHOR_CLOSE_FAILED world={} error={}",
+                            entry.getKey(), failure.toString());
+                }
             }
             LEASE_KEEPERS.clear();
         }
-        LOGGER.info("LOOM_WORLD_DATA_SHUTDOWN queuedDropped=true coalesced={} rejected={}",
-                coalescedPublishes, rejectedPublishes);
+        LOGGER.info("LOOM_WORLD_DATA_SHUTDOWN queuedDropped={} inFlightTimedOut={} coalesced={} rejected={}",
+                queuedDropped, inFlightTimedOut, coalescedPublishes, rejectedPublishes);
     }
 
     static void resetForTests() {
@@ -1566,6 +1690,7 @@ public final class LoomWorldData {
             }
             PENDING_CAPTURES.clear();
             pendingPublishBytes = 0L;
+            inFlightPublishes = 0;
             coalescedPublishes = 0L;
             rejectedPublishes = 0L;
             maxQueuedPublishes = 0;
@@ -1573,8 +1698,13 @@ public final class LoomWorldData {
             shuttingDown = false;
         }
         synchronized (LEASE_LOCK) {
-            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
-                keeper.close();
+            for (Map.Entry<String, LoomWorldDataLeaseKeeper> entry : LEASE_KEEPERS.entrySet()) {
+                try {
+                    entry.getValue().close();
+                } catch (RuntimeException failure) {
+                    LOGGER.error("LOOM_WORLD_DATA_ANCHOR_CLOSE_FAILED world={} error={}",
+                            entry.getKey(), failure.toString());
+                }
             }
             LEASE_KEEPERS.clear();
         }
@@ -1631,7 +1761,8 @@ public final class LoomWorldData {
     }
 
     private record PendingCapture(String key, Target target, byte[] payload, Settings settings,
-                                  CompletableFuture<Boolean> completion) {
+                                  CompletableFuture<Boolean> completion, boolean flush,
+                                  long flushWaitBudgetMillis) {
     }
 
     record Target(String world, String name, Path file, boolean levelData, boolean fallbackAllowed,
@@ -1744,7 +1875,7 @@ public final class LoomWorldData {
         Settings(String sidecarAddress, String nodeId, String world, Duration leaseDuration, Duration timeout,
                  boolean restoreFallback) {
             this(sidecarAddress, nodeId, world, leaseDuration, timeout, restoreFallback,
-                    Duration.ofMillis(2000), Duration.ofMillis(2000), 16, 64 * 1024 * 1024,
+                    Duration.ofMillis(2000), Duration.ofMillis(2000), 64, 64 * 1024 * 1024,
                     false, DEFAULT_GLOBAL_SAVED_DATA_ALLOWLIST, DEFAULT_DIMENSION_SAVED_DATA_ALLOWLIST);
         }
 

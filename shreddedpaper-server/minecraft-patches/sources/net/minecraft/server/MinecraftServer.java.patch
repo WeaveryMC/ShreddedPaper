@@ -87,7 +87,7 @@
          this.forceTicks = true;
          // CraftBukkit end
          ChunkLoadCounter chunkLoadCounter = new ChunkLoadCounter();
-@@ -934,34 +_,53 @@
+@@ -934,34 +_,62 @@
      }
      public boolean saveAllChunks(final boolean silent, final boolean flush, final boolean force, final boolean close) {
          // Paper end - add close param
@@ -119,29 +119,37 @@
 +    private boolean saveGlobalData(final boolean flush, final boolean publishLevelData) {
          this.scoreboard.storeToSaveDataIfDirty(this.getDataStorage().computeIfAbsent(ScoreboardSaveData.TYPE));
          // Paper end - split out global level data
++        final io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.Loom loomConfig = io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get() == null ? null : io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom;
++        final boolean worldDataEnabled = loomConfig != null && loomConfig.worldDataEnabled;
          GameProfile singleplayerProfile = this.getSingleplayerProfile();
 -        this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
-+        boolean levelDataSaved;
-+        try {
-+            levelDataSaved = this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
-+        } catch (RuntimeException failure) {
-+            LOGGER.error("Failed to save level data", failure);
-+            levelDataSaved = false;
++        boolean levelDataSaved = true;
++        if (worldDataEnabled) {
++            try {
++                levelDataSaved = this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
++            } catch (RuntimeException failure) {
++                LOGGER.error("Failed to save level data", failure);
++                levelDataSaved = false;
++            }
++        } else {
++            // ShreddedPaper - preserve legacy return/exception behavior when WorldData is disabled
++            this.storageSource.saveDataTag(this.worldData, singleplayerProfile == null ? null : singleplayerProfile.id());
 +        }
-+        boolean savedDataOk;
++        boolean savedDataOk = true;
          if (flush) {
 -            this.savedDataStorage.saveAndJoin();
-+            savedDataOk = this.savedDataStorage.saveAndJoin();
++            final boolean savedDataResult = this.savedDataStorage.saveAndJoin();
++            if (worldDataEnabled) {
++                savedDataOk = savedDataResult;
++            }
          } else {
              this.savedDataStorage.scheduleSave();
--        }
+         }
 -        // Paper - split out global level data
 -    }
-+            savedDataOk = true;
-+        }
-+        boolean saved = levelDataSaved && savedDataOk;
-+        if (publishLevelData) {
-+            saved = io.multipaper.shreddedpaper.loom.LoomWorldData.afterGlobalSave(this, io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom, flush, saved);
++        boolean saved = worldDataEnabled ? (levelDataSaved && savedDataOk) : true;
++        if (publishLevelData && worldDataEnabled) {
++            saved = io.multipaper.shreddedpaper.loom.LoomWorldData.afterGlobalSave(this, loomConfig, flush, saved);
 +        }
 +        return saved;
 +    }

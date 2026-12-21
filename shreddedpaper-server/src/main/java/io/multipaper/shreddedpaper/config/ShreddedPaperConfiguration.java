@@ -90,8 +90,8 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 enabled automatically. Default empty.
                 """)
         public Set<String> worldDataSaveddataExtraAllowlist = Set.of();
-        @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The queue coalesces repeated saves of the same file to the latest exact bytes; new keys beyond this bound are rejected/fail-closed. Default 16.")
-        public int worldDataMaxPendingPublishes = 16;
+        @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The built-in SavedData allowlist is 5 global files plus 12 per-dimension files, so 3 dimensions (overworld/nether/end) use 41 keys; the default 64 covers that set. The queue coalesces repeated saves of the same file to the latest exact bytes; new asynchronous keys beyond this bound are rejected/fail-closed. Flush publications are prioritised and wait for drain outside this bound.")
+        public int worldDataMaxPendingPublishes = 64;
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
         public int worldDataMaxPendingBytes = 64 * 1024 * 1024;
         @Comment("""

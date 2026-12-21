@@ -51,7 +51,7 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
                 thread.setDaemon(true);
                 return thread;
             });
-            long interval = Math.max(100L, settings.renewalInterval().toMillis());
+            long interval = Math.max(1L, settings.renewalInterval().toMillis());
             this.scheduler.scheduleWithFixedDelay(this::renewDue, interval, interval, TimeUnit.MILLISECONDS);
         } else {
             this.scheduler = null;
@@ -74,8 +74,13 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
         try {
             renewed = this.client.renew(this.anchor, acquired.epoch());
         } catch (StatusRuntimeException failure) {
-            markLost("renew_failed", acquired.epoch(),
-                    failure.getStatus().getCode() + " " + failure.getMessage());
+            final Status.Code code = failure.getStatus().getCode();
+            if (isTransient(code) && hasValidCurrent(this.clock.instant())) {
+                LOGGER.warn("LOOM_WORLD_DATA_ANCHOR_OPERATION_RETRY world={} epoch={} operation=renew code={} expiry={}",
+                        this.settings.world(), acquired.epoch(), code, this.current.expiresAt());
+            } else {
+                markLost("renew_failed", acquired.epoch(), code + " " + failure.getMessage());
+            }
             throw failure;
         } catch (RuntimeException failure) {
             markLost("renew_failed", acquired.epoch(), failure.toString());
@@ -109,7 +114,12 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
         } catch (StatusRuntimeException failure) {
             final Status.Code code = failure.getStatus().getCode();
             if (code != Status.Code.FAILED_PRECONDITION && code != Status.Code.ABORTED) {
-                markLost("acquire_failed", currentEpoch(), code + " " + failure.getMessage());
+                if (isTransient(code) && hasValidCurrent(this.clock.instant())) {
+                    LOGGER.warn("LOOM_WORLD_DATA_ANCHOR_OPERATION_RETRY world={} epoch={} operation=acquire code={} expiry={}",
+                            this.settings.world(), currentEpoch(), code, this.current.expiresAt());
+                } else {
+                    markLost("acquire_failed", currentEpoch(), code + " " + failure.getMessage());
+                }
                 throw failure;
             }
             final Lease handedOff;
@@ -199,6 +209,12 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
 
     private long currentEpoch() {
         return this.current == null ? 0L : this.current.epoch();
+    }
+
+    private boolean hasValidCurrent(final Instant now) {
+        final Lease lease = this.current;
+        return lease != null && lease.epoch() > 0L && this.settings.nodeId().equals(lease.owner())
+                && lease.state() == Lease.State.LEADER && lease.expiresAt().isAfter(now);
     }
 
     private void markLost(String reason, long epoch, String detail) {
