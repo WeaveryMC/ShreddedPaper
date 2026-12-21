@@ -126,24 +126,64 @@ final class LoomStandbyGateTest {
     }
 
     @Test
-    void gateConfigRejectsWorldDirectoryAndInvalidRanges() {
+    void gateConfigRejectsWorldDirectorySymlinkAndInvalidRanges() throws Exception {
+        final Path worldDirectory = Files.createTempDirectory("loom-standby-world");
+        final Path outsideDirectory = Files.createTempDirectory("loom-standby-outside");
+        final Path worldLink = Files.createSymbolicLink(outsideDirectory.resolve("world-link"), worldDirectory);
         final ShreddedPaperConfiguration.Loom config = new ShreddedPaperConfiguration().new Loom();
         config.standbyEnabled = true;
         config.nodeId = NODE;
-        config.standbyActivationFile = Path.of("world", "standby.activation").toString();
-        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config));
-        config.standbyActivationFile = "loom-standby.activation";
+        config.standbyActivationFile = worldDirectory.resolve("standby.activation").toString();
+        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, worldDirectory));
+        config.standbyActivationFile = worldLink.resolve("standby.activation").toString();
+        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, worldDirectory));
+        config.standbyActivationFile = outsideDirectory.resolve("standby.activation").toString();
         config.standbyPollMillis = 10;
-        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config));
+        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, worldDirectory));
         config.standbyPollMillis = 200;
         config.standbyWaitTimeoutMillis = -1;
-        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config));
+        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, worldDirectory));
         config.standbyWaitTimeoutMillis = 0;
         config.standbyWaitLogIntervalMillis = 500;
-        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config));
+        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, worldDirectory));
         config.standbyWaitLogIntervalMillis = 30_000;
         config.standbyUnit = " ";
-        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config));
+        assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, worldDirectory));
+        config.standbyUnit = UNIT;
+        assertEquals(outsideDirectory.toRealPath().resolve("standby.activation").toString(),
+                LoomStandbyGate.gateFromConfig(config, worldDirectory).activationFile());
+    }
+
+    @Test
+    void usedNonceEntriesAreParsedByFirstFieldAndPersistedDurably() throws Exception {
+        final Path directory = Files.createTempDirectory("loom-standby-used");
+        final Path usedFile = directory.resolve("standby.activation.used");
+        Files.writeString(usedFile, NONCE + " 123 456\nother 1 2\n", StandardCharsets.UTF_8);
+        final var parsed = LoomStandbyGate.readUsedNonces(usedFile);
+        assertTrue(parsed.contains(NONCE));
+        assertTrue(parsed.contains("other"));
+        assertFalse(parsed.contains(NONCE + " 123 456"));
+        final Path second = directory.resolve("second.used");
+        final LoomStandbyGate.Token token = new LoomStandbyGate.Token(NODE, NODE, UNIT, 3L, 2L, NONCE, NOW, 30000L);
+        assertTrue(LoomStandbyGate.recordUsedNonce(second, token));
+        assertTrue(LoomStandbyGate.readUsedNonces(second).contains(NONCE));
+        final Path unreadable = directory.resolve("unreadable.used");
+        Files.createDirectory(unreadable);
+        assertThrows(IllegalStateException.class, () -> LoomStandbyGate.readUsedNonces(unreadable));
+    }
+
+    @Test
+    void awaitActivationTimesOutAndFailsClosedWithoutToken() throws Exception {
+        final Path directory = Files.createTempDirectory("loom-standby-timeout");
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            final Future<?> future = executor.submit(() -> LoomStandbyGate.awaitActivation(gate(directory, 50, 150, 1000)));
+            final ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> future.get(5, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof IllegalStateException);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

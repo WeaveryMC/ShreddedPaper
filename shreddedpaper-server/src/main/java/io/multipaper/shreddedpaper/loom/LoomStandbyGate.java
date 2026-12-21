@@ -5,6 +5,8 @@ import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import org.slf4j.Logger;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -46,6 +48,7 @@ final class LoomStandbyGate {
     private static final long MAX_FUTURE_SKEW_MILLIS = 5_000L;
     private static final long MAX_TTL_MILLIS = 3_600_000L;
     private static final AtomicBoolean READY = new AtomicBoolean();
+    private static final AtomicBoolean FAILED = new AtomicBoolean();
 
     private LoomStandbyGate() {
     }
@@ -73,23 +76,29 @@ final class LoomStandbyGate {
         READY.set(true);
     }
 
+    /** Suppresses the post_main shutdown-hook failure line after a gate/Main restore failure was logged. */
+    static void markFailed() {
+        FAILED.set(true);
+    }
+
     /** Builds and validates the gate from configuration, then blocks until activation. */
-    static void awaitActivation(ShreddedPaperConfiguration.Loom config) {
+    static void awaitActivation(ShreddedPaperConfiguration.Loom config, Path worldRoot) {
         if (config == null || !config.standbyEnabled) {
             return;
         }
-        final Gate gate = gateFromConfig(config);
+        final Gate gate = gateFromConfig(config, worldRoot);
         awaitActivation(gate);
         READY.set(false);
+        FAILED.set(false);
         final String nodeId = gate.nodeId();
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            if (!READY.get()) {
+            if (!READY.get() && !FAILED.get()) {
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=post_main exit_before_ready=true", nodeId);
             }
         }, "loom-standby-exit-check"));
     }
 
-    static Gate gateFromConfig(ShreddedPaperConfiguration.Loom config) {
+    static Gate gateFromConfig(ShreddedPaperConfiguration.Loom config, Path worldRoot) {
         final String nodeId = config.nodeId == null ? "" : config.nodeId;
         if (nodeId.isBlank()) {
             throw new IllegalArgumentException("loom.standby-enabled requires a non-empty loom.node-id");
@@ -110,10 +119,12 @@ final class LoomStandbyGate {
         if (config.standbyWaitLogIntervalMillis < 1000 || config.standbyWaitLogIntervalMillis > 3_600_000) {
             throw new IllegalArgumentException("loom.standby-wait-log-interval-millis must be 1000..3600000");
         }
-        final Path tokenPath = Path.of(config.standbyActivationFile).toAbsolutePath().normalize();
-        final Path worldDirectory = Path.of("world").toAbsolutePath().normalize();
-        if (tokenPath.startsWith(worldDirectory)) {
-            throw new IllegalArgumentException("loom.standby-activation-file must be outside the world directory: " + tokenPath);
+        final Path tokenPath = canonicalPath(Path.of(config.standbyActivationFile));
+        if (worldRoot != null) {
+            final Path worldDirectory = canonicalPath(worldRoot);
+            if (tokenPath.startsWith(worldDirectory)) {
+                throw new IllegalArgumentException("loom.standby-activation-file must be outside the world directory " + worldDirectory + ": " + tokenPath);
+            }
         }
         return new Gate(nodeId, unit, tokenPath.toString(), config.standbyPollMillis,
                 config.standbyWaitTimeoutMillis, config.standbyWaitLogIntervalMillis);
@@ -180,7 +191,8 @@ final class LoomStandbyGate {
         }
     }
 
-    private static Set<String> readUsedNonces(Path usedFile) {
+    /** Reads consumed nonces (first whitespace field of each line); an unreadable existing file fails closed. */
+    static Set<String> readUsedNonces(Path usedFile) {
         final Set<String> used = new HashSet<>();
         if (!Files.exists(usedFile)) {
             return used;
@@ -193,21 +205,52 @@ final class LoomStandbyGate {
                 }
             }
         } catch (IOException failure) {
-            LOGGER.warn("LOOM_STANDBY_USED_NONCE_READ_FAILED file={} error={}", usedFile, failure.toString());
+            LOGGER.error("LOOM_STANDBY_USED_NONCE_READ_FAILED file={} error={}", usedFile, failure.toString());
+            throw new IllegalStateException("standby used-nonce file is unreadable; refusing activation: " + usedFile, failure);
         }
         return used;
     }
 
-    private static boolean recordUsedNonce(Path usedFile, Token token) {
-        try {
-            final String line = token.nonce() + " " + token.issuedAtMillis() + " " + System.currentTimeMillis() + "\n";
-            Files.writeString(usedFile, line, StandardCharsets.UTF_8, StandardOpenOption.CREATE,
-                    StandardOpenOption.APPEND, StandardOpenOption.WRITE);
-            return true;
+    /** Appends a consumed nonce and fsyncs the file (and parent directory) before activation proceeds. */
+    static boolean recordUsedNonce(Path usedFile, Token token) {
+        final String line = token.nonce() + " " + token.issuedAtMillis() + " " + System.currentTimeMillis() + "\n";
+        try (FileChannel channel = FileChannel.open(usedFile, StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+            final ByteBuffer buffer = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
+            }
+            channel.force(true);
         } catch (IOException failure) {
             LOGGER.warn("LOOM_STANDBY_USED_NONCE_WRITE_FAILED file={} nonce={} error={}", usedFile, token.nonce(),
                     failure.toString());
             return false;
+        }
+        final Path directory = usedFile.getParent();
+        if (directory != null) {
+            try (FileChannel handle = FileChannel.open(directory, StandardOpenOption.READ)) {
+                handle.force(true);
+            } catch (IOException | UnsupportedOperationException ignored) {
+                // Directory fsync is best effort on filesystems that do not expose it.
+            }
+        }
+        return true;
+    }
+
+    private static Path canonicalPath(Path path) {
+        try {
+            return path.toRealPath();
+        } catch (IOException missing) {
+            final Path absolute = path.toAbsolutePath().normalize();
+            final Path parent = absolute.getParent();
+            if (parent != null) {
+                try {
+                    return parent.toRealPath().resolve(absolute.getFileName());
+                } catch (IOException ignored) {
+                    // Fall through to the normalized absolute path.
+                }
+            }
+            return absolute;
         }
     }
 
