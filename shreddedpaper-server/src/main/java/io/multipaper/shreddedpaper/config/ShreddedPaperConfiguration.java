@@ -148,11 +148,11 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 after gameplay admission/READY, so the first joining player does not pay the
                 initial chunk-load cost. Only the spawn centers admitted for this node are warmed
                 (non-owned Regions are never loaded); the task never delays READY. Players far
-                from those centers are not pre-warmed. Default true; default radius 2 loads a
-                5x5 chunk square around the spawn chunk of each admitted target (25 chunks per
-                target, overworld only by default).
+                from those centers are not pre-warmed. Default false (enable explicitly for A/B;
+                one overworld radius-2 warmup loads a 5x5 chunk square around the spawn chunk of
+                each admitted target, 25 chunks).
                 """)
-        public boolean joinWarmupEnabled = true;
+        public boolean joinWarmupEnabled = false;
         @Comment("Radius in chunks (0-4) around the spawn chunk of each admitted target for join warmup. Default 2.")
         public int joinWarmupRadius = 2;
         @Comment("Worlds eligible for join warmup (default only minecraft:overworld). Leave empty to disable warming without disabling the feature.")

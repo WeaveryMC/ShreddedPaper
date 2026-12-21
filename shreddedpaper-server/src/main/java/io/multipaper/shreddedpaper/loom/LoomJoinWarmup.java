@@ -102,9 +102,12 @@ public final class LoomJoinWarmup {
         }
         LOGGER.info("LOOM_JOIN_WARMUP_TICKETS targets={} scheduled={} radius={} chunks_per_target={}",
                 targets.size(), warmed.size(), radius, chunkCount(radius));
-        if (!warmed.isEmpty()) {
-            poll(server, warmed, radius, startedNanos, startedNanos + MAX_WAIT_NANOS);
+        if (warmed.isEmpty()) {
+            LOGGER.info("LOOM_JOIN_WARMUP_DONE targets={} chunks=0 loaded=0 waited_ms={} completed=false reason=no_tickets",
+                    targets.size(), java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos));
+            return;
         }
+        poll(server, warmed, radius, startedNanos, startedNanos + MAX_WAIT_NANOS);
     }
 
     private static void poll(MinecraftServer server, List<WarmTarget> targets, int radius,
@@ -124,10 +127,10 @@ public final class LoomJoinWarmup {
             }
         }
         if (loaded >= total || System.nanoTime() >= deadlineNanos) {
-            LOGGER.info("LOOM_JOIN_WARMUP_DONE targets={} chunks={} loaded={} waited_ms={} completed={}",
+            LOGGER.info("LOOM_JOIN_WARMUP_DONE targets={} chunks={} loaded={} waited_ms={} completed={} reason={}",
                     targets.size(), total, loaded,
                     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos),
-                    loaded >= total);
+                    loaded >= total, loaded >= total ? "complete" : "timeout");
             return;
         }
         try {
