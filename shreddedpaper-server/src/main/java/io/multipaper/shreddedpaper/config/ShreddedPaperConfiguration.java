@@ -113,6 +113,12 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public String standbyActivationFile = "loom-standby.activation";
         @Comment("Polling interval in milliseconds while waiting for standby activation (50-5000).")
         public int standbyPollMillis = 200;
+        @Comment("Unit name that the standby activation token must match.")
+        public String standbyUnit = "main-region";
+        @Comment("Maximum standby activation wait in milliseconds; 0 waits until activation or process stop (max 86400000).")
+        public long standbyWaitTimeoutMillis = 0;
+        @Comment("Interval in milliseconds between periodic LOOM_STANDBY_WAITING log lines (1000-3600000).")
+        public long standbyWaitLogIntervalMillis = 30000;
         @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The built-in SavedData allowlist is 5 global files plus 12 per-dimension files, so 3 dimensions (overworld/nether/end) use 41 keys; the default 64 covers that set. The queue coalesces repeated saves of the same file to the latest exact bytes; new asynchronous keys beyond this bound are rejected/fail-closed. Flush publications are prioritised and wait for drain outside this bound.")
         public int worldDataMaxPendingPublishes = 64;
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
