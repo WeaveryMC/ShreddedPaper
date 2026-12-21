@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Local two-JVM skeleton for the t21 standby activation gate (N1 pre-activation evidence).
 
+NOT acceptance evidence: this is a local happy-path harness skeleton for N1 and the
+activation/WorldStore-restore ordering fix (ShreddedPaper #67). It is not executed by CI and
+has not been run against the NAS. N2/N4/N5/N7 negative injections remain TODO.
+Requires a jar with the deferred persistent-ticket order fix (PR #67) and Loom with the
+activation-token failover (PR #60/#61): the activation assertions expect
+LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_DEFERRED/_ACTIVATED and READY targets=27.
+
 Starts a local coordinator (placement metadata + authority + WorldStore journal), two sidecars
 (node-a active, node-b pre-started standby with loom.standby-enabled) and two paperclip JVMs.
 Before killing node-a it records N1 evidence for node-b: no WorldData/WorldStore/READY/Done
@@ -32,7 +39,8 @@ MAIN_CENTER = (100, 100)
 ANCHOR_CENTER = (0, 0)
 FORBIDDEN_PRE_ACTIVATION = (
     "LOOM_WORLD_DATA_", "LOOM_WORLDSTORE_", "LOOM_GAMEPLAY_", "Preparing level",
-    "Done (", "Starting minecraft server",
+    "Done (", "Starting minecraft server", "LOOM_STANDBY_ACTIVATION_ACCEPTED",
+    "LOOM_STANDBY_ACTIVATED",
 )
 
 
@@ -122,6 +130,53 @@ def world_snapshot(world_dir):
     return {"exists": True, "files": files}
 
 
+def pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_snapshot):
+    text = (root / "node-b.log").read_text(errors="replace")
+    forbidden = [marker for marker in FORBIDDEN_PRE_ACTIVATION if marker in text]
+    snapshot = world_snapshot(b_dir / "world")
+    world_dir = b_dir / "world"
+    entries = sorted(path.name for path in world_dir.iterdir()) if world_dir.exists() else []
+    return {
+        "waiting_log_present": "LOOM_STANDBY_WAITING" in text,
+        "forbidden_markers": forbidden,
+        "baseline_snapshot": pre_snapshot,
+        "world_snapshot": snapshot,
+        "world_snapshot_unchanged": snapshot == pre_snapshot,
+        "world_entries": entries,
+        "world_has_files": bool(snapshot["files"]),
+        "marker_present": any(world_dir.rglob(".loom-world-data-*")) if world_dir.exists() else False,
+        "level_dat_present": (world_dir / "level.dat").exists(),
+        "token_present": token_file.exists(),
+        "port_listening": not port_refuses(b_port),
+        "server_b_process_alive": server_b.process.poll() is None,
+    }
+
+
+def require_n1(n1, stage):
+    problems = []
+    if not n1["waiting_log_present"]:
+        problems.append("missing LOOM_STANDBY_WAITING")
+    if n1["forbidden_markers"]:
+        problems.append("forbidden markers " + ",".join(n1["forbidden_markers"]))
+    if not n1["world_snapshot_unchanged"]:
+        problems.append("world snapshot changed since baseline")
+    if n1["world_has_files"]:
+        problems.append("world dir has files " + ",".join(sorted(n1["world_snapshot"]["files"])[:5]))
+    if any(entry != "session.lock" for entry in n1["world_entries"]):
+        problems.append("world entries " + ",".join(n1["world_entries"]))
+    if n1["marker_present"] or n1["level_dat_present"]:
+        problems.append("level.dat/marker written before activation")
+    if n1["token_present"]:
+        problems.append("activation token present before failover")
+    if n1["port_listening"]:
+        problems.append("server port listening before activation")
+    if not n1["server_b_process_alive"]:
+        problems.append("standby process not alive")
+    if problems:
+        raise RuntimeError("N1 pre-activation evidence failed " + stage + ": " + "; ".join(problems)
+                           + " :: " + json.dumps(n1))
+
+
 def build_binaries(loom_dir, root):
     go = shutil.which("go")
     if not go:
@@ -163,6 +218,9 @@ def server_config(node, owned_region, grpc_address, standby=False, activation_fi
         "  lease-duration-millis: 30000",
         "  rpc-timeout-millis: 5000",
         "  world-store-auto-restore-timeout-millis: 120000",
+        "  world-data-enabled: true",
+        "  world-data-world: 'minecraft:overworld'",
+        "  world-data-saveddata-enabled: true",
     ]
     if standby:
         lines += [
@@ -170,7 +228,7 @@ def server_config(node, owned_region, grpc_address, standby=False, activation_fi
             f"  standby-activation-file: '{activation_file}'",
             "  standby-unit: main-region",
             "  standby-poll-millis: 100",
-            "  standby-wait-timeout-millis: 120000",
+            "  standby-wait-timeout-millis: 600000",
             "  standby-wait-log-interval-millis: 5000",
         ]
     lines += [
@@ -185,7 +243,34 @@ def run(args):
     evidence = Path(args.evidence_dir).resolve() if args.evidence_dir else root / "evidence"
     evidence.mkdir(parents=True, exist_ok=True)
     children = []
-    summary = {"result": "FAIL", "checks": [], "n1": {}}
+    summary = {"result": "FAIL", "checks": [], "n1": {},
+               "acceptance_evidence": False,
+               "note": "local N1/activation happy-path harness skeleton; not acceptance evidence; N2/N4/N5/N7 pending"}
+    loom_path = Path(args.loom).resolve()
+    paperclip_path = Path(args.paperclip).resolve()
+    loom_revision = "unknown"
+    loom_dirty = "unknown"
+    try:
+        loom_revision = subprocess.check_output(["git", "-C", str(loom_path), "rev-parse", "HEAD"],
+                                                stderr=subprocess.DEVNULL, timeout=20).decode().strip()
+        loom_dirty = bool(subprocess.check_output(["git", "-C", str(loom_path), "status", "--porcelain"],
+                                                  stderr=subprocess.DEVNULL, timeout=20).decode().strip())
+    except Exception as failure:
+        loom_dirty = "unknown: " + str(failure)
+    try:
+        java_version = subprocess.check_output([args.java, "-version"], stderr=subprocess.STDOUT, timeout=20).decode(errors="replace").splitlines()[0]
+    except Exception as failure:
+        raise RuntimeError("N1 baseline failed: cannot run --java " + args.java + ": " + str(failure))
+    summary["versions"] = {
+        "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "paperclip": str(paperclip_path),
+        "paperclip_sha256": hashlib.sha256(paperclip_path.read_bytes()).hexdigest(),
+        "loom": str(loom_path),
+        "loom_head": loom_revision,
+        "loom_worktree_dirty": loom_dirty,
+        "java": java_version,
+        "python": sys.version.split()[0],
+    }
     def launch(command, log, cwd=None, console=False):
         child = Child(command, log, cwd=cwd, console=console)
         children.append(child)
@@ -199,6 +284,8 @@ def run(args):
         peers = {}
         for name in ("node-a", "node-b"):
             output = subprocess.check_output([binaries["loom-transport"], "id", "--identity", str(keys[name])], timeout=20)
+            if not keys[name].exists():
+                raise RuntimeError("loom-transport id did not create --identity file " + str(keys[name]))
             peers[name] = json.loads(output)["node_id"]
         allow = []
         for name in ("node-a", "node-b"):
@@ -232,32 +319,24 @@ def run(args):
             (directory / "shreddedpaper.yml").write_text(
                 server_config(name, "100,100", grpc[name], standby=standby, activation_file=activation))
             command = [args.java, "-Xms256m", "-Xmx2g", "-XX:ActiveProcessorCount=4",
-                       "-jar", str(Path(args.paperclip).resolve()), "--nogui"]
-            return directory, port, activation, launch(command, root / f"{name}.log", cwd=directory, console=True)
+                       "-jar", str(paperclip_path), "--nogui"]
+            return directory, port, activation, command
 
-        b_dir, b_port, token_file, server_b = prepare_server("node-b", standby=True)
+        b_dir, b_port, token_file, b_command = prepare_server("node-b", standby=True)
+        pre_b_snapshot = world_snapshot(b_dir / "world")
+        if token_file.exists():
+            raise RuntimeError("N1 baseline failed: activation token exists before node-b start")
+        server_b = launch(b_command, root / "node-b.log", cwd=b_dir, console=True)
         server_b.wait_line(re.compile(r"LOOM_STANDBY_WAITING"), 180)
         time.sleep(1.0)
-        text_b = (root / "node-b.log").read_text(errors="replace")
-        forbidden = [marker for marker in FORBIDDEN_PRE_ACTIVATION if marker in text_b]
-        snapshot = world_snapshot(b_dir / "world")
-        n1 = {
-            "waiting_log_present": "LOOM_STANDBY_WAITING" in text_b,
-            "forbidden_markers": forbidden,
-            "world_snapshot": snapshot,
-            "world_has_files": bool(snapshot["files"]),
-            "marker_present": any((b_dir / "world").rglob(".loom-world-data-*")) if (b_dir / "world").exists() else False,
-            "level_dat_present": (b_dir / "world" / "level.dat").exists(),
-            "port_listening": not port_refuses(b_port),
-            "server_b_process_alive": server_b.process.poll() is None,
-        }
+        n1 = pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_b_snapshot)
         summary["n1"] = n1
-        if forbidden or not n1["waiting_log_present"] or n1["port_listening"] or not n1["server_b_process_alive"]:
-            raise RuntimeError("N1 pre-activation evidence failed: " + json.dumps(n1))
+        require_n1(n1, "after WAITING")
         summary["checks"].append("N1:pre-activation-zero-write-and-no-world-startup")
         print("N1 pre-activation evidence recorded", flush=True)
 
-        a_dir, a_port, _, server_a = prepare_server("node-a")
+        a_dir, a_port, _, a_command = prepare_server("node-a")
+        server_a = launch(a_command, root / "node-a.log", cwd=a_dir, console=True)
         server_a.wait_line(re.compile(r"Done \("), 300)
         server_a.wait_line(re.compile(r"LOOM_WORLDSTORE_ONLINE_READY"), 60)
         server_a.command("forceload add 12800 12800")
@@ -291,17 +370,50 @@ def run(args):
         failover_json.write_text(json.dumps(failover_config, indent=2) + "\n")
         supervisor = launch([binaries["loom-failover"], "--config", str(failover_json)], root / "failover.log")
         time.sleep(1.0)
+        pre_kill = pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_b_snapshot)
+        summary["n1_before_kill"] = pre_kill
+        require_n1(pre_kill, "before kill")
         os.kill(server_a.process.pid, signal.SIGKILL)
         started = time.monotonic()
         supervisor.wait_line(re.compile(r"failed over from node-a to node-b"), 150)
         summary["failover_supervisor_seconds"] = round(time.monotonic() - started, 1)
         server_b.wait_line(re.compile(r"LOOM_STANDBY_ACTIVATION_ACCEPTED"), 60)
+        server_b.wait_line(re.compile(r"LOOM_WORLDSTORE_ONLINE_READY targets=27\b"), 150)
         server_b.wait_line(re.compile(r"Done \("), 150)
         summary["node_b_ready_seconds_after_kill"] = round(time.monotonic() - started, 1)
         text_b_after = (root / "node-b.log").read_text(errors="replace")
-        summary["checks"].append("node-b:activation-accepted-and-ready")
-        summary["checks"].append("node-b:worldstore-ready-after-activation")
-        summary["activation_log_lines"] = [line for line in text_b_after.splitlines() if "LOOM_STANDBY_" in line][:20]
+        activated_at = text_b_after.find("LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_ACTIVATED")
+        ready_at = text_b_after.find("LOOM_WORLDSTORE_ONLINE_READY")
+        checks = {
+            "activation_accepted": "LOOM_STANDBY_ACTIVATION_ACCEPTED" in text_b_after,
+            "worldstore_ready_targets_27": re.search(r"LOOM_WORLDSTORE_ONLINE_READY targets=27\b", text_b_after) is not None,
+            "persistent_tickets_deferred": "LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_DEFERRED" in text_b_after,
+            "persistent_tickets_activated": activated_at >= 0,
+            "tickets_activated_before_ready": activated_at >= 0 and ready_at >= 0 and activated_at < ready_at,
+            "target_region_restored_or_empty": re.search(
+                r"LOOM_WORLDSTORE_ONLINE_(RESTORE_EMPTY|RESTORED) world=minecraft:overworld region=100,100",
+                text_b_after) is not None,
+            "no_fence_errors": not any(bad in text_b_after for bad in (
+                "cannot rewrite a loaded Region", "local CHUNK_DATA data is missing",
+                "LOOM_STANDBY_ACTIVATION_FAILED", "LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED")),
+            "data_anchor_owner_node_b": re.search(
+                r"LOOM_WORLD_DATA_ANCHOR_FORCE_HANDOFF [^\n]*owner=node-b", text_b_after) is not None,
+        }
+        summary["activation_checks"] = checks
+        failed = [name for name, ok in checks.items() if not ok]
+        if failed:
+            raise RuntimeError("standby activation assertions failed: " + ", ".join(failed))
+        summary["checks"].extend([
+            "node-b:activation-accepted",
+            "node-b:worldstore-ready-targets-27",
+            "node-b:persistent-tickets-deferred-then-activated-before-ready",
+            "node-b:region-100,100-restored-or-empty",
+            "node-b:no-fence-or-startup-failure",
+            "node-b:data-anchor-owner-node-b",
+        ])
+        summary["activation_log_lines"] = [line for line in text_b_after.splitlines()
+                                           if "LOOM_STANDBY_" in line or "PERSISTENT_TICKETS" in line
+                                           or "LOOM_WORLDSTORE_ONLINE_READY" in line][:30]
         summary["result"] = "PASS"
         print("PASS", flush=True)
     except BaseException as exception:
@@ -327,7 +439,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paperclip")
-    parser.add_argument("--loom", default=".", help="Loom source checkout with the activation-token failover")
+    parser.add_argument("--loom", required=True, help="Loom source checkout with the activation-token failover (PR #60/#61 or later)")
     parser.add_argument("--java", default=os.environ.get("JAVA_HOME", "") + "/bin/java")
     parser.add_argument("--root", default="", help="working directory (default: temporary directory)")
     parser.add_argument("--evidence-dir", default="")
