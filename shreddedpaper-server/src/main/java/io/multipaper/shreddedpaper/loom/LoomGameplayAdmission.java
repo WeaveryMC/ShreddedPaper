@@ -53,6 +53,7 @@ public final class LoomGameplayAdmission {
             if (runtime == null) {
                 throw new IllegalStateException("Loom is enabled but its Region runtime is unavailable");
             }
+            LoomJoinWarmup.validate(config);
             runtime.beginGameplayAdmission();
             FAIL_STOP_REQUESTED.set(false);
 
@@ -69,6 +70,7 @@ public final class LoomGameplayAdmission {
             LOGGER.info("LOOM_GAMEPLAY_ADMISSION_DONE targets={} duration_ms={}", targets.size(),
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - admissionStarted));
             LoomStandbyGate.markReady();
+            LoomJoinWarmup.schedule(server, config, targets);
         } catch (RuntimeException failure) {
             server.abnormalExit = true;
             if (current[0] == null) {

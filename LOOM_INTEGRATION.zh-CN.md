@@ -348,3 +348,7 @@ LOOM_CHECKPOINT_RESTORED world=minecraft:overworld region=RegionPos[100, 100] ch
 4. 默认 `player-data-restore-fallback-enabled: false` 是安全生产姿态。仅在受控恢复窗口显式开启；`local_preserved`/`fresh_start` 可能携带较旧或空进度，下一次保存会以 CAS 更新 authority 记录。`fresh_start` 会先备份并清理孤立 stats/advancements/`.dat_old`。
 5. `local_preserved` 准入前会验证本地 `.dat`（及可选 stats/advancements）可读；不可读时 fail-closed 交运维处理。
 6. quarantine 先提交 companion `.properties` 再提交 `.snapshot`，无 snapshot 的孤立 properties 会在裁剪时清理；本切片中备份/quarantine 仍位于 `world/players/data` 下，不能替代世界备份。
+
+## Join warmup（t49）
+
+`loom.join-warmup-enabled`（默认 `true`）与 `loom.join-warmup-radius`（默认 `3`，0..6）在 gameplay admission/READY 之后异步给每个本节点 admitted 的 spawn Region 的 spawn 区块加 `PLAYER_SPAWN` ticket（与首个玩家登录时 PrepareSpawnTask 使用的 ticket 同类、默认半径 3），把首个玩家 join 的区块加载成本前移到等入口流量期间；只对 admitted targets 操作（不会加载非 owned Region），不阻塞 READY。玩家远离这些 spawn 区块时不会被预热（后续可按玩家位置/快照再扩展）。日志：`LOOM_JOIN_WARMUP_SCHEDULED/TICKET/TICKETS/FAILED/SKIPPED`；另 `LOOM_PLAYER_DATA_RESTORE_TIMING player=... total_ms=... lock_wait_ms=...` 提供 restore 亚秒分段。

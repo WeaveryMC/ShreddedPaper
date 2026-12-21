@@ -143,6 +143,17 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 failures after the final attempt stay UNCONFIRMED/fail-closed.
                 """)
         public int worldStoreBatchMaxAttempts = 2;
+        @Comment("""
+                Asynchronously warm the admitted spawn Region centers with PLAYER_SPAWN tickets
+                after gameplay admission/READY, so the first joining player does not pay the
+                initial chunk-load cost. Only the spawn centers admitted for this node are warmed
+                (non-owned Regions are never loaded); the task never delays READY. Players far
+                from those centers are not pre-warmed. Default true; radius 3 loads a 7x7 chunk
+                square around each admitted center (49 chunks per admitted target).
+                """)
+        public boolean joinWarmupEnabled = true;
+        @Comment("Radius in chunks (0-6) around each admitted spawn Region center chunk for join warmup. Default 3.")
+        public int joinWarmupRadius = 3;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")

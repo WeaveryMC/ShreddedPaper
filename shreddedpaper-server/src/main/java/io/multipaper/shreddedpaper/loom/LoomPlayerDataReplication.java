@@ -477,8 +477,11 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
             return CompletableFuture.failedFuture(new IllegalStateException("Loom player-data replication is closed"));
         }
         return runtime.submitRestore(() -> {
+            final long restoreStartedNanos = System.nanoTime();
             ReentrantLock lock = runtime.playerLock(playerId);
+            final long lockStartedNanos = System.nanoTime();
             lock.lock();
+            final long lockWaitNanos = System.nanoTime() - lockStartedNanos;
             try {
                 final PlayerSessionView session;
                 try {
@@ -628,6 +631,9 @@ public final class LoomPlayerDataReplication implements AutoCloseable {
                 }
             } finally {
                 lock.unlock();
+                LOGGER.info("LOOM_PLAYER_DATA_RESTORE_TIMING player={} total_ms={} lock_wait_ms={}",
+                        playerId, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - restoreStartedNanos),
+                        TimeUnit.NANOSECONDS.toMillis(lockWaitNanos));
             }
         });
     }
