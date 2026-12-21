@@ -227,6 +227,7 @@ loom:
 - `loom.standby-trust-keys` 配置 `key_id=<base64 原始 32 字节 Ed25519 公钥>`；签名 `protocol_version=2` token 携带 `coordinator_node_id`、`placement_revision`、`authority_epoch`、`key_id`、`signature`（hex Ed25519，签名内容为 `loom-standby-activation-v2` + 固定字段顺序）。门对缺失/不可信 token 报 `signature_key_unknown`、`signature_invalid`、`coordinator_node_id`、`coordinator_mismatch`（配置 `loom.standby-coordinator-id` 时）、`placement_revision`、`authority_epoch`。
 - 签名 v2 token 会持久化 `<token>.state`（`generation`/`epoch`/`placement_revision`/`coordinator_node_id`/`nonce`），拒绝 `stale_generation`（`placement_generation <= last`）与 `stale_epoch`（`authority_epoch < last`）；state 不可读/损坏 fail-closed 启动失败。无签名 v1 token 保持原型语义（TTL、used nonce、claim/consume），不做 state 单调性检查。
 - `expected_lease_epoch` 仍为 advisory（supervisor 写 0）；激活后 authority 的 Acquire/ForceHandoff/WorldStore/WorldData 仍强制 placement/lease/epoch。签名绑定 coordinator 授权的 placement_revision/generation；coordinator/authority 只读校验 RPC 属于后续 Phase 2b 步骤。
+- 默认/信任边界：`standby-require-signature` 默认 `false`（接受无签名 v1 原型 token）；`standby-coordinator-id` 为空时接受任意签名 coordinator 值；`<token>.state` 是 world 外的本地耐久/单调性文件，不是抵御同用户写者的安全边界（签名防伪造，state 防旧 token 重放）。`authority_epoch` 目前为 `0`、`placement_revision` 未在本地与 coordinator metadata 比对，不应视为 authority 已验证值；旧门对签名 v2 token 报 `protocol_version`。
 
 ## 限制
 

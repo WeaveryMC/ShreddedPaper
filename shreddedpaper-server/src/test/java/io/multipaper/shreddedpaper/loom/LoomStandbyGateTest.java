@@ -359,7 +359,7 @@ final class LoomStandbyGateTest {
         assertTrue(state.present());
         assertEquals(5L, state.generation());
         assertEquals(1L, state.epoch());
-        assertNull(LoomStandbyGate.standbyStateRejection(first, state));
+        assertEquals("stale_generation", LoomStandbyGate.standbyStateRejection(first, state));
         final LoomStandbyGate.Token sameGeneration = new LoomStandbyGate.Token("2", NODE, NODE, UNIT, 5L, 0L, NONCE, NOW,
                 30000L, "key-1", "rev-2", "coordinator", 1L);
         assertEquals("stale_generation", LoomStandbyGate.standbyStateRejection(sameGeneration, state));
@@ -391,5 +391,59 @@ final class LoomStandbyGateTest {
         assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, null));
         config.standbyTrustKeys = java.util.Set.of("key-1=not-base64");
         assertThrows(IllegalArgumentException.class, () -> LoomStandbyGate.gateFromConfig(config, null));
+    }
+
+    @Test
+    void signedTokenMissingFieldsRejected() throws Exception {
+        final java.security.KeyPair pair = ed25519KeyPair();
+        final String base = signedToken(pair.getPrivate(), "key-1", "fedcba9876543210fedcba9876543210", NOW, NODE, NODE,
+                UNIT, 5L, 0L, "coordinator", "rev-1", 0L, 30000L);
+        final java.util.Map<String, String> keys = java.util.Map.of("key-1", rawPublicKeyBase64(pair.getPublic()));
+        assertEquals("signature_key_unknown", LoomStandbyGate.validateToken(base.replace("key_id=key-1\n", ""),
+                NODE, UNIT, NOW, keys, true, "coordinator").reason());
+        final int signatureIndex = base.indexOf("signature=");
+        assertEquals("signature_invalid", LoomStandbyGate.validateToken(base.substring(0, signatureIndex),
+                NODE, UNIT, NOW, keys, true, "coordinator").reason());
+        assertEquals("coordinator_node_id", LoomStandbyGate.validateToken(
+                base.replace("coordinator_node_id=coordinator\n", ""), NODE, UNIT, NOW, keys, true, "coordinator").reason());
+        assertEquals("placement_revision", LoomStandbyGate.validateToken(
+                base.replace("placement_revision=rev-1\n", ""), NODE, UNIT, NOW, keys, true, "coordinator").reason());
+        assertEquals("authority_epoch", LoomStandbyGate.validateToken(
+                base.replace("authority_epoch=0\n", ""), NODE, UNIT, NOW, keys, true, "coordinator").reason());
+    }
+
+    @Test
+    void knownAnswerSignedVectorVerifies() {
+        // Vector generated independently with Go crypto/ed25519 (seed bytes 0..31):
+        // public key A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=, canonical payload listed below.
+        final String publicKey = "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=";
+        final String signature = "187c89c77f73ad53d87400209f0ba4bf8906ea4ec3dd1e9c558cf276a6a5d462420218482c637853edb86c6b6d5e04434e6441595051e456f8af0d452d0ff102";
+        final String value = String.join("\n",
+                "protocol_version=2", "node_id=node-b", "owner_node_id=node-b", "unit=main-region",
+                "placement_generation=2", "expected_lease_epoch=0",
+                "activation_nonce=0123456789abcdef0123456789abcdef", "issued_at_ms=1700000000000", "ttl_ms=30000",
+                "coordinator_node_id=coordinator", "placement_revision=vector-rev-1", "authority_epoch=0",
+                "key_id=vector-1", "signature=" + signature) + "\n";
+        final LoomStandbyGate.Validation validation = LoomStandbyGate.validateToken(value, NODE, UNIT,
+                1_700_000_001_000L, java.util.Map.of("vector-1", publicKey), true, "coordinator");
+        assertTrue(validation.accepted(), validation.reason());
+        assertEquals("vector-1", validation.token().keyId());
+        assertEquals("vector-rev-1", validation.token().placementRevision());
+    }
+
+    @Test
+    void awaitActivationCorruptStateFailsClosed() throws Exception {
+        final Path directory = Files.createTempDirectory("loom-standby-corrupt-state");
+        Files.writeString(directory.resolve("standby.activation.state"), "generation=broken\nepoch=0\n",
+                StandardCharsets.UTF_8);
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            final Future<?> future = executor.submit(() -> LoomStandbyGate.awaitActivation(gate(directory, 50, 1000, 1000)));
+            final ExecutionException failure = assertThrows(ExecutionException.class,
+                    () -> future.get(5, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof IllegalStateException);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 }
