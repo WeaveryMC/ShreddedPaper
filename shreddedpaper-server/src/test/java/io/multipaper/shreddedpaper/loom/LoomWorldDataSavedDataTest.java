@@ -176,6 +176,16 @@ final class LoomWorldDataSavedDataTest {
             }),
             DataFixTypes.SAVED_DATA_WEATHER);
 
+    private static final SavedDataType<TestSavedData> TEST_LOCAL_STATE_TYPE = new SavedDataType<>(
+            Identifier.withDefaultNamespace("custom_local_state"),
+            () -> new TestSavedData(""),
+            CompoundTag.CODEC.xmap(tag -> new TestSavedData(tag.getStringOr("value", "")), data -> {
+                CompoundTag tag = new CompoundTag();
+                tag.putString("value", data.value);
+                return tag;
+            }),
+            DataFixTypes.SAVED_DATA_WEATHER);
+
     private static final class TestSavedData extends SavedData {
         String value;
 
@@ -639,6 +649,97 @@ final class LoomWorldDataSavedDataTest {
         ShreddedPaperConfiguration.Loom disabled = new ShreddedPaperConfiguration().new Loom();
         assertTrue(LoomWorldData.afterGlobalSave(null, disabled, false, false));
         assertTrue(LoomWorldData.afterGlobalSave(null, disabled, true, true));
+    }
+    @Test
+    void overworldSavedDataIsRestoredBeforeMainReadsWorldGenSettings() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        String genName = LoomWorldData.dimensionSavedDataRelativePath(OVERWORLD, "minecraft:world_gen_settings");
+        String metadataName = LoomWorldData.dimensionSavedDataRelativePath(OVERWORLD, "paper:metadata");
+        byte[] genRemote = nbt("world-gen-settings");
+        byte[] metadataRemote = nbt("paper-metadata");
+        authority.putRemote(OVERWORLD, genName, genRemote, "node-b");
+        authority.putRemote(OVERWORLD, metadataName, metadataRemote, "node-b");
+
+        // Main restores level.dat and then the overworld dimension files before LevelStorageSource reads
+        // dimensions/minecraft/overworld/data/minecraft/world_gen_settings.dat while loading level data.
+        LoomWorldData.restoreOverworldSavedDataForStartup(worldRoot, config);
+        Path genFile = worldRoot.resolve(genName);
+        assertArrayEquals(genRemote, Files.readAllBytes(genFile));
+        assertArrayEquals(metadataRemote, Files.readAllBytes(worldRoot.resolve(metadataName)));
+        long version = authority.record(OVERWORLD, genName).receipt().getVersion();
+        long sequence = authority.record(OVERWORLD, genName).receipt().getSequence();
+        int commits = authority.commitAttempts.size();
+
+        // PaperWorldLoader's later per-dimension restore is idempotent.
+        LoomWorldData.restoreDimensionSavedData(worldRoot, OVERWORLD, config);
+        assertEquals(commits, authority.commitAttempts.size());
+
+        // The server loads these restored settings; saving the same bytes again must not create a new version.
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, OVERWORLD);
+        assertTrue(LoomWorldData.afterSavedDataWrite(context, genFile, "minecraft:world_gen_settings", genRemote, true));
+        assertEquals(version, authority.record(OVERWORLD, genName).receipt().getVersion());
+        assertEquals(sequence, authority.record(OVERWORLD, genName).receipt().getSequence());
+        assertEquals(commits, authority.commitAttempts.size());
+
+        // Failover node with a stale local copy: the early restore replaces it with the authoritative remote
+        // payload before Main reads it, so the reloaded settings are the remote ones and saving must not commit
+        // the stale bytes as a new version.
+        byte[] genRemoteV2 = nbt("world-gen-settings-v2");
+        authority.putRemote(OVERWORLD, genName, genRemoteV2, "node-c");
+        LoomWorldData.restoreOverworldSavedDataForStartup(worldRoot, config);
+        assertArrayEquals(genRemoteV2, Files.readAllBytes(genFile));
+        long versionV2 = authority.record(OVERWORLD, genName).receipt().getVersion();
+        long sequenceV2 = authority.record(OVERWORLD, genName).receipt().getSequence();
+        int commitsV2 = authority.commitAttempts.size();
+        assertTrue(versionV2 > version);
+        assertTrue(authority.record(OVERWORLD, genName).receipt().getSequence() == sequenceV2);
+        assertTrue(LoomWorldData.afterSavedDataWrite(context, genFile, "minecraft:world_gen_settings", genRemoteV2, true));
+        assertEquals(versionV2, authority.record(OVERWORLD, genName).receipt().getVersion());
+        assertEquals(sequenceV2, authority.record(OVERWORLD, genName).receipt().getSequence());
+        assertEquals(commitsV2, authority.commitAttempts.size());
+
+        // Disabling the SavedData flag keeps the early overworld restore inert.
+        authority.clearRemote();
+        Files.delete(genFile);
+        Files.delete(LoomWorldData.markerPathFor(genFile, genName));
+        LoomWorldData.restoreOverworldSavedDataForStartup(worldRoot, config(false));
+        assertFalse(Files.exists(genFile), "SavedData restore must be a no-op when the SavedData flag is disabled");
+    }
+
+    @Test
+    void nonAllowlistedSavedDataUsesAtomicWritesAndPropagatesFailureWhenEnabled() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = globalContext(settings);
+        Path dataFolder = worldRoot.resolve("data");
+        Path parent = dataFolder.resolve("minecraft");
+        SavedDataStorage storage = storage(dataFolder, context);
+        boolean writable = true;
+        try {
+            TestSavedData data = new TestSavedData("v1");
+            storage.set(TEST_LOCAL_STATE_TYPE, data);
+            assertTrue(storage.saveAndJoin(), "non-allowlisted SavedData must still be written locally");
+            Path file = parent.resolve("custom_local_state.dat");
+            assertTrue(Files.isRegularFile(file));
+            assertTrue(authority.commitAttempts.isEmpty(), "non-allowlisted SavedData must not be published");
+
+            // With the integration enabled, non-allowlisted files use the same atomic write and surface a
+            // local write failure (re-mark dirty, save returns false) instead of swallowing the IOException.
+            assertTrue(parent.toFile().setWritable(false), "test needs a writable parent directory");
+            writable = false;
+            data.value = "v2";
+            data.setDirty();
+            assertFalse(storage.saveAndJoin(),
+                    "write failure must propagate when the SavedData integration is enabled");
+            assertTrue(data.isDirty(), "a failed non-allowlisted write must keep the SavedData dirty");
+            assertTrue(authority.commitAttempts.isEmpty(), "a failed local write must never publish");
+        } finally {
+            if (!writable) {
+                parent.toFile().setWritable(true);
+            }
+            storage.close();
+        }
     }
     @Test
     void emptyDataCompoundIsAcceptedForSavedData() throws Exception {

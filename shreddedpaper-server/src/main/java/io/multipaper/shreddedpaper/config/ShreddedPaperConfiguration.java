@@ -72,14 +72,23 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         @Comment("Allow startup to keep a valid preserved local level.dat when the sidecar/authority is unavailable or has no level.dat yet. Default false (fail-closed). Version conflicts, invalid markers, corrupt local data and remote/auth rejection always fail closed regardless of this flag.")
         public boolean worldDataRestoreFallbackEnabled = false;
         @Comment("""
-                Also replicate the fixed allowlist of SavedData files through Loom WorldData
-                (data/minecraft/world_clocks.dat globally and per-dimension game_rules, world_clocks,
-                weather, world_border and ender_dragon_fight under dimensions/<ns>/<path>/data).
-                Default false. Requires world-data-enabled=true; when world-data-enabled is false
-                this flag has no effect. SavedData restore never uses marker-ABSENT or offline
-                fallback and refuses startup on conflicts, bad data or an unreachable sidecar.
-                Each file is an independent (world,name) entry: cross-file saves are not atomic.
-                Dynamic maps, command storage and plugin PDC are excluded by default.
+                Also replicate the fixed SavedData allowlist through Loom WorldData. Built-in global
+                files (world/data): world_clocks, scoreboard, custom_boss_events, random_sequences,
+                stopwatches. Built-in per-dimension files (dimensions/<ns>/<path>/data): game_rules,
+                weather, world_clocks, world_border, ender_dragon_fight, raids, wandering_trader,
+                scheduled_events, chunk_tickets, world_gen_settings, paper:level_overrides,
+                paper:metadata. 5 global + 12 per dimension = 41 queue keys for three dimensions;
+                world-data-max-pending-publishes defaults to 64 to cover that set. Default false.
+                Requires world-data-enabled=true; when world-data-enabled is false this flag has no
+                effect. SavedData restore never uses marker-ABSENT or offline fallback and refuses
+                startup on conflicts, bad data or an unreachable sidecar. The overworld dimension's
+                SavedData (notably world_gen_settings) is restored during the early Main startup
+                restore because it is read while loading level data. Each file is an independent
+                (world,name) entry: cross-file saves are not atomic. When enabled, every SavedData
+                file written by SavedDataStorage - including non-allowlisted local-only files such
+                as maps/*, command_storage and plugin PDC - uses the atomic temp-file+fsync+rename
+                write and propagates a local write failure (re-marks dirty and makes the save return
+                false); only allowlisted ids are published, and non-allowlisted files stay local.
                 """)
         public boolean worldDataSaveddataEnabled = false;
         @Comment("""

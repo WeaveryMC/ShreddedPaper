@@ -159,9 +159,27 @@ public final class LoomWorldData {
         }
         try {
             restoreBeforeWorldLoad(access.getLevelPath(LevelResource.LEVEL_DATA_FILE), config);
+            // ShreddedPaper start - the overworld dimension's allowlisted SavedData (notably
+            // world_gen_settings.dat) is read by Main/LevelStorageSource while loading level data,
+            // before PaperWorldLoader's per-dimension restore hook runs. Restore the overworld
+            // dimension files here as well; the later per-dimension restore is idempotent.
+            if (activeSavedData(config)) {
+                restoreOverworldSavedDataForStartup(access.getLevelPath(LevelResource.ROOT), config);
+            }
+            // ShreddedPaper end
         } catch (IOException failure) {
             throw new UncheckedIOException("Loom WorldData restore failed; refusing to read level.dat", failure);
         }
+    }
+
+    /**
+     * Restores the overworld dimension's allowlisted SavedData before Main reads level data.
+     * {@code LevelStorageSource.getLevelDataAndDimensions} reads the overworld
+     * {@code world_gen_settings.dat} while loading {@code level.dat}, which is before
+     * {@code PaperWorldLoader}'s per-dimension restore hook runs; the later hook is idempotent.
+     */
+    static void restoreOverworldSavedDataForStartup(Path worldRoot, ShreddedPaperConfiguration.Loom config) {
+        restoreDimensionSavedData(worldRoot, "minecraft:overworld", config);
     }
 
     /** Package-visible path entry point used by the Main hook and focused tests. */
