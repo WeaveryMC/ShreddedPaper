@@ -84,6 +84,13 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public int worldStoreBatchMaxEntries = 32;
         @Comment("Maximum time in milliseconds a batch leader waits to collect concurrent chunk writes (0-100).")
         public int worldStoreBatchMaxDelayMillis = 2;
+        @Comment("""
+                Maximum attempts (including the first request) for idempotent retry of
+                UNAVAILABLE/DEADLINE_EXCEEDED batch CommitBatch RPCs using the same operation IDs,
+                previous sequences and payloads (1-5). Each attempt is bounded by loom.rpc-timeout-millis;
+                failures after the final attempt stay UNCONFIRMED/fail-closed.
+                """)
+        public int worldStoreBatchMaxAttempts = 2;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")
