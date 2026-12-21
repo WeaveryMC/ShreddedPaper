@@ -57,6 +57,21 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 """)
         public boolean worldStoreEnabled = false;
         @Comment("""
+                Publish world/level.dat to the Loom WorldData journal after save-all, and restore the
+                authoritative latest level.dat before the world data is first read. Default false.
+                Requires a reachable local sidecar, a non-empty node-id, and the spawn Region
+                (world-data-world,0,0) lease for the authorization anchor; the sidecar must start
+                before the JVM. The default fail-closed restore refuses conflicts, invalid markers
+                and missing local data. SavedData data/*.dat, plugin state and chunk payloads are
+                not covered by this switch. Sidecar/coordinator must be upgraded to a Loom build
+                with the WorldData RPCs and store schema v2 before enabling this on existing data.
+                """)
+        public boolean worldDataEnabled = false;
+        @Comment("World-data world key for level.dat and its spawn Region (0,0) authorization anchor. Defaults to the overworld dimension.")
+        public String worldDataWorld = "minecraft:overworld";
+        @Comment("Allow startup to keep a valid preserved local level.dat when the sidecar/authority is unavailable or has no level.dat yet. Default false (fail-closed). Version conflicts, invalid markers, corrupt local data and remote/auth rejection always fail closed regardless of this flag.")
+        public boolean worldDataRestoreFallbackEnabled = false;
+        @Comment("""
                 Group online WorldStore chunk writes into per-Region CommitBatch requests (same
                 world/Region/epoch, one bbolt transaction/fsync per batch). Default false keeps
                 the single-chunk commit path. Effective batching requires chunk-system.io-threads
@@ -69,13 +84,6 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public int worldStoreBatchMaxEntries = 32;
         @Comment("Maximum time in milliseconds a batch leader waits to collect concurrent chunk writes (0-100).")
         public int worldStoreBatchMaxDelayMillis = 2;
-        @Comment("""
-                Maximum attempts (including the first request) for idempotent retry of
-                UNAVAILABLE/DEADLINE_EXCEEDED batch CommitBatch RPCs using the same operation IDs,
-                previous sequences and payloads (1-5). Each attempt is bounded by loom.rpc-timeout-millis;
-                failures after the final attempt stay UNCONFIRMED/fail-closed.
-                """)
-        public int worldStoreBatchMaxAttempts = 2;
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")

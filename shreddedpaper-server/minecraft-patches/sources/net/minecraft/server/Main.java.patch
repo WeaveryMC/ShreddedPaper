@@ -18,3 +18,12 @@
  
              // Purpur start - Add toggle for enchant level clamping - load config files early
              org.bukkit.configuration.file.YamlConfiguration purpurConfiguration = io.papermc.paper.configuration.PaperConfigurations.loadLegacyConfigFile((File) options.valueOf("purpur-settings"));
+@@ -202,7 +_,8 @@
+             ManagementServer jsonRpcServer = JsonRpc.create(settings, notificationManager);
+             String levelName = Optional.ofNullable((String) options.valueOf("world")).orElse(settings.getProperties().levelName); // CraftBukkit
+             LevelStorageSource levelStorageSource = LevelStorageSource.createDefault(universePath.toPath());
+             LevelStorageSource.LevelStorageAccess access = levelStorageSource.validateAndCreateAccess(levelName);
++            io.multipaper.shreddedpaper.loom.LoomWorldData.restoreBeforeWorldLoad(access, io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom); // ShreddedPaper
+             Dynamic<?> levelDataTag;
+             if (access.hasWorldData()) {
+                 Dynamic<?> levelDataUnfixed;

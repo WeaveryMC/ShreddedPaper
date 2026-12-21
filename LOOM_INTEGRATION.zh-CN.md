@@ -144,9 +144,47 @@ chunk-system:
 - 原始基线中每组 1232–1236 个 chunk 的停服保存受“单 I/O 线程 + 每变更 chunk 两次顺序 RPC”限制；现在每 chunk 仅保留一次 CommitChunk，但仍是一次 bbolt 事务/fsync。JVM 侧 `CommitBatch` 落地是下一步吞吐优化。
 - 启动日志会打印 `Paper is using X worker threads, Y I/O threads`；在线 WorldStore READY 时会额外提醒 Moonrise I/O 线程数过低（<4）。
 
+## WorldData level.dat 发布与启动前恢复
+
+这是一个默认关闭的实验切片：在普通保存之后把全局 `level.dat` 发布到 Loom WorldData 日志，并在首次读取世界数据之前从权威日志恢复最新副本。配置如下：
+
+```yaml
+loom:
+  world-data-enabled: false
+  world-data-world: "minecraft:overworld"
+  world-data-restore-fallback-enabled: false
+```
+
+- 本地 sidecar 必须通过 loopback 可达，并且**先于 JVM 启动**；必须填写 `node-id`。WorldData 读写由 spawn Region `(world-data-world,0,0)` lease 授权，因此本节点必须能够获得并持有该锚点 lease。非锚点 owner 默认 fail-closed，不会抢占所有权。
+- 启用前必须把 coordinator 和所有 sidecar 同步升级到包含 WorldData RPC 且 store schema v2 的 Loom 构建；升级后禁止降级。与 Loom schema runbook 一致：已有 v1+feature/manifest 库必须先用新二进制迁移，禁止先用旧 PR53 二进制打开。
+- **发布：** 钩子在 `DedicatedServer.saveAllChunks` 的 `super.saveAllChunks` 之后（全局 `level.dat` 与区块已写盘）、save-complete 通知之前运行。调用线程捕获此刻确切的 `level.dat` 字节。`flush=true`（`/save-all flush`、首次保存、停服 flush）提交到有序发布线程并等待结果；失败会让 `saveAllChunks` 返回 `false`，`/save-all flush` 报告失败。`flush=false`（自动保存）捕获同样字节并排队异步发布；不替换或阻塞磁盘保存，后台失败会记日志并留待重试。既有玩家数据保存/发布屏障不变。
+- 每次提交使用 SHA-256 checksum、来自权威 head 的每 `level.dat` CAS `previousSequence`、世界级 `version`/`writtenEpoch` receipt、新的非零 16 字节 `operationId` 和权威 `(world-data-world,0,0)` epoch。若远端 head checksum 已与本机保存相同，不创建新版本，只把本地 marker 对齐到该 receipt（`LOOM_WORLD_DATA_PUBLISH_SKIPPED reason=already_current`）。
+- **UNCONFIRMED / 冲突语义：** `DEADLINE_EXCEEDED`、`UNAVAILABLE`、`UNKNOWN`、`CANCELLED`、`INTERNAL`、`RESOURCE_EXHAUSTED` 保留同一操作；marker 不推进。下一次发布会先读权威：如果已提交就从 receipt 解析；若 `level.dat` 不存在则用相同 `operationId`、`previousSequence` 和完全相同 payload 重试（幂等 replay），不会为不确定写入生成新操作。`ABORTED`/`ALREADY_EXISTS` 是版本冲突，`FAILED_PRECONDITION`/`PERMISSION_DENIED` 是 fence/lease 失败，其余拒绝是确定性失败；这些会清除 pending 并 fail-closed。无法解析的 pending（例如权威 head 已变为不同内容）会阻止后续发布，直到运维处理或重启。pending 不持久化；重启时由恢复比较和本地 checksum 决定 fail-closed，而不是假装写入成功。
+- **恢复：** 钩子在 `Main` 中创建 level access/lock 之后、首次读取 `level.dat` 之前（早于 `DedicatedServer.loadLevel`）。通过本地 sidecar 获取同一 spawn 锚点 lease，读取 `ReadWorldHead` 和 `ReadWorldData`，校验 receipt 与 head/checksum，并与本地 applied marker（`.loom-world-data-level.properties`，format 1：world/name、version、sequence、checksum、writtenEpoch、writerNodeId）及 `level.dat` 实际 SHA-256 比较。
+- 恢复决策：
+  - 远端无记录且本地无文件/marker：全新世界，跳过（`LOOM_WORLD_DATA_RESTORE_SKIPPED reason=no_remote_fresh`）；
+  - 远端存在、无 marker、本地无文件：恢复；无 marker但本地 checksum 等于远端：初始化 marker 并跳过；无 marker 且本地不同：冲突；
+  - marker 有效、本地 checksum 等于 marker、远端 version 更新且 checksum 不同：恢复；仅世界 revision 前进但 checksum 相同：更新 marker 并跳过；
+  - 同 version 但 receipt 元数据/checksum 不同、本地 version 领先、marker 有效但本地文件缺失、本地字节与 marker 不匹配、marker 无效、远端 receipt 损坏，全部 fail-closed；认证/lease 拒绝也 fail-closed；
+  - marker 落后于远端但本地字节已等于远端 checksum（例如原子替换与 marker 写入之间崩溃）：恢复 marker 并跳过；
+  - 只有显式设置 `world-data-restore-fallback-enabled: true` 时，才允许在权威不可达或远端尚无 `level.dat` 时保留本地 `level.dat`，且 marker 必须缺失或有效并与本地 checksum 一致。它不会覆盖已检测到的版本/内容冲突、无效 marker、本地/远端坏数据或授权失败。
+- **本地原子写：** 远端 payload 写入临时文件并 fsync；若存在常规 `level.dat`，先 fsync 复制到临时文件，再原子替换为 `level.dat_old`；新临时文件原子替换 `level.dat`；最后原子写 marker。`level.dat` 不会出现半写状态，失败时清理临时文件。数据替换与 marker 写入之间崩溃由上面的 marker 恢复分支修复；冲突/损坏状态 fail-closed 并保留本地证据。
+- 日志使用 `LOOM_WORLD_DATA_PUBLISHED`、`LOOM_WORLD_DATA_PUBLISH_SKIPPED`、`LOOM_WORLD_DATA_PUBLISH_UNCONFIRMED`、`LOOM_WORLD_DATA_PUBLISH_CONFLICT`、`LOOM_WORLD_DATA_PUBLISH_FENCED`、`LOOM_WORLD_DATA_PUBLISH_FAILED`、`LOOM_WORLD_DATA_RESTORED`/`LOOM_WORLD_DATA_RESTORE_SKIPPED`、`LOOM_WORLD_DATA_RESTORE_FALLBACK`、`LOOM_WORLD_DATA_RESTORE_FAILED`，并按情况带 world/version/sequence/checksum/epoch/operation。
+
+### WorldData level.dat 运维说明
+
+1. 启用前备份世界目录（`level.dat`、`level.dat_old`、`.loom-world-data-level.properties`）与 Loom WorldStore。marker 是 applied-version 记录，不是备份。
+2. 先启动本地 sidecar（以及 coordinator/authority）。启用 `world-data-enabled` 前把所有 coordinator/sidecar 同步升级到 WorldData-capable 且 schema v2 的 Loom 构建；升级后禁止降级。禁止用旧 PR53 二进制打开尚未迁移的 v1+feature/manifest 库。
+3. 只允许在拥有 spawn 锚点区域 `(world-data-world,0,0)` 的节点启用；不要用 force-handoff 或 placement 技巧抢占锚点。探针/隔离测试除非提供 authority，否则保持关闭。
+4. 先在一次性世界验证：`/save-all flush` 后看到 `LOOM_WORLD_DATA_PUBLISHED`；停服重启后看到 `LOOM_WORLD_DATA_RESTORE_SKIPPED reason=applied`；再由第二节点写入更新版本，验证 `LOOM_WORLD_DATA_RESTORED` 与 `level.dat_old`。
+5. 恢复失败（`LOOM_WORLD_DATA_RESTORE_FAILED`）时停机检查 marker、本地字节、`level.dat_old`、authority head/read receipt 与日志。不要盲删 marker 或覆盖 `level.dat`；本地领先/损坏/冲突时选择备份或权威恢复路径并记录决策。
+6. `PUBLISH_UNCONFIRMED` 时保持同一 pending（同一进程）让下一次保存读取/解析；不要手改 marker。重启后交给恢复判断：远端字节一致可恢复，内容冲突会 fail-closed。`PUBLISH_SKIPPED` 表示无需新版本。
+7. `flush=true` 失败会向上报告（包括 `/save-all flush`）；`flush=false` 失败记录日志并在下次保存重试。两者都要监控。
+8. 本切片只覆盖全局 `level.dat`。`data/*.dat` 下的 `SavedData`（如 `data/raids.dat`、`data/chunks.dat`）、插件状态、分维度元数据以及区块/实体 payload 均**不在**范围内；需单独备份，不能把它描述为整世界复制。真实 4 节点 NAS failover/kill-9 验证属于后续 M3 验收。
+
 ## 限制
 
-这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、level 元数据或插件状态。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
+这还**不是分布式世界实现**。它不会持续复制在线区块、实体、方块实体、玩家、批量 SavedData 或插件状态；可选的 WorldData 切片只覆盖全局 `level.dat`。两个 JVM 在不相交 Region 上 tick，不代表独立世界目录已经成为共享 world-store。两个 JVM 不得并发 tick 同一 Region 或重叠 tick 足迹，也不提供跨 Region 一致性。所有权清理可能等待受 RPC 超时约束的活动 commit；本原型不保证中断时的 tick 延迟或生产 watchdog 行为。
 
 tick 探针仅用于隔离测试，在公网或生产服务端必须保持关闭。
 
