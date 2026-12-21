@@ -1,15 +1,21 @@
 --- a/net/minecraft/world/level/storage/SavedDataStorage.java
 +++ b/net/minecraft/world/level/storage/SavedDataStorage.java
-@@ -18,6 +_,8 @@
+@@ -18,6 +_,14 @@
  import java.util.Optional;
  import java.util.Map.Entry;
  import java.util.concurrent.CompletableFuture;
 +import java.util.concurrent.ConcurrentHashMap;
++import java.io.ByteArrayOutputStream;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.file.AtomicMoveNotSupportedException;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
 +
  import net.minecraft.SharedConstants;
  import net.minecraft.core.HolderLookup;
  import net.minecraft.nbt.CompoundTag;
-@@ -40,7 +_,7 @@
+@@ -40,12 +_,19 @@
  
  public class SavedDataStorage implements AutoCloseable {
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -18,6 +24,19 @@
      private final DataFixer fixerUpper;
      private final HolderLookup.Provider registries;
      private final Path dataFolder;
+-    private CompletableFuture<?> pendingWriteFuture = CompletableFuture.completedFuture(null);
++    private CompletableFuture<Boolean> pendingWriteFuture = CompletableFuture.completedFuture(true);
+     private boolean closed;
++    // ShreddedPaper start - Loom WorldData SavedData publication context
++    private io.multipaper.shreddedpaper.loom.LoomWorldData.SavedDataContext loomWorldDataContext;
++
++    public void loomAttachWorldData(final io.multipaper.shreddedpaper.loom.LoomWorldData.SavedDataContext context) {
++        this.loomWorldDataContext = context;
++    }
++    // ShreddedPaper end
+ 
+     public SavedDataStorage(final Path dataFolder, final DataFixer fixerUpper, final HolderLookup.Provider registries) {
+         this.fixerUpper = fixerUpper;
 @@ -63,24 +_,35 @@
      }
  
@@ -25,17 +44,18 @@
 -        T data = this.get(type);
 -        if (data != null) {
 -            return data;
+-        }
+-
+-        T newData = (T)type.constructor().get();
+-        this.set(type, newData);
+-        return newData;
 +        // ShreddedPaper start - thread-safe
 +        // Fast path: ConcurrentHashMap#compute always locks the bin, even when the value is already present.
 +        // This is called very frequently (eg. WorldBorder), so avoid lock contention with a lock-free get first.
 +        final Optional<SavedData> existing = this.cache.get(type);
 +        if (existing != null && existing.orElse(null) != null) {
 +            return (T) existing.get();
-         }
--
--        T newData = (T)type.constructor().get();
--        this.set(type, newData);
--        return newData;
++        }
 +        return (T) this.cache.compute(type, (key, optional) -> {
 +            if (optional == null) {
 +                optional = Optional.ofNullable(this.readSavedData(type));
@@ -68,3 +88,210 @@
      }
  
      private <T extends SavedData> @Nullable T readSavedData(final SavedDataType<T> type) {
+@@ -143,43 +_,69 @@
+         return gzip;
+     }
+ 
+-    public CompletableFuture<?> scheduleSave() {
++    public CompletableFuture<Boolean> scheduleSave() {
+         if (this.closed) {
+             throw new IllegalStateException("Trying to schedule save when SavedDataStorage is already closed");
+         }
+ 
+         Map<SavedDataType<?>, CompoundTag> tagsToSave = this.collectDirtyTagsToSave();
+         if (tagsToSave.isEmpty()) {
+-            return CompletableFuture.completedFuture(null);
+-        }
++            return CompletableFuture.completedFuture(true);
++        }
++        // ShreddedPaper start - keep references so a failed write/publication can restore dirty state
++        final Map<SavedDataType<?>, SavedData> dataToSave = new java.util.HashMap<>();
++        for (SavedDataType<?> type : tagsToSave.keySet()) {
++            this.cache.get(type).ifPresent(data -> dataToSave.put(type, data));
++        }
++        // ShreddedPaper end
+ 
+         int threads = Util.maxAllowedExecutorThreads();
+         int taskCount = tagsToSave.size();
+         if (false && taskCount > threads) { // Paper - Separate dimension data IO pool; just throw them into the fixed pool queue
+-            this.pendingWriteFuture = this.pendingWriteFuture.thenCompose(ignored -> {
+-                List<CompletableFuture<?>> tasks = new ArrayList<>(threads);
+-                int bucketSize = Mth.positiveCeilDiv(taskCount, threads);
+-
+-                for (List<Entry<SavedDataType<?>, CompoundTag>> entries : Iterables.partition(tagsToSave.entrySet(), bucketSize)) {
+-                    tasks.add(CompletableFuture.runAsync(() -> {
+-                        for (Entry<SavedDataType<?>, CompoundTag> entry : entries) {
+-                            this.tryWrite(entry.getKey(), entry.getValue());
+-                        }
+-                    }, Util.ioPool()));
+-                }
+-
+-                return CompletableFuture.allOf(tasks.toArray(CompletableFuture[]::new));
+-            });
++            final Map<SavedDataType<?>, CompoundTag> tags = tagsToSave;
++            final Map<SavedDataType<?>, SavedData> refs = dataToSave;
++            this.pendingWriteFuture = this.pendingWriteFuture
++                .handle((ignored, error) -> Boolean.TRUE)
++                .thenCompose(ignored -> {
++                    List<CompletableFuture<Boolean>> tasks = new ArrayList<>(threads);
++                    int bucketSize = Mth.positiveCeilDiv(taskCount, threads);
++
++                    for (List<Entry<SavedDataType<?>, CompoundTag>> entries : Iterables.partition(tags.entrySet(), bucketSize)) {
++                        tasks.add(CompletableFuture.supplyAsync(() -> {
++                            boolean ok = true;
++                            for (Entry<SavedDataType<?>, CompoundTag> entry : entries) {
++                                ok &= this.tryWrite(entry.getKey(), entry.getValue(), refs.get(entry.getKey()), false);
++                            }
++                            return ok;
++                        }, Util.ioPool()));
++                    }
++                    return CompletableFuture.allOf(tasks.toArray(CompletableFuture[]::new))
++                            .thenApply(v -> {
++                                boolean ok = true;
++                                for (CompletableFuture<Boolean> task : tasks) {
++                                    ok &= task.join();
++                                }
++                                return ok;
++                            });
++                });
+         } else {
++            final List<CompletableFuture<Boolean>> tasks = new ArrayList<>(taskCount);
++            for (Entry<SavedDataType<?>, CompoundTag> entry : tagsToSave.entrySet()) {
++                final SavedDataType<?> type = entry.getKey();
++                final CompoundTag tag = entry.getValue();
++                final SavedData ref = dataToSave.get(type);
++                tasks.add(CompletableFuture.supplyAsync(() -> this.tryWrite(type, tag, ref, false), Util.DIMENSION_DATA_IO_POOL)); // Paper - Separate dimension data IO pool
++            }
+             this.pendingWriteFuture = this.pendingWriteFuture
+-                .thenCompose(
+-                    ignored -> CompletableFuture.allOf(
+-                        tagsToSave.entrySet()
+-                            .stream()
+-                            .map(entry -> CompletableFuture.runAsync(() -> this.tryWrite(entry.getKey(), entry.getValue()), Util.DIMENSION_DATA_IO_POOL)) // Paper - Separate dimension data IO pool
+-                            .toArray(CompletableFuture[]::new)
+-                    )
+-                );
++                .handle((ignored, error) -> Boolean.TRUE)
++                .thenCompose(ignored -> CompletableFuture.allOf(tasks.toArray(CompletableFuture[]::new))
++                        .thenApply(v -> {
++                            boolean ok = true;
++                            for (CompletableFuture<Boolean> task : tasks) {
++                                ok &= task.join();
++                            }
++                            return ok;
++                        }));
+         }
+ 
+         return this.pendingWriteFuture;
+@@ -203,19 +_,91 @@
+         return tag;
+     }
+ 
+-    private void tryWrite(final SavedDataType<?> type, final CompoundTag tag) {
++    private boolean tryWrite(final SavedDataType<?> type, final CompoundTag tag, final SavedData data, final boolean flush) {
+         Path path = this.getDataFile(type.id());
+ 
++        // ShreddedPaper start - preserve legacy behavior when the SavedData WorldData integration is disabled
++        if (this.loomWorldDataContext == null) {
++            try {
++                FileUtil.createDirectoriesSafe(path.getParent());
++                NbtIo.writeCompressed(tag, path);
++            } catch (IOException e) {
++                LOGGER.error("Could not save data to {}", path.getFileName(), e);
++            }
++            return true;
++        }
++        // ShreddedPaper end
++
+         try {
++            // ShreddedPaper start - atomic local write, then publish only exact successfully written bytes
+             FileUtil.createDirectoriesSafe(path.getParent());
+-            NbtIo.writeCompressed(tag, path);
+-        } catch (IOException e) {
+-            LOGGER.error("Could not save data to {}", path.getFileName(), e);
+-        }
+-    }
+-
+-    public void saveAndJoin() {
+-        this.scheduleSave().join();
++            final byte[] bytes = encodeCompressed(tag);
++            writeAtomically(path, bytes);
++            final boolean published = io.multipaper.shreddedpaper.loom.LoomWorldData.afterSavedDataWrite(
++                    this.loomWorldDataContext, path, type.id().toString(), bytes, flush);
++            if (!published) {
++                if (data != null) {
++                    data.setDirty(true);
++                }
++                LOGGER.error("LOOM_WORLD_DATA_SAVED_PUBLISH_FAILED type={} path={}", type, path);
++                return false;
++            }
++            return true;
++            // ShreddedPaper end
++        } catch (IOException | RuntimeException e) {
++            if (data != null) {
++                data.setDirty(true);
++            }
++            LOGGER.error("LOOM_WORLD_DATA_SAVED_WRITE_FAILED type={} path={} error={}", type, path, e.toString(), e);
++            return false;
++        }
++    }
++
++    // ShreddedPaper start - atomic compressed NBT writer used by the Loom WorldData SavedData path
++    private static byte[] encodeCompressed(final CompoundTag tag) throws IOException {
++        final ByteArrayOutputStream out = new ByteArrayOutputStream();
++        NbtIo.writeCompressed(tag, out);
++        return out.toByteArray();
++    }
++
++    private static void writeAtomically(final Path path, final byte[] bytes) throws IOException {
++        final Path parent = path.getParent();
++        if (parent == null) {
++            throw new IOException("SavedData path has no parent: " + path);
++        }
++        final Path temp = Files.createTempFile(parent, "." + path.getFileName() + "-loom-", ".tmp");
++        boolean moved = false;
++        try {
++            try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.WRITE,
++                    StandardOpenOption.TRUNCATE_EXISTING)) {
++                final ByteBuffer buffer = ByteBuffer.wrap(bytes);
++                while (buffer.hasRemaining()) {
++                    channel.write(buffer);
++                }
++                channel.force(true);
++            }
++            try {
++                Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++            } catch (AtomicMoveNotSupportedException failure) {
++                throw new IOException("atomic rename is required for Loom WorldData SavedData: " + path, failure);
++            }
++            moved = true;
++            try (FileChannel directory = FileChannel.open(parent, StandardOpenOption.READ)) {
++                directory.force(true);
++            } catch (IOException | UnsupportedOperationException ignored) {
++                // Directory fsync is best effort on filesystems that do not expose it.
++            }
++        } finally {
++            if (!moved) {
++                Files.deleteIfExists(temp);
++            }
++        }
++    }
++    // ShreddedPaper end
++
++    public boolean saveAndJoin() {
++        final Boolean result = this.scheduleSave().join();
++        return result == null || result;
+     }
+ 
+     @Override
+@@ -224,7 +_,9 @@
+             throw new IllegalStateException("Trying to close SavedDataStorage when it is already closed");
+         }
+ 
+-        this.saveAndJoin();
++        if (!this.saveAndJoin()) {
++            LOGGER.error("LOOM_WORLD_DATA_SAVED_CLOSE_FAILED integrated={}", this.loomWorldDataContext != null);
++        }
+         this.closed = true;
+     }
+ }

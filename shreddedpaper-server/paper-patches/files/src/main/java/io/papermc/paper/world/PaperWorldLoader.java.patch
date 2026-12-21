@@ -1,0 +1,16 @@
+--- a/src/main/java/io/papermc/paper/world/PaperWorldLoader.java
++++ b/src/main/java/io/papermc/paper/world/PaperWorldLoader.java
+@@ -59,6 +_,13 @@
+ 
+         final String defaultName = defaultWorldName(this.levelId, info.stemKey());
+ 
++        // ShreddedPaper start - restore allowlisted per-dimension SavedData before migration or reads
++        io.multipaper.shreddedpaper.loom.LoomWorldData.restoreDimensionSavedData(
++            this.server.storageSource.getLevelPath(LevelResource.ROOT),
++            info.dimensionKey().identifier().toString(),
++            io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration.get().loom);
++        // ShreddedPaper end
++
+         try {
+             WorldFolderMigration.migrateStartupWorld(this.server.storageSource, this.server.registryAccess(), defaultName, info.stemKey(), info.dimensionKey());
+         } catch (final IOException ex) {

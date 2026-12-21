@@ -71,6 +71,25 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         public String worldDataWorld = "minecraft:overworld";
         @Comment("Allow startup to keep a valid preserved local level.dat when the sidecar/authority is unavailable or has no level.dat yet. Default false (fail-closed). Version conflicts, invalid markers, corrupt local data and remote/auth rejection always fail closed regardless of this flag.")
         public boolean worldDataRestoreFallbackEnabled = false;
+        @Comment("""
+                Also replicate the fixed allowlist of SavedData files through Loom WorldData
+                (data/minecraft/world_clocks.dat globally and per-dimension game_rules, world_clocks,
+                weather, world_border and ender_dragon_fight under dimensions/<ns>/<path>/data).
+                Default false. Requires world-data-enabled=true; when world-data-enabled is false
+                this flag has no effect. SavedData restore never uses marker-ABSENT or offline
+                fallback and refuses startup on conflicts, bad data or an unreachable sidecar.
+                Each file is an independent (world,name) entry: cross-file saves are not atomic.
+                Dynamic maps, command storage and plugin PDC are excluded by default.
+                """)
+        public boolean worldDataSaveddataEnabled = false;
+        @Comment("""
+                Optional extension of the built-in SavedData allowlist. Each entry is
+                'global:<namespace>:<path>' or 'dimension:<namespace>:<path>' and must be a fixed
+                SavedData identifier (for example 'dimension:minecraft:raids'). Entries are added to
+                the built-in global or per-dimension allowlist; dynamic names such as maps/* are not
+                enabled automatically. Default empty.
+                """)
+        public Set<String> worldDataSaveddataExtraAllowlist = Set.of();
         @Comment("Maximum number of distinct metadata files retained in the asynchronous WorldData publish queue. The queue coalesces repeated saves of the same file to the latest exact bytes; new keys beyond this bound are rejected/fail-closed. Default 16.")
         public int worldDataMaxPendingPublishes = 16;
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")

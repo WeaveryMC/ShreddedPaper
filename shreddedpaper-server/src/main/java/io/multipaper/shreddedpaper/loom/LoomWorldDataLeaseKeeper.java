@@ -21,8 +21,11 @@ import java.util.concurrent.TimeUnit;
  * <p>The Region authority deliberately does not extend an existing grant on a repeated
  * {@code Acquire}; it only extends on {@code Renew}. This keeper therefore acquires once,
  * renews before expiry on a daemon heartbeat, and adopts the grant into the JVM Region lease table
- * when that runtime is present. A later owner/epoch is never stolen with force-handoff; the keeper
- * marks itself fenced and fails closed until the authority grants a new lease.</p>
+ * when that runtime is present. An unexpired previous owner's grant is only fenced with
+ * {@code ForceHandoff} when {@code Acquire} returns FAILED_PRECONDITION or ABORTED; the Loom
+ * authority authorizes that call only when the coordinator placement designates this node as the
+ * anchor owner. Any other failure (or a failed handoff) marks the keeper fenced and fails closed
+ * until the authority grants a new lease.</p>
  */
 final class LoomWorldDataLeaseKeeper implements AutoCloseable {
     private static final Logger LOGGER = LogUtils.getLogger();
