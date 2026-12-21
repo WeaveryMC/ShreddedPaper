@@ -149,6 +149,20 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 failures after the final attempt stay UNCONFIRMED/fail-closed.
                 """)
         public int worldStoreBatchMaxAttempts = 2;
+        @Comment("""
+                Asynchronously warm the admitted spawn Region centers with PLAYER_SPAWN tickets
+                after gameplay admission/READY, so the first joining player does not pay the
+                initial chunk-load cost. Only the spawn centers admitted for this node are warmed
+                (non-owned Regions are never loaded); the task never delays READY. Players far
+                from those centers are not pre-warmed. Default false (enable explicitly for A/B;
+                one overworld radius-2 warmup loads a 5x5 chunk square around the spawn chunk of
+                each admitted target, 25 chunks).
+                """)
+        public boolean joinWarmupEnabled = false;
+        @Comment("Radius in chunks (0-4) around the spawn chunk of each admitted target for join warmup. Default 2.")
+        public int joinWarmupRadius = 2;
+        @Comment("Worlds eligible for join warmup (default only minecraft:overworld). Leave empty to disable warming without disabling the feature.")
+        public Set<String> joinWarmupWorlds = Set.of("minecraft:overworld");
         @Comment("Fixed delay between complete Region snapshots in milliseconds. Zero disables automatic snapshots.")
         public long worldStoreAutoSaveIntervalMillis = 0;
         @Comment("Region centers formatted as 'x,z' in every dimension. Empty disables automatic snapshots.")
