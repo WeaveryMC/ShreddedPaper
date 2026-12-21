@@ -19,6 +19,7 @@ import mc.weavery.loom.region.WorldStoreClient;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.TicketStorage;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -107,6 +108,11 @@ public final class LoomWorldStoreOnline {
                         current.world(), current.x(), current.z(), millisSince(regionStarted), millisSince(restoreStarted));
                 requireBudget(deadline);
             }
+            current = null;
+            // Persistent tickets are activated only after every target Region was restored; the
+            // ticketed chunks then load from the restored local files instead of making a Region
+            // loaded before restoreRegion (which fails closed with "cannot rewrite a loaded Region").
+            activateDeferredPersistentTickets(server);
             ENABLED.set(true);
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_READY targets={} chunkHeads={} restore_ms={}", targets.size(), HEADS.size(),
                     millisSince(restoreStarted));
@@ -121,6 +127,63 @@ public final class LoomWorldStoreOnline {
                         current.world(), current.x(), current.z(), failure.toString(), failure);
             }
             throw failure;
+        }
+    }
+
+    /**
+     * Whether persistent chunk tickets must wait for the online WorldStore restore. Only the
+     * online WorldStore startup rewrites Regions after level load; other modes keep the vanilla
+     * ticket activation point in {@code MinecraftServer.prepareLevel}.
+     */
+    static boolean shouldDeferPersistentTicketActivation(ShreddedPaperConfiguration.Loom config) {
+        return config != null && config.enabled && config.worldStoreEnabled;
+    }
+
+    /**
+     * Called from {@code MinecraftServer.prepareLevel} before the vanilla
+     * {@code TicketStorage.activateAllDeactivatedTickets()}. With online WorldStore the restored
+     * {@code chunk_tickets} SavedData stays in the allowlist and its tickets stay deactivated until
+     * {@link #activateDeferredPersistentTickets(MinecraftServer)} runs after the Region restore.
+     */
+    public static boolean shouldDeferPersistentTicketActivation(ServerLevel level) {
+        final ShreddedPaperConfiguration.Loom config;
+        try {
+            config = ShreddedPaperConfiguration.get().loom;
+        } catch (RuntimeException failure) {
+            return false;
+        }
+        if (!shouldDeferPersistentTicketActivation(config)) {
+            return false;
+        }
+        if (level != null) {
+            LOGGER.info("LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_DEFERRED world={}", WorldUtil.getWorldName(level));
+        }
+        return true;
+    }
+
+    /**
+     * Applies the deferred persistent chunk tickets after all online WorldStore Regions were
+     * restored and before READY/gameplay admission. A failure fails startup closed; tickets are
+     * not applied to a half-restored world.
+     */
+    static void activateDeferredPersistentTickets(MinecraftServer server) {
+        for (ServerLevel level : server.getAllLevels()) {
+            final TicketStorage savedTickets;
+            try {
+                savedTickets = level.getDataStorage().get(TicketStorage.TYPE);
+            } catch (RuntimeException failure) {
+                throw new IllegalStateException("failed to read deferred persistent chunk tickets for "
+                        + WorldUtil.getWorldName(level), failure);
+            }
+            try {
+                if (savedTickets != null) {
+                    savedTickets.activateAllDeactivatedTickets();
+                }
+            } catch (RuntimeException failure) {
+                throw new IllegalStateException("failed to activate deferred persistent chunk tickets for "
+                        + WorldUtil.getWorldName(level), failure);
+            }
+            LOGGER.info("LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_ACTIVATED world={}", WorldUtil.getWorldName(level));
         }
     }
 

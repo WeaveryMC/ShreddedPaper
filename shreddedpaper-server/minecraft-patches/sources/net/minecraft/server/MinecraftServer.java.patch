@@ -87,6 +87,18 @@
          this.forceTicks = true;
          // CraftBukkit end
          ChunkLoadCounter chunkLoadCounter = new ChunkLoadCounter();
+@@ -889,8 +_,11 @@
+         if (true) { // CraftBukkit
+             chunkLoadCounter.track(level, () -> {
++                if (io.multipaper.shreddedpaper.loom.LoomWorldStoreOnline.shouldDeferPersistentTicketActivation(level)) { // ShreddedPaper
++                    return; // ShreddedPaper - online WorldStore restores Regions before persistent chunks load
++                }
+                 TicketStorage savedTickets = level.getDataStorage().get(TicketStorage.TYPE);
+                 if (savedTickets != null) {
+                     savedTickets.activateAllDeactivatedTickets();
+                 }
+             });
+         }
 @@ -934,34 +_,62 @@
      }
      public boolean saveAllChunks(final boolean silent, final boolean flush, final boolean force, final boolean close) {
