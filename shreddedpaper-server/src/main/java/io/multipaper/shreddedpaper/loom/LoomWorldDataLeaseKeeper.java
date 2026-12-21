@@ -60,17 +60,7 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
         if (this.closed) {
             throw new IllegalStateException("WorldData anchor lease keeper is closed");
         }
-        final Lease acquired;
-        try {
-            acquired = this.client.acquire(this.anchor);
-        } catch (StatusRuntimeException failure) {
-            markLost("acquire_failed", currentEpoch(),
-                    failure.getStatus().getCode() + " " + failure.getMessage());
-            throw failure;
-        } catch (RuntimeException failure) {
-            markLost("acquire_failed", currentEpoch(), failure.toString());
-            throw failure;
-        }
+        final Lease acquired = acquireAnchor();
         try {
             requireCurrent(acquired);
         } catch (RuntimeException failure) {
@@ -101,6 +91,43 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
         this.current = renewed;
         adoptIntoRuntime(renewed);
         return renewed;
+    }
+
+    /**
+     * Acquires the anchor. When the active placement already designates this node but the
+     * previous owner's lease has not expired yet (for example immediately after failover),
+     * the authority rejects Acquire with FAILED_PRECONDITION; the placement owner is then
+     * allowed to fence that stale grant with ForceHandoff. The authority enforces placement
+     * ownership on ForceHandoff, so this never steals an anchor that still belongs to another node.
+     */
+    private Lease acquireAnchor() {
+        try {
+            return this.client.acquire(this.anchor);
+        } catch (StatusRuntimeException failure) {
+            final Status.Code code = failure.getStatus().getCode();
+            if (code != Status.Code.FAILED_PRECONDITION && code != Status.Code.ABORTED) {
+                markLost("acquire_failed", currentEpoch(), code + " " + failure.getMessage());
+                throw failure;
+            }
+            final Lease handedOff;
+            try {
+                handedOff = this.client.forceHandoff(this.anchor);
+            } catch (StatusRuntimeException handoffFailure) {
+                markLost("acquire_failed", currentEpoch(), code + " " + failure.getMessage()
+                        + "; force_handoff_failed: " + handoffFailure.getStatus().getCode() + " "
+                        + handoffFailure.getMessage());
+                throw failure;
+            } catch (RuntimeException handoffFailure) {
+                markLost("acquire_failed", currentEpoch(), failure.toString());
+                throw failure;
+            }
+            LOGGER.info("LOOM_WORLD_DATA_ANCHOR_FORCE_HANDOFF world={} epoch={} owner={}",
+                    this.settings.world(), handedOff.epoch(), handedOff.owner());
+            return handedOff;
+        } catch (RuntimeException failure) {
+            markLost("acquire_failed", currentEpoch(), failure.toString());
+            throw failure;
+        }
     }
 
     /** Background heartbeat: renew shortly before expiry and fail closed when ownership is lost. */

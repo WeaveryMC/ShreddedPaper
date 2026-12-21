@@ -9,6 +9,7 @@ import io.grpc.stub.StreamObserver;
 import io.multipaper.shreddedpaper.config.ShreddedPaperConfiguration;
 import mc.weavery.loom.region.Lease;
 import mc.weavery.loom.region.v1.AcquireRequest;
+import mc.weavery.loom.region.v1.ForceHandoffRequest;
 import mc.weavery.loom.region.v1.LeaseResponse;
 import mc.weavery.loom.region.v1.RegionServiceGrpc;
 import mc.weavery.loom.region.v1.RenewRequest;
@@ -830,6 +831,51 @@ final class LoomWorldDataTest {
     }
 
     @Test
+    void leaseKeeperForcesPlacementAuthorizedHandoffOfUnexpiredPreviousLease() throws Exception {
+        Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        authority.setClock(clock);
+        authority.seedLease("node-old", 7L, t0.plusSeconds(120L));
+        ShreddedPaperConfiguration.Loom config = config(false);
+        config.leaseDurationMillis = 10_000;
+        config.renewalIntervalMillis = 2_000;
+        config.renewalMarginMillis = 2_000;
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, clock, false);
+        try {
+            Lease lease = keeper.ensureFresh();
+            assertEquals("node-a", lease.owner());
+            assertEquals(Lease.State.LEADER, lease.state());
+            assertEquals(8L, lease.epoch());
+            assertEquals(t0.plusSeconds(10L), lease.expiresAt());
+            assertEquals(1L, authority.forceHandoffCalls());
+            assertEquals(0L, keeper.lostCountForTests());
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
+    void leaseKeeperFailsClosedWhenUnexpiredPreviousLeaseCannotBeHandedOff() throws Exception {
+        Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+        MutableClock clock = new MutableClock(t0);
+        authority.setClock(clock);
+        authority.seedLease("node-old", 7L, t0.plusSeconds(120L));
+        authority.failForceHandoff(Status.Code.FAILED_PRECONDITION);
+        ShreddedPaperConfiguration.Loom config = config(false);
+        LoomWorldData.Settings settings = LoomWorldData.Settings.from(config);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, clock, false);
+        try {
+            assertThrows(RuntimeException.class, keeper::ensureFresh);
+            assertNull(keeper.current());
+            assertEquals(1L, authority.forceHandoffCalls());
+            assertTrue(keeper.lostCountForTests() > 0L);
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
     void configurationValidatesLeaseRenewalAndQueueBounds() {
         ShreddedPaperConfiguration.Loom config = config(false);
         config.renewalIntervalMillis = 1500;
@@ -941,6 +987,8 @@ final class LoomWorldDataTest {
         private volatile boolean acquireExpired;
         private volatile boolean renewChangesEpoch;
         private volatile Status.Code renewFailure;
+        private final AtomicLong forceHandoffCalls = new AtomicLong();
+        private volatile Status.Code forceHandoffFailure;
         private volatile CountDownLatch commitEntered;
         private volatile CountDownLatch commitRelease;
         private LeaseState activeLease;
@@ -1010,6 +1058,10 @@ final class LoomWorldDataTest {
             return this.renewCalls.get();
         }
 
+        long forceHandoffCalls() {
+            return this.forceHandoffCalls.get();
+        }
+
         void setClock(Clock clock) {
             this.clock = clock;
         }
@@ -1038,6 +1090,10 @@ final class LoomWorldDataTest {
 
         void clearRenewFailure() {
             this.renewFailure = null;
+        }
+
+        void failForceHandoff(Status.Code code) {
+            this.forceHandoffFailure = code;
         }
 
         void blockNextCommit(CountDownLatch entered, CountDownLatch release) {
@@ -1076,6 +1132,12 @@ final class LoomWorldDataTest {
                         lease = new LeaseState(EPOCH, nodeId, "leader", now.minusSeconds(1L), 1L);
                         activeLease = lease;
                     } else if (activeLease != null && activeLease.expiresAt().isAfter(now)) {
+                        if (!activeLease.owner().equals(nodeId)) {
+                            observer.onError(Status.FAILED_PRECONDITION
+                                    .withDescription("anchor lease is held by another owner")
+                                    .asRuntimeException());
+                            return;
+                        }
                         // Loom Acquire returns the current grant for the same owner without extending TTL.
                         lease = activeLease;
                     } else {
@@ -1115,6 +1177,31 @@ final class LoomWorldDataTest {
                     long epoch = renewChangesEpoch ? current.epoch() + 1L : current.epoch();
                     lease = new LeaseState(epoch, current.owner(), "leader",
                             now.plusMillis(request.getLeaseDurationMs()), current.sequence());
+                    activeLease = lease;
+                }
+                observer.onNext(leaseResponse(lease));
+                observer.onCompleted();
+            }
+
+            @Override
+            public void forceHandoff(ForceHandoffRequest request, StreamObserver<LeaseResponse> observer) {
+                if (!nodeId.equals(request.getNodeId())) {
+                    observer.onError(Status.PERMISSION_DENIED.withDescription("node mismatch").asRuntimeException());
+                    return;
+                }
+                final Instant now = clock.instant();
+                final LeaseState lease;
+                synchronized (leaseLock) {
+                    forceHandoffCalls.incrementAndGet();
+                    if (forceHandoffFailure != null) {
+                        observer.onError(Status.fromCode(forceHandoffFailure)
+                                .withDescription("injected force handoff failure").asRuntimeException());
+                        return;
+                    }
+                    long epoch = activeLease == null ? EPOCH : activeLease.epoch() + 1L;
+                    long sequence = activeLease == null ? 1L : activeLease.sequence() + 1L;
+                    lease = new LeaseState(epoch, nodeId, "leader",
+                            now.plusMillis(request.getLeaseDurationMs()), sequence);
                     activeLease = lease;
                 }
                 observer.onNext(leaseResponse(lease));
