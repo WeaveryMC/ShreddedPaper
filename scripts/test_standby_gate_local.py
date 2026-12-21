@@ -130,8 +130,8 @@ def world_snapshot(world_dir):
     return {"exists": True, "files": files}
 
 
-def pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_snapshot):
-    text = (root / "node-b.log").read_text(errors="replace")
+def pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_snapshot, log_name="node-b.log"):
+    text = (root / log_name).read_text(errors="replace")
     forbidden = [marker for marker in FORBIDDEN_PRE_ACTIVATION if marker in text]
     snapshot = world_snapshot(b_dir / "world")
     world_dir = b_dir / "world"
@@ -404,7 +404,7 @@ def run(args):
             sidecars[name] = sidecar
             grpc[name] = sidecar.startup()["grpc_address"]
 
-        def prepare_server(name, standby=False):
+        def prepare_server(name, standby=False, node_id=None, grpc_address=None):
             directory = root / name
             directory.mkdir()
             (directory / "eula.txt").write_text("eula=true\n")
@@ -415,7 +415,7 @@ def run(args):
                 "simulation-distance=2\nmax-players=4\n")
             activation = root / "standby.activation"
             (directory / "shreddedpaper.yml").write_text(
-                server_config(name, "100,100", grpc[name], standby=standby, activation_file=activation))
+                server_config(node_id or name, "100,100", grpc_address or grpc[name], standby=standby, activation_file=activation))
             command = [args.java, "-Xms256m", "-Xmx2g", "-XX:ActiveProcessorCount=4",
                        "-jar", str(paperclip_path), "--nogui"]
             return directory, port, activation, command
@@ -433,6 +433,21 @@ def run(args):
         summary["checks"].append("N1:pre-activation-zero-write-and-no-world-startup")
         print("N1 pre-activation evidence recorded", flush=True)
 
+        server_b2 = None
+        b2_dir = None
+        b2_port = None
+        pre_b2_snapshot = None
+        if args.dual_standby:
+            b2_dir, b2_port, _, b2_command = prepare_server("node-b2", standby=True, node_id="node-b", grpc_address=grpc["node-b"])
+            pre_b2_snapshot = world_snapshot(b2_dir / "world")
+            server_b2 = launch(b2_command, root / "node-b2.log", cwd=b2_dir, console=True)
+            server_b2.wait_line(re.compile(r"LOOM_STANDBY_WAITING"), 180)
+            time.sleep(1.0)
+            n1_b2 = pre_activation_evidence(root, b2_dir, b2_port, token_file, server_b2, pre_b2_snapshot, log_name="node-b2.log")
+            summary["n1_dual_standby_b2"] = n1_b2
+            require_n1(n1_b2, "dual standby node-b2 after WAITING")
+            summary["checks"].append("N5:dual-standby-second-waiting-zero-write")
+
         a_dir, a_port, _, a_command = prepare_server("node-a")
         server_a = launch(a_command, root / "node-a.log", cwd=a_dir, console=True)
         server_a.wait_line(re.compile(r"Done \("), 300)
@@ -444,6 +459,9 @@ def run(args):
         server_a.command("save-all flush")
         server_a.wait_line(re.compile(r"Saved the game"), 120)
 
+        node_b_check = f"grep -q LOOM_WORLDSTORE_ONLINE_READY {root / 'node-b.log'}"
+        if args.dual_standby:
+            node_b_check = node_b_check + f" || grep -q LOOM_WORLDSTORE_ONLINE_READY {root / 'node-b2.log'}"
         failover_config = {
             "metadata_path": str(metadata),
             "coordinator_node_id": "coordinator",
@@ -461,7 +479,7 @@ def run(args):
                     # A zombie still answers kill -0; require a live (non-Z) state too. The harness
                     # also reaps node-a before the supervisor starts its dead-owner detection.
                     {"id": "node-a", "check": ["sh", "-c", f"kill -0 {server_a.process.pid} 2>/dev/null && ps -o stat= -p {server_a.process.pid} | grep -qv Z"]},
-                    {"id": "node-b", "check": ["sh", "-c", f"grep -q LOOM_WORLDSTORE_ONLINE_READY {root / 'node-b.log'}"],
+                    {"id": "node-b", "check": ["sh", "-c", node_b_check],
                      "activation_file": str(token_file)},
                 ],
             }],
@@ -473,6 +491,46 @@ def run(args):
         pre_kill = pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_b_snapshot)
         summary["n1_before_kill"] = pre_kill
         require_n1(pre_kill, "before kill")
+        if args.dual_standby:
+            pre_kill_b2 = pre_activation_evidence(root, b2_dir, b2_port, token_file, server_b2, pre_b2_snapshot, log_name="node-b2.log")
+            summary["n1_before_kill_dual_standby_b2"] = pre_kill_b2
+            require_n1(pre_kill_b2, "dual standby node-b2 before kill")
+        if args.coordinator_down:
+            coordinator.process.kill()
+            coordinator.process.wait(timeout=10)
+            summary["checks"].append("N6:coordinator-stopped-before-failover")
+            os.kill(server_a.process.pid, signal.SIGKILL)
+            server_a.process.wait(timeout=10)
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline and server_b.process.poll() is None:
+                if "LOOM_WORLDSTORE_ONLINE_READY" in (root / "node-b.log").read_text(errors="replace"):
+                    break
+                time.sleep(0.2)
+            text_b_neg = (root / "node-b.log").read_text(errors="replace")
+            supervisor_neg = (root / "failover.log").read_text(errors="replace")
+            world_neg = b_dir / "world"
+            consumed_neg = list(root.glob("standby.activation.consumed-*"))
+            neg_checks = {
+                "no_ready": "LOOM_WORLDSTORE_ONLINE_READY" not in text_b_neg and "Done (" not in text_b_neg,
+                "no_failed_over": "failed over from node-a to node-b" not in supervisor_neg,
+                "no_supervisor_ready": "ready_observed node=node-b ok=true" not in supervisor_neg,
+                "no_level_data_or_markers": not (world_neg / "level.dat").exists()
+                and not (any(world_neg.rglob(".loom-world-data-*")) if world_neg.exists() else False),
+                "fail_closed": any(marker in text_b_neg for marker in (
+                    "LOOM_STANDBY_ACTIVATION_FAILED", "LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED", "Failed to start"))
+                or server_b.process.poll() is not None
+                or ("LOOM_STANDBY_WAITING" in text_b_neg and not consumed_neg),
+                "token_consumed_at_most_once": len(consumed_neg) <= 1,
+            }
+            summary["negative_coordinator_down"] = {"checks": neg_checks, "node_b_returncode": server_b.process.poll(),
+                                                     "node_b_log_tail": [line for line in text_b_neg.splitlines() if "LOOM_" in line][-8:]}
+            failed_neg = [name for name, ok in neg_checks.items() if not ok]
+            if failed_neg:
+                raise RuntimeError("N6 coordinator-down assertions failed: " + ", ".join(failed_neg))
+            summary["checks"].append("N6:coordinator-unreachable-fail-closed-no-ready")
+            summary["result"] = "PASS"
+            print("PASS (coordinator-down N6)", flush=True)
+            return
         expected_rejections = 0
         if args.inject_invalid_tokens:
             injection_modes = [mode.strip() for mode in args.inject_invalid_tokens.split(",") if mode.strip()]
@@ -491,11 +549,33 @@ def run(args):
         started = time.monotonic()
         supervisor.wait_line(re.compile(r"failed over from node-a to node-b"), 150)
         summary["failover_supervisor_seconds"] = round(time.monotonic() - started, 1)
-        server_b.wait_line(re.compile(r"LOOM_STANDBY_ACTIVATION_ACCEPTED"), 60)
-        server_b.wait_line(re.compile(r"LOOM_WORLDSTORE_ONLINE_READY targets=27\b"), 150)
-        server_b.wait_line(re.compile(r"Done \("), 150)
+        dual_active_log = None
+        dual_inactive_log = None
+        if args.dual_standby:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                text_b_cur = (root / "node-b.log").read_text(errors="replace")
+                text_b2_cur = (root / "node-b2.log").read_text(errors="replace")
+                accepted_b = "LOOM_STANDBY_ACTIVATION_ACCEPTED" in text_b_cur
+                accepted_b2 = "LOOM_STANDBY_ACTIVATION_ACCEPTED" in text_b2_cur
+                if accepted_b or accepted_b2:
+                    dual_active_log = "node-b.log" if accepted_b else "node-b2.log"
+                    dual_inactive_log = "node-b2.log" if accepted_b else "node-b.log"
+                    break
+                time.sleep(0.1)
+            if dual_active_log is None:
+                raise RuntimeError("dual standby: neither node-b JVM accepted the activation token")
+            active_server = server_b if dual_active_log == "node-b.log" else server_b2
+            active_server.wait_line(re.compile(r"LOOM_WORLDSTORE_ONLINE_READY targets=27\b"), 150)
+            active_server.wait_line(re.compile(r"Done \("), 150)
+            text_b_after = (root / dual_active_log).read_text(errors="replace")
+            inactive_text = (root / dual_inactive_log).read_text(errors="replace")
+        else:
+            server_b.wait_line(re.compile(r"LOOM_STANDBY_ACTIVATION_ACCEPTED"), 60)
+            server_b.wait_line(re.compile(r"LOOM_WORLDSTORE_ONLINE_READY targets=27\b"), 150)
+            server_b.wait_line(re.compile(r"Done \("), 150)
+            text_b_after = (root / "node-b.log").read_text(errors="replace")
         summary["node_b_ready_seconds_after_kill"] = round(time.monotonic() - started, 1)
-        text_b_after = (root / "node-b.log").read_text(errors="replace")
         activated_at = text_b_after.find("LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_ACTIVATED")
         ready_at = text_b_after.find("LOOM_WORLDSTORE_ONLINE_READY")
         checks = {
@@ -531,6 +611,29 @@ def run(args):
             "node-b:valid-token-consumed-once-and-used-nonce-persisted",
             "node-b:rejected-count-matches-injections",
         ])
+        if args.dual_standby:
+            inactive_server = server_b2 if dual_active_log == "node-b.log" else server_b
+            inactive_dir = b2_dir if dual_active_log == "node-b.log" else b_dir
+            world_dir = inactive_dir / "world"
+            entries = sorted(path.name for path in world_dir.iterdir()) if world_dir.exists() else []
+            snapshot = world_snapshot(world_dir)
+            inactive_accepted = "LOOM_STANDBY_ACTIVATION_ACCEPTED" in inactive_text or "LOOM_STANDBY_ACTIVATED" in inactive_text
+            dual_checks = {
+                "exactly_one_accepted": ("LOOM_STANDBY_ACTIVATION_ACCEPTED" in text_b_after) and not inactive_accepted,
+                "inactive_still_waiting_and_alive": ("LOOM_STANDBY_WAITING" in inactive_text) and inactive_server.process.poll() is None,
+                "inactive_no_ready": "LOOM_WORLDSTORE_ONLINE_READY" not in inactive_text and "Done (" not in inactive_text,
+                "inactive_zero_world_writes": all(entry == "session.lock" for entry in entries) and not snapshot["files"]
+                and not (world_dir / "level.dat").exists(),
+                "single_consumed_token": len(list(root.glob("standby.activation.consumed-*"))) == 1,
+                "single_used_nonce_line": len([line for line in (root / "standby.activation.used").read_text().splitlines() if line.strip()]) == 1,
+            }
+            summary["dual_standby"] = {"active_log": dual_active_log, "inactive_log": dual_inactive_log,
+                                       "inactive_entries": entries, "checks": dual_checks}
+            failed_dual = [name for name, ok in dual_checks.items() if not ok]
+            if failed_dual:
+                raise RuntimeError("N5 dual-standby assertions failed: " + ", ".join(failed_dual))
+            summary["checks"].extend(["N5:dual-standby-exactly-one-activated", "N5:inactive-waiting-zero-write",
+                                      "N5:single-consumed-token-and-used-nonce"])
         summary["activation_log_lines"] = [line for line in text_b_after.splitlines()
                                            if "LOOM_STANDBY_" in line or "PERSISTENT_TICKETS" in line
                                            or "LOOM_WORLDSTORE_ONLINE_READY" in line][:30]
@@ -650,6 +753,8 @@ def main():
     parser.add_argument("--loom", default="", help="Loom source checkout with the activation-token failover (PR #60/#61 or later)")
     parser.add_argument("--inject-invalid-tokens", default="", help="N2/N4: comma list of expired,not_yet_valid,wrong_node,wrong_owner,wrong_unit,bad_nonce,zero_generation,wrong_protocol")
     parser.add_argument("--negative-timeout-millis", type=int, default=0, help="N7: run node-b alone with this standby wait timeout (1000..60000) and expect timeout/failed exit")
+    parser.add_argument("--dual-standby", action="store_true", help="N5: start a second standby JVM (node-b2, same node-id/token path) and assert exactly one activates")
+    parser.add_argument("--coordinator-down", action="store_true", help="N6: stop the coordinator before failover and assert fail-closed/no READY")
     java_home = os.environ.get("JAVA_HOME", "")
     parser.add_argument("--java", default=os.path.join(java_home, "bin", "java") if java_home else "java")
     parser.add_argument("--root", default="", help="working directory (default: temporary directory)")
@@ -660,9 +765,13 @@ def main():
         import tempfile
         args.root = tempfile.mkdtemp(prefix="loom-standby-e2e-")
     Path(args.root).mkdir(parents=True, exist_ok=True)
+    if args.dual_standby and args.inject_invalid_tokens:
+        parser.error("--dual-standby cannot be combined with --inject-invalid-tokens")
+    if args.coordinator_down and (args.inject_invalid_tokens or args.dual_standby):
+        parser.error("--coordinator-down cannot be combined with --inject-invalid-tokens/--dual-standby")
     if args.negative_timeout_millis:
-        if args.inject_invalid_tokens:
-            parser.error("--negative-timeout-millis cannot be combined with --inject-invalid-tokens")
+        if args.inject_invalid_tokens or args.dual_standby or args.coordinator_down:
+            parser.error("--negative-timeout-millis cannot be combined with other negative modes")
         if args.loom:
             parser.error("--negative-timeout-millis does not use --loom")
         run_negative_timeout(args)
