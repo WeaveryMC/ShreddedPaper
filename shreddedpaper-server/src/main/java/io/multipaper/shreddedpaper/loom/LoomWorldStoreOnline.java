@@ -109,11 +109,17 @@ public final class LoomWorldStoreOnline {
                 requireBudget(deadline);
             }
             current = null;
+            // Enable online write-through before tickets are activated: activating persistent tickets
+            // can load and generate ticketed chunks, and every local write from that point must go
+            // through the WorldStore online path (ENABLED was false during the restore loop and
+            // commitAtBoundary/UNCONFIRMED tracking are no-ops while false). RESTORING is already
+            // false here; a failure in ticket activation falls into the catch below, which disables
+            // ENABLED again and sets abnormalExit before READY.
+            ENABLED.set(true);
             // Persistent tickets are activated only after every target Region was restored; the
             // ticketed chunks then load from the restored local files instead of making a Region
             // loaded before restoreRegion (which fails closed with "cannot rewrite a loaded Region").
             activateDeferredPersistentTickets(server);
-            ENABLED.set(true);
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_READY targets={} chunkHeads={} restore_ms={}", targets.size(), HEADS.size(),
                     millisSince(restoreStarted));
             logMoonriseIoThreadAdvice(config);
@@ -167,7 +173,20 @@ public final class LoomWorldStoreOnline {
      * not applied to a half-restored world.
      */
     static void activateDeferredPersistentTickets(MinecraftServer server) {
-        for (ServerLevel level : server.getAllLevels()) {
+        activateDeferredPersistentTickets(server.getAllLevels());
+    }
+
+    /**
+     * Package-visible core: persistent tickets must only be activated while online write-through
+     * is enabled, otherwise ticketed-chunk loads/generation during activation would escape the
+     * WorldStore journal (and could reproduce the local-only chunk failure on the next failover).
+     */
+    static void activateDeferredPersistentTickets(Iterable<ServerLevel> levels) {
+        if (!ENABLED.get()) {
+            throw new IllegalStateException(
+                    "deferred persistent chunk tickets may only be activated after online WorldStore restore is enabled");
+        }
+        for (ServerLevel level : levels) {
             final TicketStorage savedTickets;
             try {
                 savedTickets = level.getDataStorage().get(TicketStorage.TYPE);
