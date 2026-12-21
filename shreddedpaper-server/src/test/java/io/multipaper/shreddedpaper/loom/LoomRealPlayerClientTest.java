@@ -14,6 +14,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -299,7 +301,8 @@ final class LoomRealPlayerClientTest {
         assertNotNull(auto);
         assertEquals(300L, ((Number) call(auto, "timeoutSeconds")).longValue());
         assertEquals(250L, ((Number) call(auto, "intervalMillis")).longValue());
-        assertEquals(2000L, ((Number) call(auto, "attemptTimeoutMillis")).longValue());
+        assertEquals(5000L, ((Number) call(auto, "attemptTimeoutMillis")).longValue());
+        assertEquals(1000L, ((Number) call(auto, "connectTimeoutMillis")).longValue());
         assertNull(call(auto, "targetFile"));
         assertNull(call(auto, "reconnectSpawn"));
         assertNull(call(auto, "reconnectPlace"));
@@ -308,6 +311,7 @@ final class LoomRealPlayerClientTest {
 
         Object explicit = parse("--auto-reconnect", "--reconnect-timeout", "120",
                 "--reconnect-interval-ms", "500", "--reconnect-attempt-timeout-ms", "2000",
+                "--reconnect-connect-timeout-ms", "300",
                 "--reconnect-target-file", "/tmp/loom-auto-reconnect-target",
                 "--reconnect-spawn", "12805.5", "101.0", "12805.5",
                 "--reconnect-place", "12805", "101", "12806");
@@ -316,6 +320,7 @@ final class LoomRealPlayerClientTest {
         assertEquals(120L, ((Number) call(explicitAuto, "timeoutSeconds")).longValue());
         assertEquals(500L, ((Number) call(explicitAuto, "intervalMillis")).longValue());
         assertEquals(2000L, ((Number) call(explicitAuto, "attemptTimeoutMillis")).longValue());
+        assertEquals(300L, ((Number) call(explicitAuto, "connectTimeoutMillis")).longValue());
         assertEquals(java.nio.file.Path.of("/tmp/loom-auto-reconnect-target"), call(explicitAuto, "targetFile"));
         assertTrue((Boolean) call(explicitAuto, "hasExpectedSpawn"));
         assertTrue((Boolean) call(explicitAuto, "placeOnReconnect"));
@@ -351,6 +356,9 @@ final class LoomRealPlayerClientTest {
                 new String[]{"--auto-reconnect", "--reconnect-attempt-timeout-ms", "99"},
                 new String[]{"--auto-reconnect", "--reconnect-attempt-timeout-ms", "60001"},
                 new String[]{"--auto-reconnect", "--reconnect-attempt-timeout-ms"},
+                new String[]{"--auto-reconnect", "--reconnect-connect-timeout-ms", "49"},
+                new String[]{"--auto-reconnect", "--reconnect-connect-timeout-ms", "60001"},
+                new String[]{"--auto-reconnect", "--reconnect-connect-timeout-ms"},
                 new String[]{"--auto-reconnect", "--reconnect-target-file"},
                 new String[]{"--auto-reconnect", "--reconnect-target-file", ""},
                 new String[]{"--auto-reconnect", "--reconnect-spawn", "1", "2"},
@@ -448,6 +456,46 @@ final class LoomRealPlayerClientTest {
         assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, "garbage"));
         assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, "127.0.0.1 70000"));
         assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, ""));
+    }
+
+    @Test
+    void targetFileChangeWakesReconnectSleepEarly() throws Exception {
+        Path target = Files.createTempFile("loom-reconnect-target-", ".txt");
+        try {
+            Files.writeString(target, "127.0.0.1 25566\n");
+            Object options = parseWithPort(25565, "--auto-reconnect", "--reconnect-target-file", target.toString(),
+                    "--reconnect-interval-ms", "2000");
+            LoomRealPlayerClient client = client(options);
+            Object auto = call(options, "autoReconnect");
+            long start = System.nanoTime();
+            Object result = call(client, "sleepBeforeNextReconnect", new Class<?>[]{long.class, AUTO_OPTIONS,
+                    String.class, int.class}, 2000L, auto, "127.0.0.1", 25565);
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertEquals(Boolean.TRUE, result);
+            assertTrue(elapsedMillis < 500L, "target change should wake the reconnect sleep early, elapsed " + elapsedMillis);
+        } finally {
+            Files.deleteIfExists(target);
+        }
+    }
+
+    @Test
+    void targetFileChangeAbortsOnlyBeforeJoinedAttempt() throws Exception {
+        Path target = Files.createTempFile("loom-reconnect-target-", ".txt");
+        try {
+            Files.writeString(target, "127.0.0.1 25566\n");
+            Object options = parseWithPort(25565, "--auto-reconnect", "--reconnect-target-file", target.toString());
+            LoomRealPlayerClient client = client(options);
+            Object session = autoSession(options, 2);
+            setField(session, "reconnectAttempt", 2);
+            IOException failure = assertThrows(IOException.class, () -> call(client, "throwIfTargetChanged",
+                    new Class<?>[]{SESSION}, session));
+            assertTrue(failure.getMessage().contains("target changed from 127.0.0.1:25565 to 127.0.0.1:25566"),
+                    failure.getMessage());
+            setField(session, "joined", true);
+            call(client, "throwIfTargetChanged", new Class<?>[]{SESSION}, session);
+        } finally {
+            Files.deleteIfExists(target);
+        }
     }
 
 
