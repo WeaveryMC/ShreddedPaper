@@ -38,6 +38,20 @@ node-c/node-d workload save/commit wait (default 240s) and summary records
 per-node workload/commit plus stop timings; --skip-node-cd-workload default
 behavior is unchanged (workload runs unless the flag is passed).
 
+Long-soak chunk-commit wait (t53): after node-b clients are PLACED, the script
+records the node-b log offset and later waits for the target CHUNK_DATA commit
+from that offset, not only from the post-disconnect save-all mark.  A long
+soak can trigger an autosave that commits the target chunk (and publishes a
+newer player-data version) before disconnect/save-all; because the chunk is
+unchanged afterwards, save-all legitimately emits no new CHUNK_DATA commit for
+it.  The wait accepts such a post-placement commit and records its sequence,
+whether it occurred before or after the post-disconnect save-all mark, plus
+all node-b PUBLISHED versions after restore (including autosave versions
+observed during soak).  Every player's targetB coordinate is checked to map to
+the expected chunk before the wait; commits before the placement mark are not
+accepted.  Summary records player_chunk_check, node_b_player_chunk_commit and
+node_b_player_chunk_commit_offset_basis.
+
 Fault injection (t44, all opt-in; default happy path unchanged):
   * --fault-rpo-online-kill: after the baseline node-a PUBLISHED snapshot,
     reconnect players to node-a, keep them online without save-all and let
@@ -344,6 +358,7 @@ RESTORE_SKIPPED_MARKER = 'LOOM_PLAYER_DATA_RESTORE_SKIPPED '
 WORLD_REMAP_MARKER = 'LOOM_PLAYER_DATA_WORLD_REMAP '
 BATCH_COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_BATCH_COMMITTED '
 COMMITTED_MARKER = 'LOOM_WORLDSTORE_ONLINE_COMMITTED '
+PLAYER_TARGET_CHUNK = (800, 800)
 FAULT_BAD_SNAPSHOT_INVALID_MARKERS = (
     'LOOM_PLAYER_DATA_MARKER_MISMATCH ',
     'LOOM_PLAYER_DATA_MARKER_INVALID ',
@@ -754,8 +769,8 @@ def collect_takeover_restore(text, player):
 
 def validate_node_b_republished_event(event, player, restored):
     tag = player_tag(player)
-    if event['version'] != 2:
-        raise RuntimeError(f'node-b PUBLISHED version={event["version"]}, expected 2 for {tag}: {event["line"]}')
+    if event['version'] <= restored['version']:
+        raise RuntimeError(f'node-b PUBLISHED version={event["version"]}, expected version > restored version {restored["version"]} for {tag}: {event["line"]}')
     if event['source'] != 'node-b' or event['owner'] != 'node-b':
         raise RuntimeError(f'node-b PUBLISHED source/owner unexpected for {tag}: {event["line"]}')
     if event['sessionEpoch'] != 2:
@@ -820,6 +835,8 @@ def legacy_player_data_summary(player):
             'republished_checksum': event['checksum'],
             'republished_region': event['region'],
             'republished_retry': event['retry'],
+            'published_versions_after_restore': player.get('published_versions_after_restore'),
+            'published_events_after_restore': player.get('published_events_after_restore'),
         })
     return data
 
@@ -1034,6 +1051,63 @@ def commit_pattern(center, chunk_x, chunk_z):
     chunk = f'{chunk_x},{chunk_z}'
     return re.compile(r'LOOM_WORLDSTORE_ONLINE_COMMITTED world=\S+ region=' + re.escape(region)
                       + r' chunk=' + re.escape(chunk) + r' type=CHUNK_DATA\b')
+
+
+def block_chunk(coord):
+    return (coord[0] // 16, coord[2] // 16)
+
+
+def wait_player_chunk_commit(nas, node, log_path, center, chunk, since_mark, save_mark, timeout, description):
+    started = time.monotonic()
+    pattern = commit_pattern(center, chunk[0], chunk[1])
+    try:
+        match, text = nas.wait_log(node, log_path, pattern, timeout, description, offset=since_mark)
+    except RuntimeError as exception:
+        text = nas.read_log(node, log_path)
+        prior = list(pattern.finditer(text[:since_mark])) if since_mark > 0 else []
+        prior_lines = [item.group(0) for item in prior[-3:]]
+        raise RuntimeError(f'{description} not observed after placement log offset {since_mark} within {timeout}s; '
+                           f'prior target-chunk CHUNK_DATA commit(s) before that offset are not accepted as evidence for the post-placement block change: '
+                           f'{len(prior)} prior match(es) {prior_lines}; original error: {exception}') from exception
+    waited = round(time.monotonic() - started, 1)
+    window = text[since_mark:] if len(text) >= since_mark else text
+    matches = list(pattern.finditer(window))
+    selected = matches[-1] if matches else match
+    selected_start = selected.start()
+    line_start = window.rfind('\n', 0, selected_start) + 1
+    line_end = window.find('\n', selected_start)
+    line = window[line_start:] if line_end == -1 else window[line_start:line_end]
+    fields = parse_fields(line.split(COMMITTED_MARKER, 1)[1]) if COMMITTED_MARKER in line else {}
+    raw_sequence = fields.get('sequence', '')
+    sequence = int(raw_sequence) if raw_sequence.isdigit() else raw_sequence
+    raw_epoch = fields.get('epoch', '')
+    epoch = int(raw_epoch) if raw_epoch.isdigit() else raw_epoch
+    absolute_offset = since_mark + selected_start
+    prior = list(pattern.finditer(text[:since_mark])) if since_mark > 0 else []
+    prior_line = prior[-1].group(0).strip() if prior else None
+    return {
+        'node': node, 'log': log_path, 'description': description,
+        'world': fields.get('world', 'minecraft:overworld'),
+        'region': fields.get('region', f'{center[0]},{center[1]}'),
+        'chunk': fields.get('chunk', f'{chunk[0]},{chunk[1]}'),
+        'type': fields.get('type', 'CHUNK_DATA'),
+        'sequence': sequence, 'epoch': epoch,
+        'matched': True,
+        'match_line': line.strip(),
+        'matched_absolute_offset': absolute_offset,
+        'wait_offset_basis': 'after all node-b clients PLACED targetB (before soak and post-disconnect save-all)',
+        'since_mark': since_mark, 'post_disconnect_save_mark': save_mark,
+        'matches_after_placement_mark': len(matches),
+        'observed_before_post_disconnect_save': absolute_offset < save_mark,
+        'observed_at_or_after_post_disconnect_save': absolute_offset >= save_mark,
+        'prior_target_chunk_commits_before_placement_mark': len(prior),
+        'prior_target_chunk_commit_line': prior_line,
+        'wait_seconds': waited,
+        'timeout_seconds': timeout,
+        'note': ('target chunk CHUNK_DATA commit searched from the log offset captured after all node-b clients PLACED targetB; '
+                 'a commit already made by autosave during a long soak counts, and a new commit after save-all is not required when the chunk is unchanged; '
+                 'commits before the placement mark are not accepted'),
+    }
 
 
 def parse_force_handoffs(text):
@@ -2969,6 +3043,7 @@ def run_duplicate_login_fault(args, nas, ctx):
 
 def run_soak_hold(args, nas, ctx, clients_by_uuid):
     requested = float(getattr(args, 'soak_seconds', 0.0) or 0.0)
+    ctx.soak_log_window = None
     if requested <= 0:
         ctx.summary['soak'] = {'enabled': False, 'requested_seconds': 0.0,
                                'phase': 'node-b post-restore pre-disconnect',
@@ -2979,6 +3054,7 @@ def run_soak_hold(args, nas, ctx, clients_by_uuid):
     pid_file = root + '/server-b/server.pid'
     started = time.monotonic()
     deadline = started + requested
+    window_start = nas.log_mark('node-b', log_path)
     checks = 0
     print(f'soak: holding {len(ctx.players)} player(s) online on node-b for {requested:g}s before disconnect/republish', flush=True)
     while True:
@@ -3001,10 +3077,13 @@ def run_soak_hold(args, nas, ctx, clients_by_uuid):
             break
         time.sleep(min(5.0, remaining))
     elapsed = round(time.monotonic() - started, 1)
+    window_end = nas.log_mark('node-b', log_path)
+    ctx.soak_log_window = (window_start, window_end)
     ctx.summary['soak'] = {
         'enabled': True, 'requested_seconds': requested, 'elapsed_seconds': elapsed,
         'checks': checks, 'players': len(ctx.players), 'node': 'node-b',
         'phase': 'node-b post-restore pre-disconnect',
+        'log_window': {'start': window_start, 'end': window_end},
         'note': 'clients held online after takeover/restore verification and before disconnect/republish; minimal soak path only (no extra reconnect cycles or node-b fault/partition injection)',
     }
     ctx.summary['checks'].append(f'soak:node-b:{elapsed}s:players={len(ctx.players)}')
@@ -3014,6 +3093,21 @@ def run_soak_hold(args, nas, ctx, clients_by_uuid):
 def run_client_b_and_verify(args, nas, ctx):
     root = args.remote_root
     server_b_log = root + '/server-b/server.log'
+    chunk_checks = {}
+    for spec in ctx.player_specs:
+        actual_chunk = block_chunk(spec['target_b'])
+        chunk_checks[spec['name']] = {'target_b': list(spec['target_b']),
+                                      'chunk': list(actual_chunk),
+                                      'expected_chunk': list(PLAYER_TARGET_CHUNK)}
+        if actual_chunk != PLAYER_TARGET_CHUNK:
+            raise RuntimeError(f'node-b targetB for {spec["name"]} is in chunk {actual_chunk}, expected {PLAYER_TARGET_CHUNK}; '
+                               'the player chunk commit wait would check the wrong chunk')
+    ctx.summary['player_chunk_check'] = {
+        'target_chunk': list(PLAYER_TARGET_CHUNK),
+        'all_target_b_in_expected_chunk': True,
+        'players': chunk_checks,
+        'note': 'every player targetB block coordinate is mapped to its chunk and must equal the fixed player region chunk used by the CHUNK_DATA commit wait',
+    }
     tunnel = Tunnel(nas, 'node-b', free_port(), args.server_port, ctx.local_root / 'tunnel-node-b.log')
     ctx.tunnels.append(tunnel)
     wait_tunnel_ready(tunnel)
@@ -3038,6 +3132,12 @@ def run_client_b_and_verify(args, nas, ctx):
     for spec, player, result in zip(ctx.player_specs, ctx.players, placed_results):
         player['client_b'] = {'name': spec['name'], 'uuid': spec['uuid'],
                               'placed': list(result['placed']), 'expected_spawn': list(spec['saved_position'])}
+    chunk_wait_mark = nas.log_mark('node-b', server_b_log)
+    ctx.summary['node_b_player_chunk_commit_offset_basis'] = {
+        'mark': chunk_wait_mark,
+        'basis': 'after all node-b clients PLACED targetB and before takeover/file verification, soak, disconnect and save-all',
+        'note': 'target chunk commit wait starts at this mark, not at the post-disconnect save-all mark; a commit already made during a long soak/autosave is accepted',
+    }
     deadline = time.monotonic() + 60
     pending = {player['uuid']: player for player in ctx.players}
     while pending:
@@ -3116,7 +3216,19 @@ def run_client_b_and_verify(args, nas, ctx):
     send_console(nas, 'node-b', args, 'server-b', 'save-all flush')
     nas.wait_log('node-b', server_b_log, re.compile(r'Saved the game'), 180, 'node-b player save completion', offset=mark)
     ctx.summary['timings']['node_b_save_all_seconds'] = round(time.monotonic() - save_started, 1)
-    nas.wait_log('node-b', server_b_log, commit_pattern(MAIN_CENTER, 800, 800), 120, 'node-b player chunk commit', offset=mark)
+    commit_started = time.monotonic()
+    chunk_commit = wait_player_chunk_commit(nas, 'node-b', server_b_log, MAIN_CENTER, PLAYER_TARGET_CHUNK,
+                                            chunk_wait_mark, mark, 120, 'node-b player chunk commit')
+    ctx.summary['timings']['node_b_player_chunk_commit_seconds'] = round(time.monotonic() - commit_started, 1)
+    ctx.summary['node_b_player_chunk_commit'] = chunk_commit
+    ctx.summary['checks'].append(f"node-b:player-chunk-commit:chunk={PLAYER_TARGET_CHUNK[0]},{PLAYER_TARGET_CHUNK[1]}:sequence={chunk_commit['sequence']}")
+    if chunk_commit['observed_before_post_disconnect_save']:
+        print(f"node-b player chunk commit verified from an earlier post-placement commit (chunk={PLAYER_TARGET_CHUNK[0]},{PLAYER_TARGET_CHUNK[1]} "
+              f"sequence={chunk_commit['sequence']} epoch={chunk_commit['epoch']}); it was already committed before the post-disconnect save-all, "
+              'consistent with autosave during a long soak; chunk was unchanged so no new commit after save-all is required', flush=True)
+    else:
+        print(f"node-b player chunk commit verified after save-all (chunk={PLAYER_TARGET_CHUNK[0]},{PLAYER_TARGET_CHUNK[1]} "
+              f"sequence={chunk_commit['sequence']} epoch={chunk_commit['epoch']})", flush=True)
     deadline = time.monotonic() + 120
     pending = {player['uuid']: player for player in ctx.players}
     while pending:
@@ -3133,8 +3245,34 @@ def run_client_b_and_verify(args, nas, ctx):
                       if event['source'] == 'node-b' and event['version'] > restored['version']]
             if not events:
                 continue
-            event = validate_node_b_republished_event(events[-1], player, restored)
+            versions = [candidate['version'] for candidate in events]
+            if versions != sorted(set(versions)):
+                raise RuntimeError(f'node-b PUBLISHED versions after restore were not strictly increasing for {tag}: {versions}')
+            for candidate in events:
+                validate_node_b_republished_event(candidate, player, restored)
+            event = events[-1]
+            soak_window = getattr(ctx, 'soak_log_window', None)
+            published_after_restore = []
+            for candidate in events:
+                candidate_line = candidate.get('line', '')
+                candidate_offset = text.find(candidate_line) if candidate_line else -1
+                observed_during_soak = None
+                if soak_window and candidate_offset >= 0:
+                    observed_during_soak = soak_window[0] <= candidate_offset <= soak_window[1]
+                published_after_restore.append({
+                    'version': candidate['version'],
+                    'checksum': candidate['checksum'],
+                    'source': candidate['source'],
+                    'owner': candidate['owner'],
+                    'sessionEpoch': candidate['sessionEpoch'],
+                    'size': candidate['size'],
+                    'log_offset': candidate_offset if candidate_offset >= 0 else None,
+                    'observed_during_soak': observed_during_soak,
+                    'line': candidate_line,
+                })
             player['republished'] = event
+            player['published_events_after_restore'] = published_after_restore
+            player['published_versions_after_restore'] = [item['version'] for item in published_after_restore]
             player.update({
                 'republished_version': event['version'],
                 'republished_source': event['source'],
@@ -3144,6 +3282,8 @@ def run_client_b_and_verify(args, nas, ctx):
                 'republished_checksum': event['checksum'],
                 'republished_region': event['region'],
                 'republished_retry': event['retry'],
+                'published_versions_after_restore': [item['version'] for item in published_after_restore],
+                'published_events_after_restore': published_after_restore,
             })
             pending.pop(uuid)
         if pending:
