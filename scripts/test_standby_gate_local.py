@@ -255,9 +255,9 @@ def run(args):
     loom_revision = "unknown"
     loom_dirty = "unknown"
     try:
-        loom_revision = subprocess.check_output(["git", "-C", str(loom_path), "rev-parse", "HEAD"],
+        loom_revision = subprocess.check_output(["git", "-c", "safe.directory=*", "-C", str(loom_path), "rev-parse", "HEAD"],
                                                 stderr=subprocess.DEVNULL, timeout=20).decode().strip()
-        loom_dirty = bool(subprocess.check_output(["git", "-C", str(loom_path), "status", "--porcelain"],
+        loom_dirty = bool(subprocess.check_output(["git", "-c", "safe.directory=*", "-C", str(loom_path), "status", "--porcelain"],
                                                   stderr=subprocess.DEVNULL, timeout=20).decode().strip())
     except Exception as failure:
         loom_dirty = "unknown: " + str(failure)
@@ -367,7 +367,9 @@ def run(args):
                 "x": MAIN_CENTER[0], "z": MAIN_CENTER[1],
                 "extra_footprints": [{"x": ANCHOR_CENTER[0], "z": ANCHOR_CENTER[1]}],
                 "nodes": [
-                    {"id": "node-a", "check": ["sh", "-c", f"kill -0 {server_a.process.pid}"]},
+                    # A zombie still answers kill -0; require a live (non-Z) state too. The harness
+                    # also reaps node-a before the supervisor starts its dead-owner detection.
+                    {"id": "node-a", "check": ["sh", "-c", f"kill -0 {server_a.process.pid} 2>/dev/null && ps -o stat= -p {server_a.process.pid} | grep -qv Z"]},
                     {"id": "node-b", "check": ["sh", "-c", f"grep -q LOOM_WORLDSTORE_ONLINE_READY {root / 'node-b.log'}"],
                      "activation_file": str(token_file)},
                 ],
@@ -381,6 +383,12 @@ def run(args):
         summary["n1_before_kill"] = pre_kill
         require_n1(pre_kill, "before kill")
         os.kill(server_a.process.pid, signal.SIGKILL)
+        # Reap the killed JVM before the supervisor polls: an unreaped zombie still answers
+        # kill -0, which would make the supervisor believe node-a is healthy forever.
+        server_a.process.wait(timeout=10)
+        if server_a.process.poll() is None or server_a.process.returncode != -signal.SIGKILL:
+            raise RuntimeError("node-a was not reaped after SIGKILL: returncode=" + str(server_a.process.returncode))
+        summary["checks"].append("N1:node-a-reaped-after-sigkill")
         started = time.monotonic()
         supervisor.wait_line(re.compile(r"failed over from node-a to node-b"), 150)
         summary["failover_supervisor_seconds"] = round(time.monotonic() - started, 1)
