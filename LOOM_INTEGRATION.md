@@ -144,6 +144,13 @@ chunk-system:
 - In the original baseline, a 1232–1236-chunk shutdown save was limited by one I/O thread plus two ordered RPCs per changed chunk. Each chunk now has one CommitChunk, but still pays one bbolt transaction/fsync. JVM-side `CommitBatch` is the next throughput step.
 - The startup log prints `Paper is using X worker threads, Y I/O threads`; online WorldStore READY also warns when the Moonrise I/O-thread count is below 4.
 
+### Online WorldStore restore and persistent chunk tickets
+
+- `minecraft:chunk_tickets` stays in the SavedData allowlist and is restored before the level is loaded. When online WorldStore (`loom.world-store-enabled: true`) is active, activation of the restored persistent tickets is deferred from `MinecraftServer.prepareLevel` until after every target Region was restored: `LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_DEFERRED world=<w>` is logged instead of activating tickets during `Preparing level`, and `LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_ACTIVATED world=<w>` is logged inside the restore barrier before `LOOM_WORLDSTORE_ONLINE_READY` and gameplay admission.
+- Why: a restored forced ticket (for example chunk `800,800` at ticket level 31) loads a 5x5 area of persistent chunks during level preparation, which can make a Loom Region (for example `99,99`) loaded before `startAfterLevels`. `restoreRegion` must rewrite local files from the journal and fails closed with `online WorldStore startup cannot rewrite a loaded Region ...`; a crash during that failure can leave local-only chunks and a retry on the same world directory then fails closed with `local CHUNK_DATA data is missing from WorldStore at <x>,<z>`. Deferring ticket activation lets the restore rewrite local files first; the ticketed chunks then load from the restored files. The loaded-Region guard and the local-vs-journal check stay fail-closed and unchanged.
+- Failure semantics: if the Region restore or ticket activation fails, startup sets `abnormalExit`, does not log READY and does not tick/admit players; tickets are not applied to a half-restored world.
+- Retry/ops note: a failed startup that has not reached READY/ownership must not be retried on the same derived world directory. Archive each attempt's `server.log` (do not delete/overwrite it), and only for a standby that was never READY/owner clear its derived `world/`, WorldData markers, `session.lock` and activation-token state before a clean retry; never clear a world that was ever READY/owner. Otherwise fail fast instead of looping restarts. Non-online modes keep the vanilla ticket activation point in `prepareLevel`.
+
 ### Online WorldStore restore telemetry (t21 Phase 0)
 
 Startup restore and failover measurements now log millisecond durations without changing any

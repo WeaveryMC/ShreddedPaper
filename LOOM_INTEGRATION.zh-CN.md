@@ -144,6 +144,13 @@ chunk-system:
 - 原始基线中每组 1232–1236 个 chunk 的停服保存受“单 I/O 线程 + 每变更 chunk 两次顺序 RPC”限制；现在每 chunk 仅保留一次 CommitChunk，但仍是一次 bbolt 事务/fsync。JVM 侧 `CommitBatch` 落地是下一步吞吐优化。
 - 启动日志会打印 `Paper is using X worker threads, Y I/O threads`；在线 WorldStore READY 时会额外提醒 Moonrise I/O 线程数过低（<4）。
 
+### 在线 WorldStore 恢复与 persistent chunk tickets
+
+- `minecraft:chunk_tickets` 仍在 SavedData allowlist 中，并在关卡加载前恢复。启用在线 WorldStore（`loom.world-store-enabled: true`）时，恢复后的 persistent tickets 不会在 `MinecraftServer.prepareLevel` 激活，而是延迟到所有目标 Region 恢复完成后：`Preparing level` 阶段只输出 `LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_DEFERRED world=<w>`；在恢复屏障内、`LOOM_WORLDSTORE_ONLINE_READY` 与 gameplay admission 之前输出 `LOOM_WORLDSTORE_ONLINE_PERSISTENT_TICKETS_ACTIVATED world=<w>`。
+- 原因：恢复出的 forced ticket（例如 chunk `800,800`、ticket level 31）会在关卡准备阶段加载 5x5 的 persistent chunks，可能使某个 Loom Region（例如 `99,99`）在 `startAfterLevels` 之前已处于 loaded 状态。`restoreRegion` 需要按 journal 重写本地文件，此时会 fail-closed 抛 `online WorldStore startup cannot rewrite a loaded Region ...`；该失败若崩溃，崩溃保存会留下 journal 无记录的本地 chunk，随后在同一 world 目录重试会再次 fail-closed：`local CHUNK_DATA data is missing from WorldStore at <x>,<z>`。延迟 ticket 激活让恢复先完成本地文件重写，ticketed chunks 再从恢复后的文件加载；loaded Region guard 与 local-vs-journal 检查保持 fail-closed 不变。
+- 失败语义：Region 恢复或 ticket 激活失败都会设置 `abnormalExit`，不输出 READY、不进入 tick/admission，tickets 不会应用到半恢复的世界。
+- 重试/运维注意：未达到 READY/所有权的失败启动不得在同一派生 world 目录上重试。每次尝试的 `server.log` 必须归档保留（不要删除/覆盖）；仅当 standby 从未 READY/成为 owner 时才可在干净重试前清理其派生的 `world/`、WorldData markers、`session.lock` 与 activation token 状态；曾 READY/owner 的 world 绝不能清理。否则应 fail-fast，不要循环重启。非在线模式保持 `prepareLevel` 的原版激活点。
+
 ### 在线 WorldStore 恢复计时遥测（t21 Phase 0）
 
 启动恢复与 failover 现在输出毫秒耗时日志，不改变任何 fencing/顺序/失败语义：`LOOM_WORLDSTORE_ONLINE_RESTORE_BEGIN targets=<n> centers=<...>` 在串行 Region 循环前输出；每个 Region 输出 `LOOM_WORLDSTORE_ONLINE_RESTORE_REGION world=<w> region=<x>,<z> duration_ms=<ms> total_ms=<ms>`（含无历史 Region），有历史 Region 的 `LOOM_WORLDSTORE_ONLINE_RESTORED` 增加 `acquire_ms read_ms chunks_ms rewrite_ms duration_ms`；空 Region 输出 `LOOM_WORLDSTORE_ONLINE_RESTORE_EMPTY`；`LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF ... duration_ms=<ms>` 记录 ForceHandoff RPC 耗时；`LOOM_WORLDSTORE_ONLINE_READY ... restore_ms=<ms>` 追加恢复总耗时；`LOOM_GAMEPLAY_ADMISSION_DONE targets=<n> duration_ms=<ms>` 标记启动 tick 准入完成。耗时使用 JVM 单调时钟，既有 key=value 字段保持不变以兼容解析。这些字段只做观测；产品侧接管耗时必须以这些锚点（及 failover 监督进程的计时字段）为准，不能用测试编排的 SSH 耗时。
