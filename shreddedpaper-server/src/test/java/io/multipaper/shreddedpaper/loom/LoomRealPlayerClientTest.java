@@ -1,7 +1,17 @@
 package io.multipaper.shreddedpaper.loom;
 
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.protocol.game.ClientboundLoginPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
+import net.minecraft.network.protocol.game.CommonPlayerSpawnInfo;
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -18,6 +28,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -568,6 +580,84 @@ final class LoomRealPlayerClientTest {
         Object notJoined = autoSession(options, 2);
         assertFalse((Boolean) call(LoomRealPlayerClient.class, "isJoinedAttempt", new Class<?>[]{SESSION}, notJoined));
         assertFalse((Boolean) call(LoomRealPlayerClient.class, "isJoinedAttempt", new Class<?>[]{SESSION}, (Object) null));
+    }
+
+    @Test
+    void acceptDimensionChangesIsOptInAndCompatibleWithOtherModes() throws Exception {
+        Object defaults = parse("--require-transfer");
+        assertFalse((Boolean) call(defaults, "acceptDimensionChanges"));
+        Object flagged = parse("--accept-dimension-changes", "--require-transfer");
+        assertTrue((Boolean) call(flagged, "acceptDimensionChanges"));
+        Object auto = parse("--accept-dimension-changes", "--auto-reconnect");
+        assertTrue((Boolean) call(auto, "acceptDimensionChanges"));
+        assertNotNull(call(auto, "autoReconnect"));
+    }
+
+    @Test
+    void loginCapturesSpawnDimension() throws Exception {
+        ResourceKey<Level> nether = ResourceKey.create(Registries.DIMENSION, Identifier.withDefaultNamespace("the_nether"));
+        CommonPlayerSpawnInfo spawnInfo = spawnInfo(nether);
+        ClientboundLoginPacket login = new ClientboundLoginPacket(1, false, Set.of(nether), 20, 2, 2, false, true,
+                false, spawnInfo, false, false);
+        Object options = parse();
+        LoomRealPlayerClient client = client(options);
+        Object session = autoSession(options, 2);
+        call(client, "handleGame", new Class<?>[]{SESSION, String.class, Object[].class}, session, "handleLogin",
+                new Object[]{login});
+        assertSame(nether, field(session, "dimension"));
+        assertEquals(GameType.CREATIVE, field(session, "gameType"));
+    }
+
+    @Test
+    void respawnAndPostJoinTeleportRequireAcceptDimensionChanges() throws Exception {
+        ResourceKey<Level> overworld = ResourceKey.create(Registries.DIMENSION, Identifier.withDefaultNamespace("overworld"));
+        ResourceKey<Level> nether = ResourceKey.create(Registries.DIMENSION, Identifier.withDefaultNamespace("the_nether"));
+        ClientboundRespawnPacket respawn = new ClientboundRespawnPacket(spawnInfo(nether), (byte) 0);
+        ClientboundPlayerPositionPacket position = new ClientboundPlayerPositionPacket(7,
+                new PositionMoveRotation(new Vec3(1.5D, 64.0D, 2.5D), Vec3.ZERO, 0.0F, 0.0F), Set.of());
+
+        Object offOptions = parse("--require-transfer");
+        LoomRealPlayerClient offClient = client(offOptions);
+        Object offSession = autoSession(offOptions, 2);
+        ((CountDownLatch) field(offSession, "initialTeleport")).countDown();
+        setField(offSession, "dimension", overworld);
+        setField(offSession, "connection", org.mockito.Mockito.mock(net.minecraft.network.Connection.class));
+        call(offClient, "handleGame", new Class<?>[]{SESSION, String.class, Object[].class}, offSession,
+                "handleRespawn", new Object[]{respawn});
+        assertSame(overworld, field(offSession, "dimension"));
+        assertFalse((Boolean) field(offSession, "respawnPending"));
+        call(offClient, "handleGame", new Class<?>[]{SESSION, String.class, Object[].class}, offSession,
+                "handleMovePlayer", new Object[]{position});
+        Object offFailure = ((AtomicReference<?>) field(offClient, "failure")).get();
+        assertNotNull(offFailure);
+        assertTrue(((Throwable) offFailure).getMessage().contains("position correction"));
+
+        Object onOptions = parse("--accept-dimension-changes");
+        LoomRealPlayerClient onClient = client(onOptions);
+        Object onSession = autoSession(onOptions, 2);
+        ((CountDownLatch) field(onSession, "initialTeleport")).countDown();
+        setField(onSession, "dimension", overworld);
+        net.minecraft.network.Connection connection = org.mockito.Mockito.mock(net.minecraft.network.Connection.class);
+        setField(onSession, "connection", connection);
+        call(onClient, "handleGame", new Class<?>[]{SESSION, String.class, Object[].class}, onSession,
+                "handleRespawn", new Object[]{respawn});
+        assertSame(nether, field(onSession, "dimension"));
+        assertTrue((Boolean) field(onSession, "respawnPending"));
+        call(onClient, "handleGame", new Class<?>[]{SESSION, String.class, Object[].class}, onSession,
+                "handleMovePlayer", new Object[]{position});
+        assertNull(((AtomicReference<?>) field(onClient, "failure")).get());
+        assertFalse((Boolean) field(onSession, "respawnPending"));
+        PositionMoveRotation actual = (PositionMoveRotation) field(onSession, "position");
+        assertEquals(1.5D, actual.position().x, 0.0001D);
+        assertEquals(64.0D, actual.position().y, 0.0001D);
+        assertEquals(2.5D, actual.position().z, 0.0001D);
+        org.mockito.Mockito.verify(connection).send(
+                org.mockito.ArgumentMatchers.any(ServerboundAcceptTeleportationPacket.class));
+    }
+
+    private static CommonPlayerSpawnInfo spawnInfo(ResourceKey<Level> dimension) {
+        return new CommonPlayerSpawnInfo(null, dimension, 0L, GameType.CREATIVE, Optional.empty(), false, false,
+                Optional.empty(), 0, 0);
     }
 
     private static Object parse(String... extra) throws Exception {

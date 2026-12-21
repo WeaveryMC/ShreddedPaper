@@ -37,6 +37,7 @@ import net.minecraft.network.protocol.game.ClientboundBundlePacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
@@ -67,6 +68,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
@@ -218,7 +220,7 @@ public final class LoomRealPlayerClient {
         boolean cycleLogging = current.id > 1 && transfer != null && transfer.cycleMode();
         if (current.id > 1 && !cycleLogging && !autoMode) {
             this.print("LOOM_REAL_PLAYER RECONNECTED name=" + this.options.name() + " uuid=" + this.uuid
-                    + " session=" + current.id);
+                    + " session=" + current.id + this.dimensionField(current));
         }
         this.await(current, current.initialTeleport, deadline, CONNECT_TIMEOUT_SECONDS, "initial teleport");
         current.connection.send(new ServerboundPlayerLoadedPacket());
@@ -245,7 +247,9 @@ public final class LoomRealPlayerClient {
             this.printReconnectTiming(current);
         }
         if (current.id == 1) {
-            this.print("LOOM_REAL_PLAYER READY name=" + this.options.name() + " uuid=" + this.uuid);
+            this.print("LOOM_REAL_PLAYER READY name=" + this.options.name() + " uuid=" + this.uuid
+                    + this.dimensionField(current) + " x=" + spawn.position().x + " y=" + spawn.position().y
+                    + " z=" + spawn.position().z);
         } else {
             this.throwIfJoinFailed(current);
             String cycle = cycleLogging ? " cycle=" + current.cycle : "";
@@ -255,19 +259,21 @@ public final class LoomRealPlayerClient {
             if (autoMode) {
                 this.print("LOOM_REAL_PLAYER RECONNECTED name=" + this.options.name() + " uuid=" + this.uuid
                         + " session=" + current.id + autoFields + " x=" + spawn.position().x + " y=" + spawn.position().y
-                        + " z=" + spawn.position().z + " t_ms=" + System.currentTimeMillis());
+                        + " z=" + spawn.position().z + " t_ms=" + System.currentTimeMillis()
+                        + this.dimensionField(current));
                 this.print("LOOM_REAL_PLAYER JOINED name=" + this.options.name() + " uuid=" + this.uuid
                         + " session=" + current.id + autoFields + " x=" + spawn.position().x + " y=" + spawn.position().y
-                        + " z=" + spawn.position().z + " t_ms=" + System.currentTimeMillis());
+                        + " z=" + spawn.position().z + " t_ms=" + System.currentTimeMillis()
+                        + this.dimensionField(current));
             } else {
                 if (cycleLogging) {
                     this.print("LOOM_REAL_PLAYER RECONNECTED name=" + this.options.name() + " uuid=" + this.uuid
                             + " session=" + current.id + cycle + " x=" + spawn.position().x + " y=" + spawn.position().y
-                            + " z=" + spawn.position().z);
+                            + " z=" + spawn.position().z + this.dimensionField(current));
                 }
                 this.print("LOOM_REAL_PLAYER TRANSFERRED_READY name=" + this.options.name() + " uuid=" + this.uuid
                         + " session=" + current.id + cycle + " x=" + spawn.position().x + " y=" + spawn.position().y
-                        + " z=" + spawn.position().z);
+                        + " z=" + spawn.position().z + this.dimensionField(current));
             }
         }
         if (!current.plan.place()) {
@@ -294,16 +300,17 @@ public final class LoomRealPlayerClient {
         this.throwIfJoinFailed(current);
         if (current.id == 1) {
             this.print("LOOM_REAL_PLAYER PLACED name=" + this.options.name() + " x=" + current.target.getX()
-                    + " y=" + current.target.getY() + " z=" + current.target.getZ());
+                    + " y=" + current.target.getY() + " z=" + current.target.getZ()
+                    + this.dimensionField(current));
         } else if (autoMode) {
             this.print("LOOM_REAL_PLAYER RECONNECTED_PLACED name=" + this.options.name() + " uuid=" + this.uuid
                     + " session=" + current.id + " attempt=" + current.reconnectAttempt
                     + " x=" + current.target.getX() + " y=" + current.target.getY() + " z=" + current.target.getZ()
-                    + " t_ms=" + System.currentTimeMillis());
+                    + " t_ms=" + System.currentTimeMillis() + this.dimensionField(current));
         } else {
             this.print("LOOM_REAL_PLAYER TRANSFERRED_PLACED name=" + this.options.name() + " uuid=" + this.uuid
                     + " session=" + current.id + " x=" + current.target.getX() + " y=" + current.target.getY()
-                    + " z=" + current.target.getZ());
+                    + " z=" + current.target.getZ() + this.dimensionField(current));
         }
     }
 
@@ -326,6 +333,43 @@ public final class LoomRealPlayerClient {
             return -1L;
         }
         return toMs - fromMs;
+    }
+
+    private void printTeleportMarkers(Session current, PositionMoveRotation position) {
+        long now = System.currentTimeMillis();
+        boolean respawn = current.respawnPending;
+        ResourceKey<Level> previous = current.respawnPreviousDimension;
+        long respawnAt = current.respawnAtMs;
+        boolean dimensionChanged = respawn && (previous == null || !previous.equals(current.dimension));
+        String dimension = dimensionId(current.dimension);
+        String coordinates = " x=" + position.position().x + " y=" + position.position().y
+                + " z=" + position.position().z;
+        long respawnToPositionMs = respawnAt <= 0L ? -1L : Math.max(0L, now - respawnAt);
+        if (dimensionChanged) {
+            this.print("LOOM_REAL_PLAYER DIMENSION name=" + this.options.name() + " uuid=" + this.uuid
+                    + " session=" + current.id + " dimension=" + dimension
+                    + (previous == null ? "" : " previous_dimension=" + dimensionId(previous))
+                    + coordinates + " respawn_to_position_ms=" + respawnToPositionMs
+                    + " t_ms=" + now);
+        }
+        String cause = respawn ? (dimensionChanged ? "dimension_change" : "respawn") : "server_teleport";
+        this.print("LOOM_REAL_PLAYER TELEPORTED name=" + this.options.name() + " uuid=" + this.uuid
+                + " session=" + current.id + " dimension=" + dimension
+                + (previous == null ? "" : " previous_dimension=" + dimensionId(previous))
+                + " cause=" + cause + coordinates
+                + (respawn ? " respawn_to_position_ms=" + respawnToPositionMs : "")
+                + " t_ms=" + now);
+        current.respawnPending = false;
+        current.respawnAtMs = 0L;
+        current.respawnPreviousDimension = null;
+    }
+
+    private static String dimensionId(ResourceKey<Level> dimension) {
+        return dimension == null ? "unknown" : dimension.identifier().toString();
+    }
+
+    private String dimensionField(Session current) {
+        return " dimension=" + dimensionId(current.dimension);
     }
 
     private void initializeNetworkConfiguration() throws ReflectiveOperationException {
@@ -1108,12 +1152,14 @@ public final class LoomRealPlayerClient {
             case "handleLogin" -> {
                 ClientboundLoginPacket packet = (ClientboundLoginPacket) args[0];
                 current.gameType = packet.commonPlayerSpawnInfo().gameType();
+                current.dimension = packet.commonPlayerSpawnInfo().dimension();
                 current.playLoginAtMs = System.currentTimeMillis();
                 current.playLogin.countDown();
             }
             case "handleMovePlayer" -> {
                 ClientboundPlayerPositionPacket packet = (ClientboundPlayerPositionPacket) args[0];
-                if (current.initialTeleport.getCount() == 0L) {
+                boolean initialTeleport = current.initialTeleport.getCount() != 0L;
+                if (!initialTeleport && !this.options.acceptDimensionChanges()) {
                     this.fail("server sent a position correction after the initial teleport (id=" + packet.id()
                             + "); the real client movement was not accepted", null);
                     return;
@@ -1122,8 +1168,28 @@ public final class LoomRealPlayerClient {
                 current.position = absolute;
                 current.connection.send(new ServerboundAcceptTeleportationPacket(packet.id(), absolute.position().x,
                         absolute.position().y, absolute.position().z, absolute.yRot(), absolute.xRot()));
-                current.initialTeleportAtMs = System.currentTimeMillis();
-                current.initialTeleport.countDown();
+                if (initialTeleport) {
+                    current.initialTeleportAtMs = System.currentTimeMillis();
+                    current.initialTeleport.countDown();
+                    // A new login may complete a saved-dimension respawn before the initial
+                    // position packet; the READY marker already carries the final dimension.
+                    current.respawnPending = false;
+                    current.respawnAtMs = 0L;
+                    current.respawnPreviousDimension = null;
+                    return;
+                }
+                this.printTeleportMarkers(current, absolute);
+            }
+            case "handleRespawn" -> {
+                ClientboundRespawnPacket packet = (ClientboundRespawnPacket) args[0];
+                if (!this.options.acceptDimensionChanges()) {
+                    return;
+                }
+                current.respawnPreviousDimension = current.dimension;
+                current.dimension = packet.commonPlayerSpawnInfo().dimension();
+                current.gameType = packet.commonPlayerSpawnInfo().gameType();
+                current.respawnPending = true;
+                current.respawnAtMs = System.currentTimeMillis();
             }
             case "handleKeepAlive" -> current.connection.send(new ServerboundKeepAlivePacket(
                     ((ClientboundKeepAlivePacket) args[0]).getId()));
@@ -1406,7 +1472,7 @@ public final class LoomRealPlayerClient {
 
     private record Options(String host, int port, String name, double x, double y, double z,
                            int placeX, int placeY, int placeZ, TransferOptions transfer,
-                           AutoReconnectOptions autoReconnect) {
+                           AutoReconnectOptions autoReconnect, boolean acceptDimensionChanges) {
         static Options parse(String[] args) {
             if (args.length < 9) {
                 throw new IllegalArgumentException("usage: host port name x y z placeX placeY placeZ"
@@ -1418,7 +1484,8 @@ public final class LoomRealPlayerClient {
                         + " [--auto-reconnect [--reconnect-timeout SECONDS] [--reconnect-interval-ms MS]"
                         + " [--reconnect-attempt-timeout-ms MS] [--reconnect-connect-timeout-ms MS]"
                         + " [--reconnect-target-file FILE]"
-                        + " [--reconnect-spawn X Y Z] [--reconnect-place X Y Z]]");
+                        + " [--reconnect-spawn X Y Z] [--reconnect-place X Y Z]]"
+                        + " [--accept-dimension-changes]");
             }
             String name = args[2];
             if (name.isEmpty() || name.length() > 16 || !name.chars().allMatch(c ->
@@ -1431,7 +1498,7 @@ public final class LoomRealPlayerClient {
             ExtraOptions extra = parseExtraOptions(args, x, y, z);
             Options result = new Options(args[0], Integer.parseInt(args[1]), name, x, y, z,
                     Integer.parseInt(args[6]), Integer.parseInt(args[7]), Integer.parseInt(args[8]),
-                    extra.transfer(), extra.autoReconnect());
+                    extra.transfer(), extra.autoReconnect(), extra.acceptDimensionChanges());
             if (result.port < 1 || result.port > 65535 || !Double.isFinite(result.x)
                     || !Double.isFinite(result.y) || !Double.isFinite(result.z)) {
                 throw new IllegalArgumentException("invalid port or non-finite expected spawn position");
@@ -1441,7 +1508,7 @@ public final class LoomRealPlayerClient {
 
         private static ExtraOptions parseExtraOptions(String[] args, double x, double y, double z) {
             if (args.length == 9) {
-                return new ExtraOptions(null, null);
+                return new ExtraOptions(null, null, false);
             }
             double transferX = x;
             double transferY = y;
@@ -1461,6 +1528,7 @@ public final class LoomRealPlayerClient {
             boolean hasTransferOption = false;
             boolean autoReconnect = false;
             boolean hasAutoReconnectOption = false;
+            boolean acceptDimensionChanges = false;
             long reconnectTimeoutSeconds = 300L;
             long reconnectIntervalMillis = 250L;
             long reconnectAttemptTimeoutMillis = 5000L;
@@ -1603,6 +1671,7 @@ public final class LoomRealPlayerClient {
                         reconnectPlace = new BlockPos(Integer.parseInt(args[index++]),
                                 Integer.parseInt(args[index++]), Integer.parseInt(args[index++]));
                     }
+                    case "--accept-dimension-changes" -> acceptDimensionChanges = true;
                     default -> throw new IllegalArgumentException("unknown option: " + option);
                 }
             }
@@ -1667,11 +1736,12 @@ public final class LoomRealPlayerClient {
                             reconnectAttemptTimeoutMillis, reconnectConnectTimeoutMillis, reconnectTargetFile,
                             reconnectSpawn, reconnectPlace)
                     : null;
-            return new ExtraOptions(transfer, auto);
+            return new ExtraOptions(transfer, auto, acceptDimensionChanges);
         }
     }
 
-    private record ExtraOptions(TransferOptions transfer, AutoReconnectOptions autoReconnect) {
+    private record ExtraOptions(TransferOptions transfer, AutoReconnectOptions autoReconnect,
+                                boolean acceptDimensionChanges) {
     }
 
     private record AutoReconnectOptions(long timeoutSeconds, long intervalMillis, long attemptTimeoutMillis,
@@ -1851,6 +1921,10 @@ public final class LoomRealPlayerClient {
         private volatile long configurationFinishedAtMs;
         private volatile long playLoginAtMs;
         private volatile long initialTeleportAtMs;
+        private volatile ResourceKey<Level> dimension;
+        private volatile ResourceKey<Level> respawnPreviousDimension;
+        private volatile boolean respawnPending;
+        private volatile long respawnAtMs;
         private Connection connection;
         private ClientLoginPacketListener loginListener;
         private ClientConfigurationPacketListener configurationListener;
