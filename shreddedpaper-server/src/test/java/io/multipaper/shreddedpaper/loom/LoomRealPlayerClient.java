@@ -102,6 +102,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class LoomRealPlayerClient {
     private static final long CONNECT_TIMEOUT_SECONDS = 60L;
     private static final long ACTION_TIMEOUT_SECONDS = 45L;
+    private static final long AUTO_POLL_MILLIS = 25L;
     private static final long MAX_TRANSFER_TIMEOUT_SECONDS = 86400L;
     private static final int MAIN_HAND_MENU_SLOT = 36;
 
@@ -169,9 +170,16 @@ public final class LoomRealPlayerClient {
 
     private Session openSession(int id, SessionPlan plan, String host, int port, InetSocketAddress address,
                                 int cycle, boolean transfer, Long deadline) throws Exception {
+        return this.openSession(id, plan, host, port, address, cycle, transfer, deadline, deadline);
+    }
+
+    private Session openSession(int id, SessionPlan plan, String host, int port, InetSocketAddress address,
+                                int cycle, boolean transfer, Long deadline, Long connectDeadline) throws Exception {
         Session created = new Session(id, plan, host, port, address, cycle);
-        long connectTimeoutMillis = deadline == null ? 20_000L : this.remainingMillis(deadline, "connection");
+        created.attemptStartedAtMs = System.currentTimeMillis();
+        long connectTimeoutMillis = connectDeadline == null ? 20_000L : this.remainingMillis(connectDeadline, "connection");
         created.connection = this.connectMillis(address, connectTimeoutMillis);
+        created.connectedAtMs = System.currentTimeMillis();
         created.loginListener = this.proxy(ClientLoginPacketListener.class, ConnectionProtocol.LOGIN, created);
         created.configurationListener = this.proxy(ClientConfigurationPacketListener.class, ConnectionProtocol.CONFIGURATION, created);
         created.gameListener = this.proxy(ClientGamePacketListener.class, ConnectionProtocol.PLAY, created);
@@ -233,6 +241,9 @@ public final class LoomRealPlayerClient {
             throw new IOException("expected creative mode for real inventory placement, got " + current.gameType);
         }
         current.joined = true;
+        if (autoMode && current.reconnectAttempt > 0) {
+            this.printReconnectTiming(current);
+        }
         if (current.id == 1) {
             this.print("LOOM_REAL_PLAYER READY name=" + this.options.name() + " uuid=" + this.uuid);
         } else {
@@ -294,6 +305,27 @@ public final class LoomRealPlayerClient {
                     + " session=" + current.id + " x=" + current.target.getX() + " y=" + current.target.getY()
                     + " z=" + current.target.getZ());
         }
+    }
+
+    private void printReconnectTiming(Session current) {
+        long now = System.currentTimeMillis();
+        long teleport = current.initialTeleportAtMs;
+        this.print("LOOM_REAL_PLAYER RECONNECT_TIMING name=" + this.options.name() + " uuid=" + this.uuid
+                + " session=" + current.id + " attempt=" + current.reconnectAttempt
+                + " connect_ms=" + durationMillis(current.attemptStartedAtMs, current.connectedAtMs)
+                + " login_ms=" + durationMillis(current.connectedAtMs, current.loginFinishedAtMs)
+                + " config_ms=" + durationMillis(current.loginFinishedAtMs, current.configurationFinishedAtMs)
+                + " play_ms=" + durationMillis(current.configurationFinishedAtMs, current.playLoginAtMs)
+                + " teleport_ms=" + durationMillis(current.playLoginAtMs, teleport)
+                + " total_ms=" + durationMillis(current.attemptStartedAtMs, teleport > 0L ? teleport : now)
+                + " t_ms=" + now);
+    }
+
+    private static long durationMillis(long fromMs, long toMs) {
+        if (fromMs <= 0L || toMs < fromMs) {
+            return -1L;
+        }
+        return toMs - fromMs;
     }
 
     private void initializeNetworkConfiguration() throws ReflectiveOperationException {
@@ -625,7 +657,7 @@ public final class LoomRealPlayerClient {
                         current.connection.handleDisconnection();
                     }
                     this.throwIfAutoAborted(current);
-                    String line = this.stdinLines.poll(100L, TimeUnit.MILLISECONDS);
+                    String line = this.stdinLines.poll(AUTO_POLL_MILLIS, TimeUnit.MILLISECONDS);
                     if (line != null) {
                         this.disconnectCurrent();
                         return;
@@ -689,7 +721,7 @@ public final class LoomRealPlayerClient {
                 this.print("LOOM_REAL_PLAYER RECONNECT_ATTEMPT_FAILED name=" + this.options.name() + " uuid=" + this.uuid
                         + " n=" + attempts + " cause=invalid_target reason=" + sanitizeMarkerValue(invalidTarget.getMessage())
                         + " elapsed_ms=0 t_ms=" + now);
-                this.sleepBeforeNextReconnect(auto.intervalMillis());
+                this.sleepBeforeNextReconnect(auto.intervalMillis(), auto, targetHost, targetPort);
                 continue;
             }
             attempts++;
@@ -698,10 +730,13 @@ public final class LoomRealPlayerClient {
             this.print("LOOM_REAL_PLAYER RECONNECT_ATTEMPT name=" + this.options.name() + " uuid=" + this.uuid
                     + " n=" + attempts + " host=" + targetHost + " port=" + targetPort + " t_ms=" + attemptStart);
             long attemptDeadline = Math.min(deadline, attemptStartNs + TimeUnit.MILLISECONDS.toNanos(auto.attemptTimeoutMillis()));
+            long connectDeadline = Math.min(attemptDeadline,
+                    attemptStartNs + TimeUnit.MILLISECONDS.toNanos(auto.connectTimeoutMillis()));
             Session attempt = null;
+            boolean retryImmediately = false;
             try {
                 attempt = this.openSession(nextSessionId, SessionPlan.afterAutoReconnect(auto, previous),
-                        targetHost, targetPort, address, 0, false, attemptDeadline);
+                        targetHost, targetPort, address, 0, false, attemptDeadline, connectDeadline);
                 attempt.reconnectAttempt = attempts;
                 this.performSession(attempt, attemptDeadline);
                 return true;
@@ -736,31 +771,43 @@ public final class LoomRealPlayerClient {
                     throw failure;
                 }
                 long now = System.currentTimeMillis();
+                boolean targetChanged = failure instanceof ReconnectTargetChangedException;
                 this.print("LOOM_REAL_PLAYER RECONNECT_ATTEMPT_FAILED name=" + this.options.name() + " uuid=" + this.uuid
-                        + " n=" + attempts + " cause=" + attemptFailureCause(failure)
+                        + " n=" + attempts + " cause=" + (targetChanged ? "target_changed" : attemptFailureCause(failure))
                         + " reason=" + sanitizeMarkerValue(failure.getMessage()) + " elapsed_ms=" + (now - attemptStart)
                         + " t_ms=" + now);
                 this.closeSessionQuietly(attempt, "Loom real player reconnect attempt failed");
+                retryImmediately = targetChanged;
             } catch (Exception failure) {
                 this.fail(failure.getMessage(), failure);
                 throw failure;
             }
-            this.sleepBeforeNextReconnect(auto.intervalMillis());
+            if (!retryImmediately) {
+                this.sleepBeforeNextReconnect(auto.intervalMillis(), auto, targetHost, targetPort);
+            }
         }
     }
 
-    private boolean sleepBeforeNextReconnect(long intervalMillis) throws InterruptedException {
+    private boolean sleepBeforeNextReconnect(long intervalMillis, AutoReconnectOptions auto,
+                                             String currentHost, int currentPort) throws InterruptedException {
         long sleepDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(intervalMillis);
         while (true) {
             long remaining = sleepDeadline - System.nanoTime();
             if (remaining <= 0L) {
                 return true;
             }
-            long slice = Math.min(TimeUnit.NANOSECONDS.toMillis(remaining) + 1L, 50L);
+            long slice = Math.min(TimeUnit.NANOSECONDS.toMillis(remaining) + 1L, AUTO_POLL_MILLIS);
             String line = this.stdinLines.poll(slice, TimeUnit.MILLISECONDS);
             if (line != null) {
                 this.stdinLines.offer(line);
                 return false;
+            }
+            if (auto != null && auto.targetFile() != null) {
+                ReconnectTarget target = readReconnectTarget(auto.targetFile());
+                if (target != null && (!target.host().equals(currentHost) || target.port() != currentPort)) {
+                    // Wake immediately so the next loop iteration reads and logs the new target.
+                    return true;
+                }
             }
         }
     }
@@ -931,6 +978,7 @@ public final class LoomRealPlayerClient {
                 current.connection.setupInboundProtocol(ConfigurationProtocols.CLIENTBOUND, current.configurationListener);
                 current.connection.send(ServerboundLoginAcknowledgedPacket.INSTANCE);
                 current.connection.setupOutboundProtocol(ConfigurationProtocols.SERVERBOUND);
+                current.loginFinishedAtMs = System.currentTimeMillis();
             }
             case "handleHello" -> {
                 ClientboundHelloPacket hello = (ClientboundHelloPacket) args[0];
@@ -1036,6 +1084,7 @@ public final class LoomRealPlayerClient {
         current.connection.setupInboundProtocol(GameProtocols.CLIENTBOUND_TEMPLATE.bind(
                 RegistryFriendlyByteBuf.decorator(current.registryAccess)), current.gameListener);
         current.connection.send(ServerboundFinishConfigurationPacket.INSTANCE);
+        current.configurationFinishedAtMs = System.currentTimeMillis();
         current.connection.setupOutboundProtocol(GameProtocols.SERVERBOUND_TEMPLATE.bind(
                 RegistryFriendlyByteBuf.decorator(current.registryAccess), new GameProtocols.Context() {
                     @Override
@@ -1059,6 +1108,7 @@ public final class LoomRealPlayerClient {
             case "handleLogin" -> {
                 ClientboundLoginPacket packet = (ClientboundLoginPacket) args[0];
                 current.gameType = packet.commonPlayerSpawnInfo().gameType();
+                current.playLoginAtMs = System.currentTimeMillis();
                 current.playLogin.countDown();
             }
             case "handleMovePlayer" -> {
@@ -1072,6 +1122,7 @@ public final class LoomRealPlayerClient {
                 current.position = absolute;
                 current.connection.send(new ServerboundAcceptTeleportationPacket(packet.id(), absolute.position().x,
                         absolute.position().y, absolute.position().z, absolute.yRot(), absolute.xRot()));
+                current.initialTeleportAtMs = System.currentTimeMillis();
                 current.initialTeleport.countDown();
             }
             case "handleKeepAlive" -> current.connection.send(new ServerboundKeepAlivePacket(
@@ -1246,7 +1297,9 @@ public final class LoomRealPlayerClient {
 
     private void await(Session current, CountDownLatch latch, Long deadline, long timeoutSeconds, String action) throws Exception {
         long effectiveDeadline = deadline == null ? System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds) : deadline;
+        long pollMillis = this.options.autoReconnect() != null ? AUTO_POLL_MILLIS : 100L;
         while (System.nanoTime() < effectiveDeadline) {
+            this.throwIfTargetChanged(current);
             if (!current.connection.isConnected()) {
                 current.connection.handleDisconnection();
             }
@@ -1259,7 +1312,7 @@ public final class LoomRealPlayerClient {
                 throw new JoinFailureException();
             }
             if (event != null) this.events.offer(event);
-            if (latch.await(100L, TimeUnit.MILLISECONDS)) {
+            if (latch.await(pollMillis, TimeUnit.MILLISECONDS)) {
                 this.throwIfFailed();
                 this.throwIfJoinFailed(current);
                 this.throwIfAutoAborted(current);
@@ -1271,6 +1324,19 @@ public final class LoomRealPlayerClient {
             throw new IOException("timed out after " + timeoutSeconds + "s waiting for " + action + detail);
         }
         throw new IOException("timed out waiting for " + action + detail);
+    }
+
+    private void throwIfTargetChanged(Session current) throws IOException {
+        AutoReconnectOptions auto = this.options.autoReconnect();
+        if (auto == null || auto.targetFile() == null || current == null || current.joined
+                || current.reconnectAttempt <= 0) {
+            return;
+        }
+        ReconnectTarget target = readReconnectTarget(auto.targetFile());
+        if (target != null && (!target.host().equals(current.host) || target.port() != current.port)) {
+            throw new ReconnectTargetChangedException("reconnect target changed from " + current.host + ":"
+                    + current.port + " to " + target.host() + ":" + target.port);
+        }
     }
 
     private long remainingMillis(long deadline, String action) throws IOException {
@@ -1350,7 +1416,8 @@ public final class LoomRealPlayerClient {
                         + " [--join-failure-recovery transfer|login]"
                         + " [--transfer-cycles N --cycle-spawn X Y Z ...] [--soak-crash-b]"
                         + " [--auto-reconnect [--reconnect-timeout SECONDS] [--reconnect-interval-ms MS]"
-                        + " [--reconnect-attempt-timeout-ms MS] [--reconnect-target-file FILE]"
+                        + " [--reconnect-attempt-timeout-ms MS] [--reconnect-connect-timeout-ms MS]"
+                        + " [--reconnect-target-file FILE]"
                         + " [--reconnect-spawn X Y Z] [--reconnect-place X Y Z]]");
             }
             String name = args[2];
@@ -1396,7 +1463,8 @@ public final class LoomRealPlayerClient {
             boolean hasAutoReconnectOption = false;
             long reconnectTimeoutSeconds = 300L;
             long reconnectIntervalMillis = 250L;
-            long reconnectAttemptTimeoutMillis = 2000L;
+            long reconnectAttemptTimeoutMillis = 5000L;
+            long reconnectConnectTimeoutMillis = 1000L;
             Path reconnectTargetFile = null;
             ReconnectSpawn reconnectSpawn = null;
             BlockPos reconnectPlace = null;
@@ -1496,6 +1564,13 @@ public final class LoomRealPlayerClient {
                         }
                         reconnectAttemptTimeoutMillis = Long.parseLong(args[index++]);
                     }
+                    case "--reconnect-connect-timeout-ms" -> {
+                        hasAutoReconnectOption = true;
+                        if (index >= args.length) {
+                            throw new IllegalArgumentException("--reconnect-connect-timeout-ms requires MS");
+                        }
+                        reconnectConnectTimeoutMillis = Long.parseLong(args[index++]);
+                    }
                     case "--reconnect-target-file" -> {
                         hasAutoReconnectOption = true;
                         if (index >= args.length) {
@@ -1579,6 +1654,9 @@ public final class LoomRealPlayerClient {
             if (reconnectAttemptTimeoutMillis < 100L || reconnectAttemptTimeoutMillis > 60000L) {
                 throw new IllegalArgumentException("--reconnect-attempt-timeout-ms must be within 100..60000 milliseconds");
             }
+            if (reconnectConnectTimeoutMillis < 50L || reconnectConnectTimeoutMillis > 60000L) {
+                throw new IllegalArgumentException("--reconnect-connect-timeout-ms must be within 50..60000 milliseconds");
+            }
             TransferOptions transfer = hasTransferOption
                     ? new TransferOptions(transferX, transferY, transferZ, placeX, placeY, placeZ,
                             requireTransfer, timeoutSeconds, pauseBeforeTransfer, recoveryLogin, joinFailureRecovery,
@@ -1586,7 +1664,8 @@ public final class LoomRealPlayerClient {
                     : null;
             AutoReconnectOptions auto = autoReconnect
                     ? new AutoReconnectOptions(reconnectTimeoutSeconds, reconnectIntervalMillis,
-                            reconnectAttemptTimeoutMillis, reconnectTargetFile, reconnectSpawn, reconnectPlace)
+                            reconnectAttemptTimeoutMillis, reconnectConnectTimeoutMillis, reconnectTargetFile,
+                            reconnectSpawn, reconnectPlace)
                     : null;
             return new ExtraOptions(transfer, auto);
         }
@@ -1596,7 +1675,8 @@ public final class LoomRealPlayerClient {
     }
 
     private record AutoReconnectOptions(long timeoutSeconds, long intervalMillis, long attemptTimeoutMillis,
-                                        Path targetFile, ReconnectSpawn reconnectSpawn, BlockPos reconnectPlace) {
+                                        long connectTimeoutMillis, Path targetFile, ReconnectSpawn reconnectSpawn,
+                                        BlockPos reconnectPlace) {
         boolean hasExpectedSpawn() {
             return this.reconnectSpawn != null;
         }
@@ -1733,6 +1813,12 @@ public final class LoomRealPlayerClient {
         }
     }
 
+    private static final class ReconnectTargetChangedException extends IOException {
+        private ReconnectTargetChangedException(String message) {
+            super(message);
+        }
+    }
+
     private static final class Session {
         private final int id;
         private final int cycle;
@@ -1759,6 +1845,12 @@ public final class LoomRealPlayerClient {
         private volatile String autoAbortDetail = "";
         private volatile boolean joined;
         private volatile int reconnectAttempt;
+        private volatile long attemptStartedAtMs;
+        private volatile long connectedAtMs;
+        private volatile long loginFinishedAtMs;
+        private volatile long configurationFinishedAtMs;
+        private volatile long playLoginAtMs;
+        private volatile long initialTeleportAtMs;
         private Connection connection;
         private ClientLoginPacketListener loginListener;
         private ClientConfigurationPacketListener configurationListener;

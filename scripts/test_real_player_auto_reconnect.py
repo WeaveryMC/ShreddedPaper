@@ -71,6 +71,7 @@ ERROR = MARKER + 'ERROR'
 RECONNECT_TIMEOUT = MARKER + 'RECONNECT_TIMEOUT'
 RECONNECT_TARGET = MARKER + 'RECONNECT_TARGET'
 RECONNECT_CANCELLED = MARKER + 'RECONNECT_CANCELLED'
+RECONNECT_TIMING = MARKER + 'RECONNECT_TIMING'
 DONE_RE = re.compile(r'Done \([^)]*\)!')
 T_MS_RE = re.compile(r'\bt_ms=(\d+)')
 ATTEMPT_RE = re.compile(r'\battempt=(\d+)')
@@ -183,6 +184,56 @@ class EntryForwarder:
             pass
 
 
+class StaleEntry:
+    """Accepts TCP connections on the dead node's port but never speaks Minecraft.
+
+    This models a stale entry/forwarder that keeps accepting while the old
+    target is gone.  An attempt to it stays in the login wait until
+    --reconnect-attempt-timeout-ms, so it exercises the mid-attempt
+    target-file re-read/abort path without relying on timing luck.
+    """
+
+    def __init__(self, port):
+        self.port = port
+        self.running = True
+        self.connections = []
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        deadline = time.time() + 5
+        while True:
+            try:
+                self.listener.bind(('127.0.0.1', port))
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    self.listener.close()
+                    raise
+                time.sleep(0.05)
+        self.listener.listen(128)
+        self.thread = threading.Thread(target=self._accept, name='stale-entry', daemon=True)
+        self.thread.start()
+
+    def _accept(self):
+        while self.running:
+            try:
+                connection, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections.append(connection)
+
+    def close(self):
+        self.running = False
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        for connection in self.connections:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+
 class Server:
     """Disposable loopback ShreddedPaper server with a stdin console."""
 
@@ -292,7 +343,8 @@ def build_client_command(args, host, port, mode, reconnect_spawn, reconnect_time
         f'{host} {port} {args.player_name} 0.5 -60.0 0.5 0 -60 0 '
         f'--auto-reconnect --reconnect-timeout {timeout} '
         f'--reconnect-interval-ms {args.reconnect_interval_ms} '
-        f'--reconnect-attempt-timeout-ms {args.reconnect_attempt_timeout_ms}')
+        f'--reconnect-attempt-timeout-ms {args.reconnect_attempt_timeout_ms} '
+        f'--reconnect-connect-timeout-ms {args.reconnect_connect_timeout_ms}')
     if reconnect_place is not None:
         arguments += f' --reconnect-place {reconnect_place}'
     if reconnect_spawn is not None:
@@ -324,6 +376,17 @@ def wait_client_marker(client, marker, timeout):
 
 def client_marker_lines(client, marker):
     return [line.strip() for line in client.text().splitlines() if marker in line]
+
+
+def wait_new_attempt(client, previous_count, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        lines = client_marker_lines(client, RECONNECT_ATTEMPT)
+        if len(lines) > previous_count:
+            return lines
+        client.assert_alive('waiting for a new reconnect attempt to the stale target')
+        time.sleep(0.02)
+    raise RuntimeError('timed out waiting for a new reconnect attempt to the stale target: ' + str(previous_count))
 
 
 FIELD_RE = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)')
@@ -423,15 +486,16 @@ def run_mode(args, mode, work_root, evidence_root):
     host = '127.0.0.1'
     port_a = free_port()
     port_b = port_a
-    if mode in ('target-file', 'forwarder'):
+    if mode in ('target-file', 'forwarder', 'target-file-stale'):
         port_b = free_port()
     client_port = port_a
     entry = None
+    stale_entry = None
     if mode == 'forwarder':
         entry = EntryForwarder(port_a)
         client_port = entry.port
     target_file = None
-    if mode == 'target-file':
+    if mode in ('target-file', 'target-file-stale'):
         target_file = work_root / 'auto-reconnect-target.txt'
         write_target_file(target_file, host, port_a)
     reconnect_spawn = None
@@ -467,6 +531,8 @@ def run_mode(args, mode, work_root, evidence_root):
         time.sleep(0.5)
         kill_at = time.time() * 1000.0
         server_a.kill()
+        if mode == 'target-file-stale':
+            stale_entry = StaleEntry(port_a)
         result['kill_at_ms'] = round(kill_at)
         kicked_line = wait_client_marker(client, KICKED, 15)
         kicked_ms = t_ms_from_line(kicked_line)
@@ -481,10 +547,15 @@ def run_mode(args, mode, work_root, evidence_root):
         failures_during_down = client_marker_lines(client, RECONNECT_ATTEMPT_FAILED)
         result['attempts_before_replacement_ready'] = len(attempts_during_down)
         result['failed_attempts_before_replacement_ready'] = len(failures_during_down)
-        require(len(attempts_during_down) >= 2,
-                'client did not retry repeatedly during the down window: ' + str(attempts_during_down[-3:]))
-        require(len(failures_during_down) >= 1,
-                'client did not record failed attempts while the replacement node was not ready')
+        if mode == 'target-file-stale':
+            require(len(attempts_during_down) >= 1,
+                    'client did not start a reconnect attempt against the stale target: '
+                    + str(attempts_during_down[-3:]))
+        else:
+            require(len(attempts_during_down) >= 2,
+                    'client did not retry repeatedly during the down window: ' + str(attempts_during_down[-3:]))
+            require(len(failures_during_down) >= 1,
+                    'client did not record failed attempts while the replacement node was not ready')
         server_b.write_config()
         ready_b = server_b.start()
         switch_ms = ready_b
@@ -493,6 +564,14 @@ def run_mode(args, mode, work_root, evidence_root):
             write_target_file(target_file, host, port_b)
             switch_ms = time.time() * 1000.0
             switch_anchor = 'target_file_write'
+        elif mode == 'target-file-stale':
+            # Wait for a fresh attempt against the stale entry, then atomically
+            # switch the target file while that attempt is in its login wait.
+            attempts_before_switch = len(client_marker_lines(client, RECONNECT_ATTEMPT))
+            wait_new_attempt(client, attempts_before_switch, args.reconnect_attempt_timeout_ms / 1000.0 + 10.0)
+            write_target_file(target_file, host, port_b)
+            switch_ms = time.time() * 1000.0
+            switch_anchor = 'target_file_write_mid_attempt'
         elif mode == 'forwarder':
             entry.set_upstream(port_b)
             switch_ms = time.time() * 1000.0
@@ -500,10 +579,25 @@ def run_mode(args, mode, work_root, evidence_root):
         result['replacement_ready_ms'] = round(ready_b)
         result['entry_switch_ms'] = round(switch_ms)
         result['entry_switch_anchor'] = switch_anchor
+        # RECONNECT_TIMING is emitted just before RECONNECTED/JOINED; wait for it first so
+        # the line is not consumed by the JOINED wait in the harness output reader.
+        timing_line = wait_client_marker(client, RECONNECT_TIMING, 10)
+        timing_fields = marker_fields(timing_line)
         joined_line = wait_client_marker(client, JOINED, args.reconnect_timeout + 15)
         joined_ms = t_ms_from_line(joined_line)
         require(joined_ms is not None, f'JOINED marker has no t_ms: {joined_line}')
         result['joined_line'] = joined_line
+        require(timing_fields.get('attempt') == marker_fields(joined_line).get('attempt'),
+                f'RECONNECT_TIMING attempt does not match JOINED: {timing_line} vs {joined_line}')
+        for field_name in ('connect_ms', 'login_ms', 'config_ms', 'play_ms', 'teleport_ms', 'total_ms'):
+            require(field_name in timing_fields, f'RECONNECT_TIMING missing {field_name}=: {timing_line}')
+            require(int(timing_fields[field_name]) >= 0,
+                    f'RECONNECT_TIMING has negative {field_name}=: {timing_line}')
+        require(int(timing_fields['total_ms']) >= int(timing_fields['connect_ms']),
+                f'RECONNECT_TIMING total_ms < connect_ms: {timing_line}')
+        result['reconnect_timing_line'] = timing_line
+        result['reconnect_timing'] = {name: int(timing_fields[name]) for name in
+                                      ('connect_ms', 'login_ms', 'config_ms', 'play_ms', 'teleport_ms', 'total_ms')}
         result['reconnect_ms_from_kick'] = joined_ms - kicked_ms
         result['reconnect_ms_from_ready'] = joined_ms - switch_ms
         result['reconnect_ms_from_replacement_done'] = joined_ms - ready_b
@@ -539,6 +633,14 @@ def run_mode(args, mode, work_root, evidence_root):
             result['target_switch_lines'] = targets
             require(any(f'port={port_b}' in line for line in targets),
                     'client did not log RECONNECT_TARGET for the replacement port')
+        if mode == 'target-file-stale':
+            target_changes = [line for line in client_marker_lines(client, RECONNECT_ATTEMPT_FAILED)
+                              if 'cause=target_changed' in line]
+            result['target_changed_lines'] = target_changes
+            require(target_changes, 'stale-target attempt was not aborted by the target-file change')
+            changed_elapsed = int(marker_fields(target_changes[-1]).get('elapsed_ms', '-1'))
+            require(0 <= changed_elapsed < args.reconnect_attempt_timeout_ms,
+                    f'target_changed abort waited for the attempt timeout: {target_changes[-1]}')
         text = client.text()
         require(RECONNECT_TIMEOUT not in text, 'client emitted RECONNECT_TIMEOUT')
         client.assert_alive('after reconnect')
@@ -562,6 +664,8 @@ def run_mode(args, mode, work_root, evidence_root):
         result['error'] = str(exception)
         raise
     finally:
+        if stale_entry is not None:
+            stale_entry.close()
         if entry is not None:
             entry.close()
         for client in clients:
@@ -913,12 +1017,14 @@ def parse_args():
     parser.add_argument('--vanilla-jar', type=lambda value: Path(value).resolve(strict=True), default=None,
                         help='optional cache/mojang_26.3.jar seed to avoid a paperclip download')
     parser.add_argument('--player-name', default='AutoReconP1')
-    parser.add_argument('--mode', choices=('same-port', 'target-file', 'forwarder', 'multi-cycle', 'cancel',
-                                         'timeout', 'post-join-abort', 'all'), default='same-port')
+    parser.add_argument('--mode', choices=('same-port', 'target-file', 'target-file-stale', 'forwarder',
+                                         'multi-cycle', 'cancel', 'timeout', 'post-join-abort', 'all'),
+                        default='same-port')
     parser.add_argument('--evidence-dir', type=lambda value: Path(value).expanduser().resolve(), default=None)
     parser.add_argument('--reconnect-timeout', type=int, default=120)
     parser.add_argument('--reconnect-interval-ms', type=int, default=250)
-    parser.add_argument('--reconnect-attempt-timeout-ms', type=int, default=2000)
+    parser.add_argument('--reconnect-attempt-timeout-ms', type=int, default=5000)
+    parser.add_argument('--reconnect-connect-timeout-ms', type=int, default=1000)
     parser.add_argument('--down-window-ms', type=int, default=1500)
     parser.add_argument('--hold-ms', type=int, default=1000)
     parser.add_argument('--max-kick-detect-ms', type=int, default=5000)
@@ -940,7 +1046,8 @@ def main():
     stamp = time.strftime('%Y%m%d-%H%M%S')
     evidence_root = args.evidence_dir or (Path.cwd() / 'logs' / ('m3-auto-reconnect-evidence-' + stamp))
     if args.mode == 'all':
-        modes = ['same-port', 'target-file', 'forwarder', 'multi-cycle', 'cancel', 'timeout', 'post-join-abort']
+        modes = ['same-port', 'target-file', 'target-file-stale', 'forwarder', 'multi-cycle', 'cancel',
+                 'timeout', 'post-join-abort']
     else:
         modes = [args.mode]
     evidence_root.mkdir(parents=True, exist_ok=True)
@@ -952,13 +1059,13 @@ def main():
             target_file = None
             if args.mode == 'all':
                 args.target_file = None
-            if mode == 'target-file':
+            if mode in ('target-file', 'target-file-stale'):
                 args.target_file = work_root / 'auto-reconnect-target.txt'
             else:
                 args.target_file = None
             print(f'== mode {mode} ==', flush=True)
             try:
-                if mode in ('same-port', 'target-file', 'forwarder'):
+                if mode in ('same-port', 'target-file', 'target-file-stale', 'forwarder'):
                     summary = run_mode(args, mode, work_root, evidence_root)
                 elif mode == 'multi-cycle':
                     summary = run_multi_cycle_mode(args, work_root, evidence_root)
