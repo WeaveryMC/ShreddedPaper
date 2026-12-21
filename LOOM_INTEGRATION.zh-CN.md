@@ -144,6 +144,10 @@ chunk-system:
 - 原始基线中每组 1232–1236 个 chunk 的停服保存受“单 I/O 线程 + 每变更 chunk 两次顺序 RPC”限制；现在每 chunk 仅保留一次 CommitChunk，但仍是一次 bbolt 事务/fsync。JVM 侧 `CommitBatch` 落地是下一步吞吐优化。
 - 启动日志会打印 `Paper is using X worker threads, Y I/O threads`；在线 WorldStore READY 时会额外提醒 Moonrise I/O 线程数过低（<4）。
 
+### 在线 WorldStore 恢复计时遥测（t21 Phase 0）
+
+启动恢复与 failover 现在输出毫秒耗时日志，不改变任何 fencing/顺序/失败语义：`LOOM_WORLDSTORE_ONLINE_RESTORE_BEGIN targets=<n> centers=<...>` 在串行 Region 循环前输出；每个 Region 输出 `LOOM_WORLDSTORE_ONLINE_RESTORE_REGION world=<w> region=<x>,<z> duration_ms=<ms> total_ms=<ms>`（含无历史 Region），有历史 Region 的 `LOOM_WORLDSTORE_ONLINE_RESTORED` 增加 `acquire_ms read_ms chunks_ms rewrite_ms duration_ms`；空 Region 输出 `LOOM_WORLDSTORE_ONLINE_RESTORE_EMPTY`；`LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF ... duration_ms=<ms>` 记录 ForceHandoff RPC 耗时；`LOOM_WORLDSTORE_ONLINE_READY ... restore_ms=<ms>` 追加恢复总耗时；`LOOM_GAMEPLAY_ADMISSION_DONE targets=<n> duration_ms=<ms>` 标记启动 tick 准入完成。耗时使用 JVM 单调时钟，既有 key=value 字段保持不变以兼容解析。这些字段只做观测；产品侧接管耗时必须以这些锚点（及 failover 监督进程的计时字段）为准，不能用测试编排的 SSH 耗时。
+
 ## WorldData level.dat 发布与启动前恢复
 
 这是一个默认关闭的实验切片：在普通保存之后把全局 `level.dat` 发布到 Loom WorldData 日志，并在首次读取世界数据之前从权威日志恢复最新副本。配置如下：

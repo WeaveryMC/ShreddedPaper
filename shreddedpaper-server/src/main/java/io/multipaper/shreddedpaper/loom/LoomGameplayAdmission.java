@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -43,6 +44,7 @@ public final class LoomGameplayAdmission {
             return;
         }
         RegionId[] current = new RegionId[1];
+        final long admissionStarted = System.nanoTime();
         try {
             LoomPlayerSession.start(config);
             LoomPlayerDataReplication.start(config);
@@ -63,6 +65,8 @@ public final class LoomGameplayAdmission {
                 current[0] = target;
                 return runtime.awaitGameplayWritable(target);
             }, ready -> LOGGER.info("{}", ready.logRecord()));
+            LOGGER.info("LOOM_GAMEPLAY_ADMISSION_DONE targets={} duration_ms={}", targets.size(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - admissionStarted));
         } catch (RuntimeException failure) {
             server.abnormalExit = true;
             if (current[0] == null) {

@@ -144,6 +144,20 @@ chunk-system:
 - In the original baseline, a 1232–1236-chunk shutdown save was limited by one I/O thread plus two ordered RPCs per changed chunk. Each chunk now has one CommitChunk, but still pays one bbolt transaction/fsync. JVM-side `CommitBatch` is the next throughput step.
 - The startup log prints `Paper is using X worker threads, Y I/O threads`; online WorldStore READY also warns when the Moonrise I/O-thread count is below 4.
 
+### Online WorldStore restore telemetry (t21 Phase 0)
+
+Startup restore and failover measurements now log millisecond durations without changing any
+fencing, ordering, or failure semantics. `LOOM_WORLDSTORE_ONLINE_RESTORE_BEGIN targets=<n>
+centers=<...>` precedes the serial Region loop; each Region logs `LOOM_WORLDSTORE_ONLINE_RESTORE_REGION
+world=<w> region=<x>,<z> duration_ms=<ms> total_ms=<ms>` (including Regions with no history) and Regions
+with history log `LOOM_WORLDSTORE_ONLINE_RESTORED ... acquire_ms read_ms chunks_ms rewrite_ms duration_ms`;
+`LOOM_WORLDSTORE_ONLINE_RESTORE_EMPTY` covers empty Regions and `LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF ...
+duration_ms=<ms>` records the ForceHandoff RPC latency. `LOOM_WORLDSTORE_ONLINE_READY ... restore_ms=<ms>`
+adds the total restore budget and `LOOM_GAMEPLAY_ADMISSION_DONE targets=<n> duration_ms=<ms>` marks
+completed startup tick admission. All durations use the JVM monotonic clock; existing key=value fields
+are preserved for log parsers. This telemetry is observational: product-side takeover measurements must
+use these anchors (and failover-supervisor timing fields) rather than test-orchestration SSH timings.
+
 ## WorldData level.dat publish and startup restore
 
 An opt-in slice publishes the single global world `level.dat` through Loom's WorldData journal after ordinary saves and restores the authoritative latest copy before the world data is first read. It is **disabled by default**:

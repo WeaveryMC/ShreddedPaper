@@ -89,6 +89,7 @@ public final class LoomWorldStoreOnline {
         ENABLED.set(false);
         long deadline = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
+        final long restoreStarted = System.nanoTime();
         RegionId current = null;
         try {
             // A center tick can mutate any chunk in its 3x3 footprint. Restore and track every
@@ -96,14 +97,19 @@ public final class LoomWorldStoreOnline {
             Set<RegionPos> targetsCenters = footprintCenters(centers);
             Map<RegionId, ServerLevel> targets = LoomWorldStoreAutoSave.resolveTargets(
                     server.getAllLevels(), targetsCenters, "online WorldStore startup");
+            LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORE_BEGIN targets={} centers={}", targets.size(), targetsCenters);
             for (var entry : targets.entrySet()) {
                 current = entry.getKey();
                 requireBudget(deadline);
+                final long regionStarted = System.nanoTime();
                 restoreRegion(entry.getValue(), current, config, deadline);
+                LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORE_REGION world={} region={},{} duration_ms={} total_ms={}",
+                        current.world(), current.x(), current.z(), millisSince(regionStarted), millisSince(restoreStarted));
                 requireBudget(deadline);
             }
             ENABLED.set(true);
-            LOGGER.info("LOOM_WORLDSTORE_ONLINE_READY targets={} chunkHeads={}", targets.size(), HEADS.size());
+            LOGGER.info("LOOM_WORLDSTORE_ONLINE_READY targets={} chunkHeads={} restore_ms={}", targets.size(), HEADS.size(),
+                    millisSince(restoreStarted));
             logMoonriseIoThreadAdvice(config);
         } catch (RuntimeException failure) {
             ENABLED.set(false);
@@ -214,6 +220,7 @@ public final class LoomWorldStoreOnline {
 
     private static void restoreRegion(ServerLevel level, RegionId id, ShreddedPaperConfiguration.Loom config,
                                       long deadlineNanos) {
+        final long regionStarted = System.nanoTime();
         RegionPos region = new RegionPos(id.x(), id.z());
         boolean loaded = hasLoadedChunks(level, region);
         Duration rpcTimeout = Duration.ofMillis(config.rpcTimeoutMillis);
@@ -222,6 +229,8 @@ public final class LoomWorldStoreOnline {
              WorldStoreClient journal = new WorldStoreClient(config.sidecarAddress, config.nodeId, rpcTimeout)) {
             Lease lease = acquireLease(control, id, config, deadlineNanos);
             lease = ensureFreshStartupLease(control, id, lease, config, deadlineNanos);
+            final long acquireMs = millisSince(regionStarted);
+            final long readStarted = System.nanoTime();
             LoomRegionRuntime runtime = LoomRegionRuntime.get();
             if (runtime == null) {
                 throw new IllegalStateException("online WorldStore startup requires the Loom Region runtime");
@@ -236,6 +245,8 @@ public final class LoomWorldStoreOnline {
                 if (localRegionHasData(level, region)) {
                     throw new IllegalStateException("local Region has persisted data without WorldStore history");
                 }
+                LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORE_EMPTY world={} region={},{} acquire_ms={} duration_ms={}",
+                        WorldUtil.getWorldName(level), id.x(), id.z(), acquireMs, millisSince(regionStarted));
                 return;
             }
             WorldStoreClient.RegionChunkHeads listed = journal.listRegionChunkHeads(id, epoch);
@@ -248,6 +259,8 @@ public final class LoomWorldStoreOnline {
                 ChunkKey key = new ChunkKey(WorldUtil.getWorldName(level), head.chunkX(), head.chunkZ(), head.type());
                 storedHeads.put(key, head.sequence());
             }
+            final long readMs = millisSince(readStarted);
+            final long chunksStarted = System.nanoTime();
             List<PendingRestore> pending = Collections.synchronizedList(new ArrayList<>());
             String world = WorldUtil.getWorldName(level);
             List<Callable<Void>> reads = new ArrayList<>();
@@ -310,6 +323,8 @@ public final class LoomWorldStoreOnline {
                 }
             }
             renewLease(control, id, epoch, config);
+            final long chunksMs = millisSince(chunksStarted);
+            final long rewriteStarted = System.nanoTime();
             if (!pending.isEmpty()) {
                 if (loaded) {
                     throw new IllegalStateException("online WorldStore startup cannot rewrite a loaded Region "
@@ -338,9 +353,15 @@ public final class LoomWorldStoreOnline {
             for (var entry : storedHeads.entrySet()) {
                 HEADS.put(entry.getKey(), entry.getValue());
             }
-            LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORED world={} region={},{} heads={} rewritten={}",
-                    world, id.x(), id.z(), storedHeads.size(), pending.size());
+            LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORED world={} region={},{} heads={} rewritten={}"
+                            + " acquire_ms={} read_ms={} chunks_ms={} rewrite_ms={} duration_ms={}",
+                    world, id.x(), id.z(), storedHeads.size(), pending.size(), acquireMs, readMs, chunksMs,
+                    millisSince(rewriteStarted), millisSince(regionStarted));
         }
+    }
+
+    private static long millisSince(long startNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
     }
 
     private static byte[] digest(byte[] payload) {
@@ -400,11 +421,13 @@ public final class LoomWorldStoreOnline {
                 if (!forceAttempted && (code == Status.Code.FAILED_PRECONDITION || code == Status.Code.ABORTED)) {
                     forceAttempted = true;
                     try {
+                        final long forceStarted = System.nanoTime();
                         Lease forced = control.forceHandoff(id);
+                        final long forceMs = millisSince(forceStarted);
                         if (forced.epoch() > 0L && forced.owner().equals(config.nodeId)
                                 && forced.state() == Lease.State.LEADER && forced.expiresAt().isAfter(Instant.now())) {
-                            LOGGER.info("LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF world={} region={},{} epoch={} owner={}",
-                                    id.world(), id.x(), id.z(), forced.epoch(), forced.owner());
+                            LOGGER.info("LOOM_WORLDSTORE_ONLINE_FORCE_HANDOFF world={} region={},{} epoch={} owner={} duration_ms={}",
+                                    id.world(), id.x(), id.z(), forced.epoch(), forced.owner(), forceMs);
                             return forced;
                         }
                     } catch (StatusRuntimeException ignored) {
