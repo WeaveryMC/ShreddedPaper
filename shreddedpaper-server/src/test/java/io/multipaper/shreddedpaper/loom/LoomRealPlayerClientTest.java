@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.platform.suite.api.SelectClasses;
 import org.junit.platform.suite.api.Suite;
 
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -449,9 +450,88 @@ final class LoomRealPlayerClientTest {
         assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, ""));
     }
 
+
+    @Test
+    void reconnectCancelDuringWaitReturnsFalseWithoutReconnect() throws Exception {
+        Object options = parse("--auto-reconnect", "--reconnect-timeout", "30");
+        LoomRealPlayerClient client = client(options);
+        Object previous = autoSession(options, 1);
+        setField(client, "session", previous);
+        @SuppressWarnings("unchecked")
+        LinkedBlockingQueue<String> stdin = (LinkedBlockingQueue<String>) field(client, "stdinLines");
+        stdin.offer("");
+        Object result = call(client, "reconnectLoop", new Class<?>[]{SESSION, long.class}, previous, System.currentTimeMillis());
+        assertEquals(Boolean.FALSE, result);
+        assertNull(((AtomicReference<?>) field(client, "failure")).get());
+    }
+
+    @Test
+    void reconnectLoopTimesOutAfterConfiguredDeadline() throws Exception {
+        Object options = parseWithPort(1, "--auto-reconnect", "--reconnect-timeout", "1",
+                "--reconnect-interval-ms", "10", "--reconnect-attempt-timeout-ms", "100");
+        LoomRealPlayerClient client = client(options);
+        call(client, "initializeNetworkConfiguration", new Class<?>[0]);
+        net.minecraft.server.network.EventLoopGroupHolder holder = net.minecraft.server.network.EventLoopGroupHolder.remote(
+                InetSocketAddress.createUnresolved("127.0.0.1", 1), false);
+        setField(client, "eventLoopGroupHolder", holder);
+        try {
+            Object previous = autoSession(options, 1);
+            setField(client, "session", previous);
+            long start = System.nanoTime();
+            IOException failure = assertThrows(IOException.class, () -> call(client, "reconnectLoop",
+                    new Class<?>[]{SESSION, long.class}, previous, System.currentTimeMillis()));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(failure.getMessage().contains("auto reconnect timed out"), failure.getMessage());
+            assertTrue(elapsedMillis >= 800L && elapsedMillis < 10_000L, "elapsed " + elapsedMillis);
+            assertNull(((AtomicReference<?>) field(client, "failure")).get());
+        } finally {
+            call(client, "closeEventLoopGroup");
+        }
+    }
+
+    @Test
+    void moveNearTargetUsesLiveYOnlyInAutoReconnectMode() throws Exception {
+        Object autoOptions = parse("--auto-reconnect");
+        LoomRealPlayerClient autoClient = client(autoOptions);
+        call(autoClient, "initializeNetworkConfiguration", new Class<?>[0]);
+        Object autoSession = autoSession(autoOptions, 1);
+        setField(autoSession, "position", new PositionMoveRotation(
+                new Vec3(10.5D, -60.0D, 12.5D), Vec3.ZERO, 0.0F, 0.0F));
+        setField(autoSession, "connection", org.mockito.Mockito.mock(net.minecraft.network.Connection.class));
+        call(autoClient, "moveNearTarget", new Class<?>[]{SESSION}, autoSession);
+        assertEquals(-60.0D, ((PositionMoveRotation) field(autoSession, "position")).position().y, 0.0001D);
+
+        Object transferOptions = parse("--require-transfer");
+        LoomRealPlayerClient transferClient = client(transferOptions);
+        Object transferSession = session(transferOptions, 1);
+        setField(transferSession, "position", new PositionMoveRotation(
+                new Vec3(10.5D, -60.0D, 12.5D), Vec3.ZERO, 0.0F, 0.0F));
+        setField(transferSession, "connection", org.mockito.Mockito.mock(net.minecraft.network.Connection.class));
+        call(transferClient, "moveNearTarget", new Class<?>[]{SESSION}, transferSession);
+        assertEquals(64.0D, ((PositionMoveRotation) field(transferSession, "position")).position().y, 0.0001D);
+    }
+
+    @Test
+    void joinedAttemptIsRecognizedAsAnEstablishedSession() throws Exception {
+        Object options = parse("--auto-reconnect");
+        Object session = autoSession(options, 2);
+        setField(session, "joined", true);
+        assertTrue((Boolean) call(LoomRealPlayerClient.class, "isJoinedAttempt", new Class<?>[]{SESSION}, session));
+        Object notJoined = autoSession(options, 2);
+        assertFalse((Boolean) call(LoomRealPlayerClient.class, "isJoinedAttempt", new Class<?>[]{SESSION}, notJoined));
+        assertFalse((Boolean) call(LoomRealPlayerClient.class, "isJoinedAttempt", new Class<?>[]{SESSION}, (Object) null));
+    }
+
     private static Object parse(String... extra) throws Exception {
         List<String> arguments = new ArrayList<>(List.of(
                 "127.0.0.1", "25565", "RecoveryBot", "1.0", "64.0", "2.0", "3", "65", "4"));
+        arguments.addAll(List.of(extra));
+        return call(OPTIONS, "parse", new Class<?>[]{String[].class}, (Object) arguments.toArray(String[]::new));
+    }
+
+    private static Object parseWithPort(int port, String... extra) throws Exception {
+        List<String> arguments = new ArrayList<>(List.of(
+                "127.0.0.1", String.valueOf(port), "RecoveryBot", "1.0", "64.0", "2.0", "3", "65", "4"));
         arguments.addAll(List.of(extra));
         return call(OPTIONS, "parse", new Class<?>[]{String[].class}, (Object) arguments.toArray(String[]::new));
     }

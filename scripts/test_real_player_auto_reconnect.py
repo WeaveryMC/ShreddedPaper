@@ -20,6 +20,16 @@ Three entry modes model the production entry and acceptance options:
   forwarder   - a stable local TCP entry forwarder (fixed address) switches its
                 upstream to the replacement server once it is ready.
 
+Additional modes cover the reconnect state machine edges:
+  multi-cycle     - two consecutive kill/restart cycles in one client JVM
+                    (session 1 -> 2 -> 3, unique markers);
+  cancel          - empty stdin line while waiting to reconnect exits 0 with
+                    RECONNECT_CANCELLED/DISCONNECTED and no duplicate markers;
+  timeout         - --reconnect-timeout 2 with no replacement emits
+                    RECONNECT_TIMEOUT + ERROR and exits 1;
+  post-join-abort - disconnect after JOINED while --reconnect-place is pending
+                    emits KICKED for that session and never duplicates JOINED.
+
 Client process: by default the repository Gradle task
 :shreddedpaper-server:realPlayerClient is used (same contract as the other
 real-player harnesses).  --client-classpath runs the main class directly for
@@ -60,6 +70,7 @@ DISCONNECTED = MARKER + 'DISCONNECTED'
 ERROR = MARKER + 'ERROR'
 RECONNECT_TIMEOUT = MARKER + 'RECONNECT_TIMEOUT'
 RECONNECT_TARGET = MARKER + 'RECONNECT_TARGET'
+RECONNECT_CANCELLED = MARKER + 'RECONNECT_CANCELLED'
 DONE_RE = re.compile(r'Done \([^)]*\)!')
 T_MS_RE = re.compile(r'\bt_ms=(\d+)')
 ATTEMPT_RE = re.compile(r'\battempt=(\d+)')
@@ -274,13 +285,16 @@ class Server:
             self.log_handle = None
 
 
-def build_client_command(args, host, port, mode, reconnect_spawn):
+def build_client_command(args, host, port, mode, reconnect_spawn, reconnect_timeout=None,
+                         reconnect_place='1 -60 0'):
+    timeout = args.reconnect_timeout if reconnect_timeout is None else reconnect_timeout
     arguments = (
         f'{host} {port} {args.player_name} 0.5 -60.0 0.5 0 -60 0 '
-        f'--auto-reconnect --reconnect-timeout {args.reconnect_timeout} '
+        f'--auto-reconnect --reconnect-timeout {timeout} '
         f'--reconnect-interval-ms {args.reconnect_interval_ms} '
-        f'--reconnect-attempt-timeout-ms {args.reconnect_attempt_timeout_ms} '
-        f'--reconnect-place 1 -60 0')
+        f'--reconnect-attempt-timeout-ms {args.reconnect_attempt_timeout_ms}')
+    if reconnect_place is not None:
+        arguments += f' --reconnect-place {reconnect_place}'
     if reconnect_spawn is not None:
         arguments += ' --reconnect-spawn ' + ' '.join(str(v) for v in reconnect_spawn)
     if args.target_file is not None:
@@ -310,6 +324,95 @@ def wait_client_marker(client, marker, timeout):
 
 def client_marker_lines(client, marker):
     return [line.strip() for line in client.text().splitlines() if marker in line]
+
+
+FIELD_RE = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)')
+
+
+def marker_fields(line):
+    return {match.group(1): match.group(2) for match in FIELD_RE.finditer(line)}
+
+
+def require_close(actual, expected, label, tolerance=0.001):
+    require(abs(actual - expected) <= tolerance,
+            f'{label} mismatch: expected {expected}, got {actual}')
+
+
+def wait_log_token(path, token, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if token in read_text(path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def client_cwd(args, work_root, mode):
+    if args.client_classpath:
+        cwd = work_root / mode / 'client-cwd'
+        cwd.mkdir(parents=True, exist_ok=True)
+        return cwd
+    return REPO_ROOT
+
+
+def start_client(args, mode_dir, work_root, mode, port, reconnect_spawn, reconnect_timeout=None,
+                 reconnect_place='1 -60 0'):
+    command = build_client_command(args, '127.0.0.1', port, mode, reconnect_spawn, reconnect_timeout, reconnect_place)
+    return args.gameplay.ClientProcess(command, client_cwd(args, work_root, mode),
+                                       mode_dir / 'client.log', args.player_name)
+
+
+def start_initial_server(args, server_dir, port, log_name='server-a.log'):
+    server = Server(args.java, args.server_jar, server_dir, port, log_name, args.vanilla_jar)
+    server.write_config()
+    ready_ms = server.start()
+    server.command('execute in minecraft:overworld run gamerule respawn_radius 0')
+    time.sleep(0.4)
+    server.command('execute in minecraft:overworld run setworldspawn 0 -60 0')
+    time.sleep(0.6)
+    return server, ready_ms
+
+
+def verify_gold_block(args, server):
+    token = 'AUTO_RECONNECT_GOLD_OK_' + str(int(time.time() * 1000))
+    server.command('execute if block 1 -60 0 minecraft:gold_block run say ' + token)
+    return wait_log_token(server.log_path, token, 10)
+
+
+def copy_server_logs(server_dir, mode_dir, names):
+    for name in names:
+        source = server_dir / name
+        if source.exists():
+            shutil.copyfile(source, mode_dir / name)
+
+
+def require_single_success_markers(client, expected_session, expected_attempt=None):
+    kicked = client_marker_lines(client, KICKED)
+    reconnected = client_marker_lines(client, RECONNECTED)
+    joined = client_marker_lines(client, JOINED)
+    placed = client_marker_lines(client, RECONNECTED_PLACED)
+    require(len(kicked) == 1, f'expected exactly 1 KICKED, got {len(kicked)}: {kicked}')
+    require(len(reconnected) == 1, f'expected exactly 1 RECONNECTED, got {len(reconnected)}: {reconnected}')
+    require(len(joined) == 1, f'expected exactly 1 JOINED, got {len(joined)}: {joined}')
+    require(len(placed) == 1, f'expected exactly 1 RECONNECTED_PLACED, got {len(placed)}: {placed}')
+    kicked_fields = marker_fields(kicked[0])
+    reconnected_fields = marker_fields(reconnected[0])
+    joined_fields = marker_fields(joined[0])
+    require(int(kicked_fields.get('session', '-1')) == expected_session - 1,
+            f'KICKED session mismatch: {kicked[0]}')
+    require(int(reconnected_fields.get('session', '-1')) == expected_session,
+            f'RECONNECTED session mismatch: {reconnected[0]}')
+    require(int(joined_fields.get('session', '-1')) == expected_session,
+            f'JOINED session mismatch: {joined[0]}')
+    require(reconnected_fields.get('attempt') == joined_fields.get('attempt'),
+            f'RECONNECTED/JOINED attempt mismatch: {reconnected[0]} vs {joined[0]}')
+    if expected_attempt is not None:
+        require(int(joined_fields.get('attempt', '-1')) == expected_attempt,
+                f'JOINED attempt mismatch: {joined[0]}')
+    order = [client.text().find(line) for line in (kicked[0], reconnected[0], joined[0], placed[0])]
+    require(all(position >= 0 for position in order) and order == sorted(order),
+            f'marker order is not KICKED < RECONNECTED < JOINED < RECONNECTED_PLACED: {order}')
+    return kicked[0], reconnected[0], joined[0], placed[0]
 
 
 def run_mode(args, mode, work_root, evidence_root):
@@ -384,15 +487,19 @@ def run_mode(args, mode, work_root, evidence_root):
                 'client did not record failed attempts while the replacement node was not ready')
         server_b.write_config()
         ready_b = server_b.start()
-        switch_ms = time.time() * 1000.0
+        switch_ms = ready_b
+        switch_anchor = 'replacement_server_done_observed'
         if mode == 'target-file':
             write_target_file(target_file, host, port_b)
             switch_ms = time.time() * 1000.0
+            switch_anchor = 'target_file_write'
         elif mode == 'forwarder':
             entry.set_upstream(port_b)
             switch_ms = time.time() * 1000.0
+            switch_anchor = 'forwarder_upstream_switch'
         result['replacement_ready_ms'] = round(ready_b)
         result['entry_switch_ms'] = round(switch_ms)
+        result['entry_switch_anchor'] = switch_anchor
         joined_line = wait_client_marker(client, JOINED, args.reconnect_timeout + 15)
         joined_ms = t_ms_from_line(joined_line)
         require(joined_ms is not None, f'JOINED marker has no t_ms: {joined_line}')
@@ -400,18 +507,33 @@ def run_mode(args, mode, work_root, evidence_root):
         result['reconnect_ms_from_kick'] = joined_ms - kicked_ms
         result['reconnect_ms_from_ready'] = joined_ms - switch_ms
         result['reconnect_ms_from_replacement_done'] = joined_ms - ready_b
-        require(result['reconnect_ms_from_ready'] >= -5,
-                f'JOINED t_ms {joined_ms} precedes the entry switch {switch_ms:.0f}')
+        # Same-port: the replacement server may bind/listen slightly before Done
+        # is observed, so allow the 50 ms observation window; explicit entry
+        # switches (target file/forwarder) happen strictly before reconnection.
+        switch_tolerance_ms = -250.0 if mode == 'same-port' else -5.0
+        require(result['reconnect_ms_from_ready'] >= switch_tolerance_ms,
+                f'JOINED t_ms {joined_ms} precedes the entry switch anchor {switch_ms:.0f}')
         require(result['reconnect_ms_from_ready'] <= args.max_reconnect_ms,
                 f"reconnect after ready took {result['reconnect_ms_from_ready']:.0f}ms (> {args.max_reconnect_ms}ms)")
         result['reconnect_attempt'] = int(ATTEMPT_RE.search(joined_line).group(1)) if ATTEMPT_RE.search(joined_line) else None
-        require((result['reconnect_attempt'] or 0) >= len(attempts_during_down) + 1,
-                'JOINED did not happen on a retry attempt after the down window')
+        down_attempts = [int(marker_fields(line).get('n', '-1')) for line in attempts_during_down]
+        require(down_attempts and (result['reconnect_attempt'] or 0) > max(down_attempts),
+                'JOINED did not happen on a retry attempt after the down window: '
+                + str(down_attempts[-3:]) + ' vs ' + str(result['reconnect_attempt']))
         placed_after_line = wait_client_marker(client, RECONNECTED_PLACED, 30)
         result['reconnected_placed_line'] = placed_after_line
+        kicked_line, reconnected_line, joined_line, placed_after_line = require_single_success_markers(
+            client, 2, result['reconnect_attempt'])
+        result['kicked_line'] = kicked_line
+        result['reconnected_line'] = reconnected_line
+        result['joined_line'] = joined_line
+        result['reconnected_placed_line'] = placed_after_line
+        joined_fields = marker_fields(joined_line)
         if reconnect_spawn is not None:
-            require(f'x={reconnect_spawn[0]}' in joined_line and f'z={reconnect_spawn[2]}' in joined_line,
-                    f'JOINED restored spawn mismatch: expected {reconnect_spawn}, line: {joined_line}')
+            for axis, expected in zip(('x', 'y', 'z'), reconnect_spawn):
+                require(axis in joined_fields, f'JOINED marker missing {axis}=: {joined_line}')
+                require_close(float(joined_fields[axis]), expected, f'JOINED restored spawn {axis}')
+            result['joined_spawn'] = [float(joined_fields[axis]) for axis in ('x', 'y', 'z')]
         if mode == 'target-file':
             targets = client_marker_lines(client, RECONNECT_TARGET)
             result['target_switch_lines'] = targets
@@ -426,6 +548,8 @@ def run_mode(args, mode, work_root, evidence_root):
                 'replacement server did not log the reconnected player joining')
         require('moved too quickly' not in server_b_log,
                 'replacement server logged a movement correction for the reconnected player')
+        result['gold_block_verified'] = verify_gold_block(args, server_b)
+        require(result['gold_block_verified'], 'replacement server did not confirm the gold block at 1 -60 0')
         client.send_line('')
         disconnected_line = wait_client_marker(client, DISCONNECTED, 30)
         result['disconnected_line'] = disconnected_line
@@ -458,6 +582,330 @@ def run_mode(args, mode, work_root, evidence_root):
     return result
 
 
+
+def run_cancel_mode(args, work_root, evidence_root):
+    mode = 'cancel'
+    mode_dir = evidence_root / mode
+    mode_dir.mkdir(parents=True, exist_ok=True)
+    server_dir = work_root / mode
+    port = free_port()
+    server, ready_a = start_initial_server(args, server_dir, port)
+    clients = []
+    result = {'mode': mode, 'port': port, 'server_a_ready_ms': round(ready_a)}
+    try:
+        reconnect_spawn = (-0.5, -60.0, -0.5) if args.expect_reconnect_spawn else None
+        client = start_client(args, mode_dir, work_root, mode, port, reconnect_spawn)
+        clients.append(client)
+        wait_client_marker(client, READY, 120)
+        wait_client_marker(client, PLACED, 120)
+        time.sleep(args.hold_ms / 1000.0)
+        server.save_all()
+        time.sleep(0.5)
+        server.kill()
+        kicked_line = wait_client_marker(client, KICKED, 15)
+        result['kicked_line'] = kicked_line
+        time.sleep(args.down_window_ms / 1000.0)
+        client.assert_alive('down window before cancel')
+        attempts = client_marker_lines(client, RECONNECT_ATTEMPT)
+        result['attempts_before_cancel'] = len(attempts)
+        require(len(attempts) >= 1, 'client did not start reconnect attempts before cancellation')
+        client.send_line('')
+        cancelled_line = wait_client_marker(client, RECONNECT_CANCELLED, 15)
+        disconnected_line = wait_client_marker(client, DISCONNECTED, 15)
+        result['cancelled_line'] = cancelled_line
+        result['disconnected_line'] = disconnected_line
+        code = client.wait_exit(20)
+        require(code == 0, f'client exited with {code} after reconnect cancel (expected 0)')
+        time.sleep(0.3)
+        text = client.text()
+        require(len(client_marker_lines(client, KICKED)) == 1,
+                'cancelled client emitted duplicate KICKED markers')
+        require(len(client_marker_lines(client, RECONNECT_CANCELLED)) == 1,
+                'cancelled client emitted duplicate RECONNECT_CANCELLED markers')
+        require(len(client_marker_lines(client, DISCONNECTED)) == 1,
+                'cancelled client emitted duplicate DISCONNECTED markers')
+        require(RECONNECT_TIMEOUT not in text, 'cancelled client emitted RECONNECT_TIMEOUT')
+        require(not client_marker_lines(client, RECONNECTED), 'cancelled client emitted RECONNECTED')
+        require(not client_marker_lines(client, JOINED), 'cancelled client emitted JOINED')
+        client.assert_no_token(ERROR, 'cancelled auto-reconnect run')
+        result['result'] = 'PASS'
+    except Exception as exception:
+        result['result'] = 'FAIL'
+        result['error'] = str(exception)
+        raise
+    finally:
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        try:
+            server.stop()
+        except Exception:
+            pass
+        (mode_dir / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+        copy_server_logs(server_dir, mode_dir, ('server-a.log',))
+    return result
+
+
+def run_timeout_mode(args, work_root, evidence_root):
+    mode = 'timeout'
+    mode_dir = evidence_root / mode
+    mode_dir.mkdir(parents=True, exist_ok=True)
+    server_dir = work_root / mode
+    port = free_port()
+    server, ready_a = start_initial_server(args, server_dir, port)
+    clients = []
+    timeout_seconds = 2
+    result = {'mode': mode, 'port': port, 'server_a_ready_ms': round(ready_a),
+              'reconnect_timeout_seconds': timeout_seconds}
+    try:
+        reconnect_spawn = (-0.5, -60.0, -0.5) if args.expect_reconnect_spawn else None
+        client = start_client(args, mode_dir, work_root, mode, port, reconnect_spawn, timeout_seconds)
+        clients.append(client)
+        wait_client_marker(client, READY, 120)
+        wait_client_marker(client, PLACED, 120)
+        time.sleep(args.hold_ms / 1000.0)
+        server.save_all()
+        time.sleep(0.5)
+        server.kill()
+        kicked_line = wait_client_marker(client, KICKED, 15)
+        result['kicked_line'] = kicked_line
+        code = client.wait_exit(20)
+        require(code == 1, f'client exited with {code} after reconnect timeout (expected 1)')
+        text = client.text()
+        timeout_lines = client_marker_lines(client, RECONNECT_TIMEOUT)
+        require(len(timeout_lines) == 1, f'expected exactly 1 RECONNECT_TIMEOUT, got {len(timeout_lines)}')
+        timeout_fields = marker_fields(timeout_lines[0])
+        require(int(timeout_fields.get('attempts', '0')) >= 1,
+                f'RECONNECT_TIMEOUT reports no attempts: {timeout_lines[0]}')
+        require(ERROR in text, 'timed-out client did not emit ERROR')
+        require(len(client_marker_lines(client, KICKED)) == 1,
+                'timed-out client emitted duplicate KICKED markers')
+        require(not client_marker_lines(client, RECONNECTED), 'timed-out client emitted RECONNECTED')
+        require(not client_marker_lines(client, JOINED), 'timed-out client emitted JOINED')
+        result['timeout_line'] = timeout_lines[0]
+        result['timeout_attempts'] = int(timeout_fields.get('attempts', '0'))
+        result['result'] = 'PASS'
+    except Exception as exception:
+        result['result'] = 'FAIL'
+        result['error'] = str(exception)
+        raise
+    finally:
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        try:
+            server.stop()
+        except Exception:
+            pass
+        (mode_dir / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+        copy_server_logs(server_dir, mode_dir, ('server-a.log',))
+    return result
+
+
+def run_multi_cycle_mode(args, work_root, evidence_root):
+    mode = 'multi-cycle'
+    mode_dir = evidence_root / mode
+    mode_dir.mkdir(parents=True, exist_ok=True)
+    server_dir = work_root / mode
+    port = free_port()
+    server_a, ready_a = start_initial_server(args, server_dir, port)
+    server_b = Server(args.java, args.server_jar, server_dir, port, 'server-b.log', args.vanilla_jar)
+    server_c = Server(args.java, args.server_jar, server_dir, port, 'server-c.log', args.vanilla_jar)
+    servers = [server_a, server_b, server_c]
+    clients = []
+    result = {'mode': mode, 'port': port, 'server_a_ready_ms': round(ready_a)}
+    try:
+        # No --reconnect-spawn in multi-cycle mode: the second reconnect restores
+        # the position saved after the first reconnect and must not be pinned to
+        # the initial spawn. No --reconnect-place either: the same world already
+        # contains the gold block from the first reconnect placement.
+        client = start_client(args, mode_dir, work_root, mode, port, None, reconnect_place=None)
+        clients.append(client)
+        wait_client_marker(client, READY, 120)
+        wait_client_marker(client, PLACED, 120)
+        time.sleep(args.hold_ms / 1000.0)
+        server_a.save_all()
+        time.sleep(0.5)
+        kill_a = time.time() * 1000.0
+        server_a.kill()
+        kicked_a = wait_client_marker(client, KICKED, 15)
+        result['first_kicked_line'] = kicked_a
+        time.sleep(args.down_window_ms / 1000.0)
+        client.assert_alive('first down window')
+        server_b.write_config()
+        ready_b = server_b.start()
+        joined_b = wait_client_marker(client, JOINED, args.reconnect_timeout + 15)
+        result['first_joined_line'] = joined_b
+        fields_b = marker_fields(joined_b)
+        require(int(fields_b.get('session', '-1')) == 2, f'first reconnect session != 2: {joined_b}')
+        require_close(float(fields_b['x']), -0.5, 'first reconnect spawn x')
+        require_close(float(fields_b['y']), -60.0, 'first reconnect spawn y')
+        require_close(float(fields_b['z']), -0.5, 'first reconnect spawn z')
+        time.sleep(0.5)
+        server_b.save_all()
+        time.sleep(0.5)
+        kill_b = time.time() * 1000.0
+        server_b.kill()
+        kicked_b = wait_client_marker(client, KICKED, 15)
+        result['second_kicked_line'] = kicked_b
+        kicked_fields_b = marker_fields(kicked_b)
+        require(int(kicked_fields_b.get('session', '-1')) == 2,
+                f'second KICKED must be for session=2: {kicked_b}')
+        time.sleep(args.down_window_ms / 1000.0)
+        client.assert_alive('second down window')
+        server_c.write_config()
+        ready_c = server_c.start()
+        joined_c = wait_client_marker(client, JOINED, args.reconnect_timeout + 15)
+        result['second_joined_line'] = joined_c
+        fields_c = marker_fields(joined_c)
+        require(int(fields_c.get('session', '-1')) == 3, f'second reconnect session != 3: {joined_c}')
+        require_close(float(fields_c['x']), -0.5, 'second reconnect spawn x')
+        require_close(float(fields_c['y']), -60.0, 'second reconnect spawn y')
+        require_close(float(fields_c['z']), -0.5, 'second reconnect spawn z')
+        reconnects = client_marker_lines(client, RECONNECTED)
+        joined_lines = client_marker_lines(client, JOINED)
+        kicked_lines = client_marker_lines(client, KICKED)
+        require(len(reconnects) == 2, f'expected 2 RECONNECTED, got {len(reconnects)}')
+        require(len(joined_lines) == 2, f'expected 2 JOINED, got {len(joined_lines)}')
+        require(len(kicked_lines) == 2, f'expected 2 KICKED, got {len(kicked_lines)}')
+        require(not client_marker_lines(client, RECONNECTED_PLACED),
+                'RECONNECTED_PLACED was emitted although --reconnect-place was omitted')
+        text = client.text()
+        require(RECONNECT_TIMEOUT not in text, 'multi-cycle client emitted RECONNECT_TIMEOUT')
+        client.assert_alive('after second reconnect')
+        client.assert_no_token(ERROR, 'multi-cycle auto-reconnect run')
+        client.send_line('')
+        wait_client_marker(client, DISCONNECTED, 30)
+        code = client.wait_exit(30)
+        require(code == 0, f'client exited with {code} after multi-cycle disconnect')
+        result['kill_a_ms'] = round(kill_a)
+        result['kill_b_ms'] = round(kill_b)
+        result['result'] = 'PASS'
+    except Exception as exception:
+        result['result'] = 'FAIL'
+        result['error'] = str(exception)
+        raise
+    finally:
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        for server in servers:
+            try:
+                server.stop()
+            except Exception:
+                pass
+        (mode_dir / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+        copy_server_logs(server_dir, mode_dir, ('server-a.log', 'server-b.log', 'server-c.log'))
+    return result
+
+
+def run_post_join_abort_mode(args, work_root, evidence_root):
+    mode = 'post-join-abort'
+    mode_dir = evidence_root / mode
+    mode_dir.mkdir(parents=True, exist_ok=True)
+    server_dir = work_root / mode
+    port = free_port()
+    server_a, ready_a = start_initial_server(args, server_dir, port)
+    server_b = Server(args.java, args.server_jar, server_dir, port, 'server-b.log', args.vanilla_jar)
+    servers = [server_a, server_b]
+    clients = []
+    result = {'mode': mode, 'port': port, 'server_a_ready_ms': round(ready_a)}
+    try:
+        reconnect_spawn = (-0.5, -60.0, -0.5) if args.expect_reconnect_spawn else None
+        client = start_client(args, mode_dir, work_root, mode, port, reconnect_spawn)
+        clients.append(client)
+        wait_client_marker(client, READY, 120)
+        wait_client_marker(client, PLACED, 120)
+        time.sleep(args.hold_ms / 1000.0)
+        # Remove the support below the reconnect placement target so the session-2
+        # placement stays pending; killing the server then disconnects an already
+        # JOINED session (F2) instead of failing a pre-JOINED attempt.
+        server_a.command('setblock 1 -61 0 minecraft:air')
+        time.sleep(0.3)
+        server_a.save_all()
+        time.sleep(0.5)
+        server_a.kill()
+        kicked_a = wait_client_marker(client, KICKED, 15)
+        result['first_kicked_line'] = kicked_a
+        time.sleep(args.down_window_ms / 1000.0)
+        server_b.write_config()
+        server_b.start()
+        joined_b = wait_client_marker(client, JOINED, args.reconnect_timeout + 15)
+        result['joined_line'] = joined_b
+        fields_b = marker_fields(joined_b)
+        require(int(fields_b.get('session', '-1')) == 2, f'JOINED session != 2: {joined_b}')
+        time.sleep(0.5)
+        require(not client_marker_lines(client, RECONNECTED_PLACED),
+                'placement unexpectedly completed without a support block')
+        kill_b = time.time() * 1000.0
+        server_b.kill()
+        kicked_b = wait_client_marker(client, KICKED, 15)
+        result['second_kicked_line'] = kicked_b
+        kicked_fields_b = marker_fields(kicked_b)
+        require(int(kicked_fields_b.get('session', '-1')) == 2,
+                f'post-JOINED disconnect must be KICKED for session=2: {kicked_b}')
+        time.sleep(0.4)
+        client.assert_alive('after post-JOINED disconnect')
+        client.send_line('')
+        cancelled_line = wait_client_marker(client, RECONNECT_CANCELLED, 15)
+        disconnected_line = wait_client_marker(client, DISCONNECTED, 15)
+        code = client.wait_exit(20)
+        require(code == 0, f'client exited with {code} after post-JOINED disconnect cancel')
+        time.sleep(0.3)
+        kicked_lines = client_marker_lines(client, KICKED)
+        joined_lines = client_marker_lines(client, JOINED)
+        reconnected_lines = client_marker_lines(client, RECONNECTED)
+        text = client.text()
+        require(len(kicked_lines) == 2, f'expected 2 KICKED, got {len(kicked_lines)}: {kicked_lines}')
+        require(len(joined_lines) == 1, f'JOINED was duplicated after post-JOINED disconnect: {joined_lines}')
+        require(len(reconnected_lines) == 1,
+                f'RECONNECTED was duplicated after post-JOINED disconnect: {reconnected_lines}')
+        require(int(marker_fields(kicked_lines[0]).get('session', '-1')) == 1,
+                f'first KICKED must be session=1: {kicked_lines[0]}')
+        require(int(marker_fields(kicked_lines[1]).get('session', '-1')) == 2,
+                f'second KICKED must be session=2: {kicked_lines[1]}')
+        require(not client_marker_lines(client, RECONNECTED_PLACED),
+                'post-JOINED abort unexpectedly emitted RECONNECTED_PLACED')
+        require(len(client_marker_lines(client, RECONNECT_CANCELLED)) == 1,
+                'expected exactly 1 RECONNECT_CANCELLED')
+        require(len(client_marker_lines(client, DISCONNECTED)) == 1,
+                'expected exactly 1 DISCONNECTED')
+        require(RECONNECT_TIMEOUT not in text, 'post-JOINED abort emitted RECONNECT_TIMEOUT')
+        client.assert_no_token(ERROR, 'post-JOINED abort run')
+        order = [text.find(kicked_lines[0]), text.find(reconnected_lines[0]),
+                 text.find(kicked_lines[1]), text.find(cancelled_line)]
+        require(all(position >= 0 for position in order) and order == sorted(order),
+                f'post-JOINED abort marker order invalid: {order}')
+        result['cancelled_line'] = cancelled_line
+        result['disconnected_line'] = disconnected_line
+        result['kill_b_ms'] = round(kill_b)
+        result['result'] = 'PASS'
+    except Exception as exception:
+        result['result'] = 'FAIL'
+        result['error'] = str(exception)
+        raise
+    finally:
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        for server in servers:
+            try:
+                server.stop()
+            except Exception:
+                pass
+        (mode_dir / 'summary.json').write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+        copy_server_logs(server_dir, mode_dir, ('server-a.log', 'server-b.log'))
+    return result
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--server-jar', required=True, type=lambda value: Path(value).resolve(strict=True))
@@ -465,7 +913,8 @@ def parse_args():
     parser.add_argument('--vanilla-jar', type=lambda value: Path(value).resolve(strict=True), default=None,
                         help='optional cache/mojang_26.3.jar seed to avoid a paperclip download')
     parser.add_argument('--player-name', default='AutoReconP1')
-    parser.add_argument('--mode', choices=('same-port', 'target-file', 'forwarder', 'all'), default='same-port')
+    parser.add_argument('--mode', choices=('same-port', 'target-file', 'forwarder', 'multi-cycle', 'cancel',
+                                         'timeout', 'post-join-abort', 'all'), default='same-port')
     parser.add_argument('--evidence-dir', type=lambda value: Path(value).expanduser().resolve(), default=None)
     parser.add_argument('--reconnect-timeout', type=int, default=120)
     parser.add_argument('--reconnect-interval-ms', type=int, default=250)
@@ -491,7 +940,7 @@ def main():
     stamp = time.strftime('%Y%m%d-%H%M%S')
     evidence_root = args.evidence_dir or (Path.cwd() / 'logs' / ('m3-auto-reconnect-evidence-' + stamp))
     if args.mode == 'all':
-        modes = ['same-port', 'target-file', 'forwarder']
+        modes = ['same-port', 'target-file', 'forwarder', 'multi-cycle', 'cancel', 'timeout', 'post-join-abort']
     else:
         modes = [args.mode]
     evidence_root.mkdir(parents=True, exist_ok=True)
@@ -509,14 +958,28 @@ def main():
                 args.target_file = None
             print(f'== mode {mode} ==', flush=True)
             try:
-                summary = run_mode(args, mode, work_root, evidence_root)
+                if mode in ('same-port', 'target-file', 'forwarder'):
+                    summary = run_mode(args, mode, work_root, evidence_root)
+                elif mode == 'multi-cycle':
+                    summary = run_multi_cycle_mode(args, work_root, evidence_root)
+                elif mode == 'cancel':
+                    summary = run_cancel_mode(args, work_root, evidence_root)
+                elif mode == 'timeout':
+                    summary = run_timeout_mode(args, work_root, evidence_root)
+                elif mode == 'post-join-abort':
+                    summary = run_post_join_abort_mode(args, work_root, evidence_root)
+                else:
+                    raise RuntimeError('unknown mode ' + mode)
                 summaries.append(summary)
-                print(
-                    f"PASS mode={mode}: kick_detect={summary['kick_detect_ms']:.0f}ms "
-                    f"reconnect_after_ready={summary['reconnect_ms_from_ready']:.0f}ms "
-                    f"attempt={summary.get('reconnect_attempt')} "
-                    f"failed_before_ready={summary['failed_attempts_before_replacement_ready']}",
-                    flush=True)
+                if 'kick_detect_ms' in summary:
+                    print(
+                        f"PASS mode={mode}: kick_detect={summary['kick_detect_ms']:.0f}ms "
+                        f"reconnect_after_ready={summary['reconnect_ms_from_ready']:.0f}ms "
+                        f"attempt={summary.get('reconnect_attempt')} "
+                        f"failed_before_ready={summary['failed_attempts_before_replacement_ready']}",
+                        flush=True)
+                else:
+                    print(f"PASS mode={mode}: result={summary.get('result')}", flush=True)
             except Exception as exception:
                 failure = exception
                 summary = {'mode': mode, 'result': 'FAIL', 'error': str(exception)}

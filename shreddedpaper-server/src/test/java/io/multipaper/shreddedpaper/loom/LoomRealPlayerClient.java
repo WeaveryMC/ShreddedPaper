@@ -360,9 +360,12 @@ public final class LoomRealPlayerClient {
         this.throwIfFailed();
         this.throwIfJoinFailed(current);
         double destinationX = current.target.getX() - 0.5D;
-        // Use the live spawn Y so a reconnect without --reconnect-spawn does not
-        // move relative to a placeholder plan value and trigger a correction.
-        double destinationY = current.position.position().y;
+        // In auto-reconnect mode use the live spawn Y so a reconnect without
+        // --reconnect-spawn does not move relative to a placeholder plan value and
+        // trigger a correction. Non-auto transfer/recovery paths keep plan.y().
+        double destinationY = this.options.autoReconnect() != null
+                ? current.position.position().y
+                : current.plan.y();
         double destinationZ = current.target.getZ() - 0.5D;
         Vec3 lookFrom = new Vec3(destinationX, destinationY + 1.62D, destinationZ);
         Vec3 lookDelta = new Vec3(current.target.getX() + 0.5D, current.target.getY(), current.target.getZ() + 0.5D).subtract(lookFrom);
@@ -635,12 +638,15 @@ public final class LoomRealPlayerClient {
                         + " session=" + current.id + " cause=" + cause + " protocol=" + abort.protocol
                         + " reason=" + sanitizeMarkerValue(abort.getMessage()) + " t_ms=" + disconnectedAt);
                 this.closeSessionQuietly(current, "Loom real player auto reconnect after disconnect");
-                this.reconnectLoop(current, disconnectedAt);
+                if (!this.reconnectLoop(current, disconnectedAt)) {
+                    this.closeEventLoopGroup();
+                    return;
+                }
             }
         }
     }
 
-    private void reconnectLoop(Session previous, long disconnectedAtMs) throws Exception {
+    private boolean reconnectLoop(Session previous, long disconnectedAtMs) throws Exception {
         AutoReconnectOptions auto = this.options.autoReconnect();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(auto.timeoutSeconds());
         int nextSessionId = previous.id + 1;
@@ -654,7 +660,7 @@ public final class LoomRealPlayerClient {
                 this.print("LOOM_REAL_PLAYER RECONNECT_CANCELLED name=" + this.options.name() + " uuid=" + this.uuid
                         + " attempts=" + attempts + " t_ms=" + now);
                 this.print("LOOM_REAL_PLAYER DISCONNECTED name=" + this.options.name());
-                return;
+                return false;
             }
             if (auto.targetFile() != null) {
                 ReconnectTarget fromFile = readReconnectTarget(auto.targetFile());
@@ -682,7 +688,7 @@ public final class LoomRealPlayerClient {
                 long now = System.currentTimeMillis();
                 this.print("LOOM_REAL_PLAYER RECONNECT_ATTEMPT_FAILED name=" + this.options.name() + " uuid=" + this.uuid
                         + " n=" + attempts + " cause=invalid_target reason=" + sanitizeMarkerValue(invalidTarget.getMessage())
-                        + " t_ms=" + now);
+                        + " elapsed_ms=0 t_ms=" + now);
                 this.sleepBeforeNextReconnect(auto.intervalMillis());
                 continue;
             }
@@ -698,9 +704,24 @@ public final class LoomRealPlayerClient {
                         targetHost, targetPort, address, 0, false, attemptDeadline);
                 attempt.reconnectAttempt = attempts;
                 this.performSession(attempt, attemptDeadline);
-                return;
+                return true;
             } catch (AutoReconnectAbortException abort) {
                 long now = System.currentTimeMillis();
+                if (isJoinedAttempt(attempt)) {
+                    // The session already emitted RECONNECTED/JOINED, so a later
+                    // disconnect is an established-session loss, not a failed attempt.
+                    String cause = abort.kickedByServer ? "kick" : "connection_lost";
+                    this.print("LOOM_REAL_PLAYER KICKED name=" + this.options.name() + " uuid=" + this.uuid
+                            + " session=" + attempt.id + " cause=" + cause + " protocol=" + abort.protocol
+                            + " reason=" + sanitizeMarkerValue(abort.getMessage()) + " t_ms=" + now);
+                    this.closeSessionQuietly(attempt, "Loom real player auto reconnect after disconnect");
+                    previous = attempt;
+                    nextSessionId = attempt.id + 1;
+                    disconnectedAtMs = now;
+                    deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(auto.timeoutSeconds());
+                    attempts = 0;
+                    continue;
+                }
                 this.print("LOOM_REAL_PLAYER RECONNECT_ATTEMPT_FAILED name=" + this.options.name() + " uuid=" + this.uuid
                         + " n=" + attempts + " cause=" + (abort.kickedByServer ? "kick" : "connection_lost")
                         + " reason=" + sanitizeMarkerValue(abort.getMessage()) + " elapsed_ms=" + (now - attemptStart)
@@ -710,7 +731,7 @@ public final class LoomRealPlayerClient {
                 if (this.failure.get() != null) {
                     throw failure;
                 }
-                if (attempt != null && attempt.joined) {
+                if (isJoinedAttempt(attempt)) {
                     this.fail(failure.getMessage(), failure);
                     throw failure;
                 }
@@ -742,6 +763,10 @@ public final class LoomRealPlayerClient {
                 return false;
             }
         }
+    }
+
+    private static boolean isJoinedAttempt(Session attempt) {
+        return attempt != null && attempt.joined;
     }
 
     private void closeSessionQuietly(Session session, String message) {
