@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -35,6 +36,7 @@ final class LoomRealPlayerClientTest {
     private static final Class<?> SESSION_PLAN = nested("SessionPlan");
     private static final Class<?> SESSION = nested("Session");
     private static final Class<?> STDIN_REQUEST = nested("StdinRequest");
+    private static final Class<?> AUTO_OPTIONS = nested("AutoReconnectOptions");
 
     @BeforeAll
     static void bootstrap() {
@@ -287,6 +289,166 @@ final class LoomRealPlayerClientTest {
                 "--recovery-login", "--join-failure-recovery", "login"));
     }
 
+
+    @Test
+    void autoReconnectParsesDefaultsAndExplicitOptions() throws Exception {
+        Object defaults = parse("--auto-reconnect");
+        assertNull(call(defaults, "transfer"));
+        Object auto = call(defaults, "autoReconnect");
+        assertNotNull(auto);
+        assertEquals(300L, ((Number) call(auto, "timeoutSeconds")).longValue());
+        assertEquals(250L, ((Number) call(auto, "intervalMillis")).longValue());
+        assertEquals(2000L, ((Number) call(auto, "attemptTimeoutMillis")).longValue());
+        assertNull(call(auto, "targetFile"));
+        assertNull(call(auto, "reconnectSpawn"));
+        assertNull(call(auto, "reconnectPlace"));
+        assertFalse((Boolean) call(auto, "hasExpectedSpawn"));
+        assertFalse((Boolean) call(auto, "placeOnReconnect"));
+
+        Object explicit = parse("--auto-reconnect", "--reconnect-timeout", "120",
+                "--reconnect-interval-ms", "500", "--reconnect-attempt-timeout-ms", "2000",
+                "--reconnect-target-file", "/tmp/loom-auto-reconnect-target",
+                "--reconnect-spawn", "12805.5", "101.0", "12805.5",
+                "--reconnect-place", "12805", "101", "12806");
+        assertNull(call(explicit, "transfer"));
+        Object explicitAuto = call(explicit, "autoReconnect");
+        assertEquals(120L, ((Number) call(explicitAuto, "timeoutSeconds")).longValue());
+        assertEquals(500L, ((Number) call(explicitAuto, "intervalMillis")).longValue());
+        assertEquals(2000L, ((Number) call(explicitAuto, "attemptTimeoutMillis")).longValue());
+        assertEquals(java.nio.file.Path.of("/tmp/loom-auto-reconnect-target"), call(explicitAuto, "targetFile"));
+        assertTrue((Boolean) call(explicitAuto, "hasExpectedSpawn"));
+        assertTrue((Boolean) call(explicitAuto, "placeOnReconnect"));
+        Object spawn = call(explicitAuto, "reconnectSpawn");
+        assertEquals(12805.5D, (Double) call(spawn, "x"));
+        assertEquals(101.0D, (Double) call(spawn, "y"));
+        assertEquals(12805.5D, (Double) call(spawn, "z"));
+        net.minecraft.core.BlockPos place = (net.minecraft.core.BlockPos) call(explicitAuto, "reconnectPlace");
+        assertEquals(12805, place.getX());
+        assertEquals(101, place.getY());
+        assertEquals(12806, place.getZ());
+    }
+
+    @Test
+    void rejectsInvalidAutoReconnectConfiguration() {
+        List<String[]> invalid = List.of(
+                new String[]{"--auto-reconnect", "--require-transfer"},
+                new String[]{"--auto-reconnect", "--place-after-transfer", "1", "2", "3"},
+                new String[]{"--auto-reconnect", "--expect-transfer-pos", "1", "2", "3"},
+                new String[]{"--auto-reconnect", "--transfer-cycles", "1", "--cycle-spawn", "1", "2", "3"},
+                new String[]{"--reconnect-timeout", "10"},
+                new String[]{"--reconnect-interval-ms", "250"},
+                new String[]{"--reconnect-attempt-timeout-ms", "1000"},
+                new String[]{"--reconnect-target-file", "/tmp/x"},
+                new String[]{"--reconnect-spawn", "1", "2", "3"},
+                new String[]{"--reconnect-place", "1", "2", "3"},
+                new String[]{"--auto-reconnect", "--reconnect-timeout", "0"},
+                new String[]{"--auto-reconnect", "--reconnect-timeout", "3601"},
+                new String[]{"--auto-reconnect", "--reconnect-timeout"},
+                new String[]{"--auto-reconnect", "--reconnect-interval-ms", "9"},
+                new String[]{"--auto-reconnect", "--reconnect-interval-ms", "60001"},
+                new String[]{"--auto-reconnect", "--reconnect-interval-ms"},
+                new String[]{"--auto-reconnect", "--reconnect-attempt-timeout-ms", "99"},
+                new String[]{"--auto-reconnect", "--reconnect-attempt-timeout-ms", "60001"},
+                new String[]{"--auto-reconnect", "--reconnect-attempt-timeout-ms"},
+                new String[]{"--auto-reconnect", "--reconnect-target-file"},
+                new String[]{"--auto-reconnect", "--reconnect-target-file", ""},
+                new String[]{"--auto-reconnect", "--reconnect-spawn", "1", "2"},
+                new String[]{"--auto-reconnect", "--reconnect-spawn", "NaN", "2", "3"},
+                new String[]{"--auto-reconnect", "--reconnect-place", "1", "2"},
+                new String[]{"--auto-reconnect", "--unknown-option"}
+        );
+        for (String[] arguments : invalid) {
+            assertThrows(IllegalArgumentException.class, () -> parse(arguments));
+        }
+    }
+
+    @Test
+    void autoReconnectPlanUsesExpectedSpawnAndOptionalPlacement() throws Exception {
+        Object options = parse("--auto-reconnect", "--reconnect-spawn", "10.5", "64.0", "12.5",
+                "--reconnect-place", "11", "65", "13");
+        Object auto = call(options, "autoReconnect");
+        Object plan = call(SESSION_PLAN, "afterAutoReconnect", new Class<?>[]{AUTO_OPTIONS, SESSION},
+                auto, autoSession(options, 1));
+        assertEquals(10.5D, (Double) call(plan, "x"));
+        assertEquals(64.0D, (Double) call(plan, "y"));
+        assertEquals(12.5D, (Double) call(plan, "z"));
+        assertTrue((Boolean) call(plan, "place"));
+        assertTrue((Boolean) call(plan, "expectSpawn"));
+        assertEquals(11, ((net.minecraft.core.BlockPos) call(plan, "target")).getX());
+
+        Object noPlacement = parse("--auto-reconnect");
+        Object noPlacementPlan = call(SESSION_PLAN, "afterAutoReconnect", new Class<?>[]{AUTO_OPTIONS, SESSION},
+                call(noPlacement, "autoReconnect"), autoSession(noPlacement, 1));
+        assertFalse((Boolean) call(noPlacementPlan, "place"));
+        assertFalse((Boolean) call(noPlacementPlan, "expectSpawn"));
+
+        Object placeOnly = parse("--auto-reconnect", "--reconnect-place", "11", "65", "13");
+        Object placeOnlyPlan = call(SESSION_PLAN, "afterAutoReconnect", new Class<?>[]{AUTO_OPTIONS, SESSION},
+                call(placeOnly, "autoReconnect"), autoSession(placeOnly, 1));
+        assertTrue((Boolean) call(placeOnlyPlan, "place"));
+        assertFalse((Boolean) call(placeOnlyPlan, "expectSpawn"));
+    }
+
+    @Test
+    void legacySessionPlansKeepExpectedSpawnRequirement() throws Exception {
+        Object options = parse("--place-after-transfer", "11", "12", "13");
+        Object initial = call(SESSION_PLAN, "initial", new Class<?>[]{OPTIONS}, options);
+        assertTrue((Boolean) call(initial, "expectSpawn"));
+        Object transfer = call(options, "transfer");
+        Object afterTransfer = call(SESSION_PLAN, "afterTransfer", new Class<?>[]{OPTIONS, TRANSFER_OPTIONS},
+                options, transfer);
+        assertTrue((Boolean) call(afterTransfer, "expectSpawn"));
+        Object previous = session(options, 2);
+        Object recovery = call(SESSION_PLAN, "afterJoinFailureLogin", new Class<?>[]{SESSION}, previous);
+        assertTrue((Boolean) call(recovery, "expectSpawn"));
+    }
+
+    @Test
+    void autoReconnectDisconnectMarksSessionAbortWithoutFailure() throws Exception {
+        Object autoOptions = parse("--auto-reconnect");
+        LoomRealPlayerClient autoClient = client(autoOptions);
+        Object autoSession = autoSession(autoOptions, 2);
+        setField(autoClient, "session", autoSession);
+        assertTrue((Boolean) call(autoClient, "handleAutoReconnectDisconnect",
+                new Class<?>[]{SESSION, String.class, boolean.class, String.class},
+                autoSession, "PLAY", true, "server disconnected during PLAY: You logged in from another location"));
+        assertTrue((Boolean) field(autoSession, "autoAbort"));
+        assertTrue((Boolean) field(autoSession, "autoAbortKicked"));
+        assertEquals("PLAY", field(autoSession, "autoAbortProtocol"));
+        assertNull(((AtomicReference<?>) field(autoClient, "failure")).get());
+
+        Object staleSession = autoSession(autoOptions, 3);
+        assertFalse((Boolean) call(autoClient, "handleAutoReconnectDisconnect",
+                new Class<?>[]{SESSION, String.class, boolean.class, String.class},
+                staleSession, "PLAY", true, "stale"));
+        assertFalse((Boolean) field(staleSession, "autoAbort"));
+
+        Object ordinaryOptions = parse("--require-transfer");
+        LoomRealPlayerClient ordinary = client(ordinaryOptions);
+        Object ordinarySession = session(ordinaryOptions, 2);
+        setField(ordinary, "session", ordinarySession);
+        assertFalse((Boolean) call(ordinary, "handleAutoReconnectDisconnect",
+                new Class<?>[]{SESSION, String.class, boolean.class, String.class},
+                ordinarySession, "PLAY", true, "reason"));
+        assertFalse((Boolean) field(ordinarySession, "autoAbort"));
+        assertNull(((AtomicReference<?>) field(ordinary, "failure")).get());
+    }
+
+    @Test
+    void reconnectTargetFileParsingAcceptsHostPortFormsAndRejectsInvalid() throws Exception {
+        Object target = call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class},
+                "# entry target\n127.0.0.1 25575\n");
+        assertEquals("127.0.0.1", call(target, "host"));
+        assertEquals(25575, call(target, "port"));
+        Object colon = call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class},
+                "\n 127.0.0.1:25576 \n");
+        assertEquals("127.0.0.1", call(colon, "host"));
+        assertEquals(25576, call(colon, "port"));
+        assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, "garbage"));
+        assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, "127.0.0.1 70000"));
+        assertNull(call(LoomRealPlayerClient.class, "parseReconnectTarget", new Class<?>[]{String.class}, ""));
+    }
+
     private static Object parse(String... extra) throws Exception {
         List<String> arguments = new ArrayList<>(List.of(
                 "127.0.0.1", "25565", "RecoveryBot", "1.0", "64.0", "2.0", "3", "65", "4"));
@@ -302,6 +464,12 @@ final class LoomRealPlayerClientTest {
         } catch (InvocationTargetException exception) {
             throw cause(exception);
         }
+    }
+
+    private static Object autoSession(Object options, int id) throws Exception {
+        Object plan = call(SESSION_PLAN, "initial", new Class<?>[]{OPTIONS}, options);
+        return newInstance(SESSION, new Class<?>[]{int.class, SESSION_PLAN, String.class, int.class, InetSocketAddress.class},
+                id, plan, "127.0.0.1", 25565, InetSocketAddress.createUnresolved("127.0.0.1", 25565));
     }
 
     private static Object session(Object options, int id) throws Exception {
