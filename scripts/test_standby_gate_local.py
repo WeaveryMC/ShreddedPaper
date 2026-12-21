@@ -210,7 +210,8 @@ def write_metadata(binaries, metadata):
                         "--generation", "1", "--state", "active"], check=True, timeout=60)
 
 
-def server_config(node, owned_region, grpc_address, standby=False, activation_file=None):
+def server_config(node, owned_region, grpc_address, standby=False, activation_file=None,
+                  standby_wait_timeout_millis=600000, standby_wait_log_interval_millis=5000):
     lines = [
         "loom:",
         "  enabled: true",
@@ -232,14 +233,104 @@ def server_config(node, owned_region, grpc_address, standby=False, activation_fi
             f"  standby-activation-file: '{activation_file}'",
             "  standby-unit: main-region",
             "  standby-poll-millis: 100",
-            "  standby-wait-timeout-millis: 600000",
-            "  standby-wait-log-interval-millis: 5000",
+            f"  standby-wait-timeout-millis: {standby_wait_timeout_millis}",
+            f"  standby-wait-log-interval-millis: {standby_wait_log_interval_millis}",
         ]
     lines += [
         "multithreading:",
         "  region-size: 8",
     ]
     return "\n".join(lines) + "\n"
+
+
+def token_text(*, nonce, now_ms, node="node-b", owner="node-b", unit="main-region", generation=1,
+               epoch=0, issued_ms=None, ttl_ms=30000, protocol=1):
+    if issued_ms is None:
+        issued_ms = now_ms
+    return "\n".join([
+        f"protocol_version={protocol}",
+        f"node_id={node}",
+        f"owner_node_id={owner}",
+        f"unit={unit}",
+        f"placement_generation={generation}",
+        f"expected_lease_epoch={epoch}",
+        f"activation_nonce={nonce}",
+        f"issued_at_ms={issued_ms}",
+        f"ttl_ms={ttl_ms}",
+    ]) + "\n"
+
+
+def invalid_token_spec(mode, now_ms, seed):
+    nonce = hashlib.sha256(f"{seed}:{mode}".encode()).hexdigest()[:32]
+    if mode == "expired":
+        return token_text(nonce=nonce, now_ms=now_ms, issued_ms=now_ms - 60000, ttl_ms=30000), "expired"
+    if mode == "not_yet_valid":
+        return token_text(nonce=nonce, now_ms=now_ms, issued_ms=now_ms + 60000), "not_yet_valid"
+    if mode == "wrong_node":
+        return token_text(nonce=nonce, now_ms=now_ms, node="node-a"), "node_id_mismatch"
+    if mode == "wrong_owner":
+        return token_text(nonce=nonce, now_ms=now_ms, owner="node-a"), "owner_mismatch"
+    if mode == "wrong_unit":
+        return token_text(nonce=nonce, now_ms=now_ms, unit="other-unit"), "unit_mismatch"
+    if mode == "bad_nonce":
+        return token_text(nonce="short", now_ms=now_ms), "nonce"
+    if mode == "zero_generation":
+        return token_text(nonce=nonce, now_ms=now_ms, generation=0), "placement_generation"
+    if mode == "wrong_protocol":
+        return token_text(nonce=nonce, now_ms=now_ms, protocol=2), "protocol_version"
+    raise RuntimeError("unknown --inject-invalid-tokens mode: " + mode)
+
+
+def inject_invalid_tokens(root, b_dir, b_port, token_file, server_b, pre_snapshot, modes):
+    """N2/N4: write bad activation tokens before failover; each must be rejected, moved aside
+    and must not activate/load the world; the gate must keep waiting for the supervisor token."""
+    results = []
+    for index, mode in enumerate(modes):
+        now_ms = int(time.time() * 1000)
+        text, expected_reason = invalid_token_spec(mode, now_ms, index)
+        before_names = {path.name for path in root.glob("standby.activation.rejected-*")}
+        log_before = (root / "node-b.log").read_text(errors="replace").count("LOOM_STANDBY_ACTIVATION_REJECTED")
+        write_atomic(token_file, text)
+        deadline = time.monotonic() + 10.0
+        observed = None
+        rejected_new = []
+        while time.monotonic() < deadline:
+            log_text = (root / "node-b.log").read_text(errors="replace")
+            rejected_lines = [line for line in log_text.splitlines() if "LOOM_STANDBY_ACTIVATION_REJECTED" in line]
+            rejected_new = sorted({path.name for path in root.glob("standby.activation.rejected-*")} - before_names)
+            if len(rejected_lines) > log_before and rejected_new:
+                observed = rejected_lines[-1]
+                break
+            if server_b.process.poll() is not None:
+                raise RuntimeError("standby exited during invalid-token injection " + mode)
+            time.sleep(0.05)
+        if observed is None:
+            raise RuntimeError("timed out waiting for activation rejection of mode " + mode)
+        if "reason=" + expected_reason not in observed:
+            raise RuntimeError(f"invalid token mode {mode} rejected with unexpected reason: {observed}")
+        if token_file.exists():
+            raise RuntimeError("invalid activation token was not consumed/moved aside: " + mode)
+        evidence = pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_snapshot)
+        require_n1(evidence, "after invalid-token injection " + mode)
+        results.append({
+            "mode": mode,
+            "expected_reason": expected_reason,
+            "rejected_line": observed.strip(),
+            "rejected_files": rejected_new,
+            "gate_still_waiting": True,
+            "accepted_or_activated": any(marker in (root / "node-b.log").read_text(errors="replace")
+                                         for marker in ("LOOM_STANDBY_ACTIVATION_ACCEPTED", "LOOM_STANDBY_ACTIVATED")),
+        })
+        if results[-1]["accepted_or_activated"]:
+            raise RuntimeError("invalid token activated the standby: " + mode)
+        time.sleep(0.05)
+    return results
+
+
+def write_atomic(path, content):
+    temporary = path.resolve().parent / (path.name + ".tmp")
+    temporary.write_text(content, encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def run(args):
@@ -249,7 +340,7 @@ def run(args):
     children = []
     summary = {"result": "FAIL", "checks": [], "n1": {},
                "acceptance_evidence": False,
-               "note": "local N1/activation happy-path harness skeleton; not acceptance evidence; N2/N4/N5/N7 pending"}
+               "note": "local N1/N2/N4/N7 harness skeleton; N1 happy path + N2/N4 invalid-token rejection + N7 timeout negative covered; N5/N6/N8-N14, token signature, placement/epoch validation and authenticated agent stream pending; not acceptance evidence"}
     loom_path = Path(args.loom).resolve()
     paperclip_path = Path(args.paperclip).resolve()
     loom_revision = "unknown"
@@ -382,6 +473,14 @@ def run(args):
         pre_kill = pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_b_snapshot)
         summary["n1_before_kill"] = pre_kill
         require_n1(pre_kill, "before kill")
+        expected_rejections = 0
+        if args.inject_invalid_tokens:
+            injection_modes = [mode.strip() for mode in args.inject_invalid_tokens.split(",") if mode.strip()]
+            injections = inject_invalid_tokens(root, b_dir, b_port, token_file, server_b, pre_b_snapshot, injection_modes)
+            summary["inject_invalid_tokens"] = injections
+            expected_rejections = len(injections)
+            summary["checks"].append(f"N2/N4:invalid-token-rejection:{expected_rejections}")
+            print(f"injected {expected_rejections} invalid activation token(s); all rejected, gate still waiting", flush=True)
         os.kill(server_a.process.pid, signal.SIGKILL)
         # Reap the killed JVM before the supervisor polls: an unreaped zombie still answers
         # kill -0, which would make the supervisor believe node-a is healthy forever.
@@ -410,8 +509,11 @@ def run(args):
                 text_b_after) is not None,
             "no_fence_errors": not any(bad in text_b_after for bad in (
                 "cannot rewrite a loaded Region", "local CHUNK_DATA data is missing",
-                "LOOM_STANDBY_ACTIVATION_FAILED", "LOOM_STANDBY_ACTIVATION_REJECTED",
-                "LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED")),
+                "LOOM_STANDBY_ACTIVATION_FAILED", "LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED")),
+            "rejected_count_matches": text_b_after.count("LOOM_STANDBY_ACTIVATION_REJECTED") == expected_rejections,
+            "valid_token_consumed_once": len(list(root.glob("standby.activation.consumed-*"))) == 1 and not token_file.exists(),
+            "used_nonce_persisted": (root / "standby.activation.used").exists()
+            and bool((root / "standby.activation.used").read_text().strip()),
             "data_anchor_owner_node_b": re.search(
                 r"LOOM_WORLD_DATA_ANCHOR_FORCE_HANDOFF [^\n]*owner=node-b", text_b_after) is not None,
         }
@@ -426,6 +528,8 @@ def run(args):
             "node-b:region-100,100-restored-or-empty",
             "node-b:no-fence-or-startup-failure",
             "node-b:data-anchor-owner-node-b",
+            "node-b:valid-token-consumed-once-and-used-nonce-persisted",
+            "node-b:rejected-count-matches-injections",
         ])
         summary["activation_log_lines"] = [line for line in text_b_after.splitlines()
                                            if "LOOM_STANDBY_" in line or "PERSISTENT_TICKETS" in line
@@ -452,10 +556,100 @@ def run(args):
             shutil.rmtree(root, ignore_errors=True)
 
 
+def run_negative_timeout(args):
+    """N7 local negative injection: node-b alone, short standby wait timeout, no token, no sidecar.
+    Expects LOOM_STANDBY_TIMEOUT + LOOM_STANDBY_ACTIVATION_FAILED stage=activation_gate, a nonzero
+    exit, no READY/admission, no world writes beyond session.lock, and no level.dat/marker."""
+    timeout_millis = args.negative_timeout_millis
+    if timeout_millis < 1000 or timeout_millis > 60000:
+        raise RuntimeError("--negative-timeout-millis must be 1000..60000")
+    root = Path(args.root).resolve()
+    evidence = Path(args.evidence_dir).resolve() if args.evidence_dir else root / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    paperclip_path = Path(args.paperclip).resolve()
+    try:
+        java_version = subprocess.check_output([args.java, "-version"], stderr=subprocess.STDOUT, timeout=20).decode(errors="replace").splitlines()[0]
+    except Exception as failure:
+        raise RuntimeError("negative-timeout: cannot run --java " + args.java + ": " + str(failure))
+    summary = {"result": "FAIL", "mode": "negative-timeout", "acceptance_evidence": False,
+               "note": "N7 local negative injection (standby timeout before world/authority work); not acceptance evidence",
+               "versions": {"script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                            "paperclip": str(paperclip_path),
+                            "paperclip_sha256": hashlib.sha256(paperclip_path.read_bytes()).hexdigest(),
+                            "java": java_version, "python": sys.version.split()[0]}}
+    child = None
+    try:
+        server_dir = root / "node-b"
+        server_dir.mkdir(parents=True)
+        (server_dir / "eula.txt").write_text("eula=true\n")
+        port = free_port()
+        (server_dir / "server.properties").write_text(
+            f"server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nenable-query=false\n"
+            "enable-rcon=false\nlevel-name=world\nlevel-seed=848269240\nview-distance=2\n"
+            "simulation-distance=2\nmax-players=4\n")
+        activation = root / "standby.activation"
+        (server_dir / "shreddedpaper.yml").write_text(
+            server_config("node-b", "100,100", "127.0.0.1:1", standby=True, activation_file=activation,
+                          standby_wait_timeout_millis=timeout_millis, standby_wait_log_interval_millis=5000))
+        command = [args.java, "-Xms256m", "-Xmx2g", "-XX:ActiveProcessorCount=2",
+                   "-jar", str(paperclip_path), "--nogui"]
+        child = Child(command, root / "node-b.log", cwd=server_dir, console=False)
+        child.wait_line(re.compile(r"LOOM_STANDBY_TIMEOUT node=node-b"), max(30.0, timeout_millis / 1000.0 + 60.0))
+        child.wait_line(re.compile(r"LOOM_STANDBY_ACTIVATION_FAILED node=node-b stage=activation_gate"), 30)
+        returncode = child.process.wait(timeout=60)
+        text = (root / "node-b.log").read_text(errors="replace")
+        world_dir = server_dir / "world"
+        entries = sorted(path.name for path in world_dir.iterdir()) if world_dir.exists() else []
+        snapshot = world_snapshot(world_dir)
+        checks = {
+            "standby_timeout_logged": "LOOM_STANDBY_TIMEOUT node=node-b" in text,
+            "activation_failed_activation_gate_logged": "LOOM_STANDBY_ACTIVATION_FAILED node=node-b stage=activation_gate" in text,
+            # Paperclip/Paper exits 0 after "Failed to start the minecraft server" even though the
+            # standby gate failed closed; the failure signal is the log + missing READY/world state.
+            "failed_start_logged": "Failed to start the minecraft server" in text,
+            "no_world_startup": not any(marker in text for marker in (
+                "Preparing level", "Starting minecraft server", "LOOM_WORLD_DATA_", "LOOM_WORLDSTORE_",
+                "LOOM_STANDBY_ACTIVATION_ACCEPTED", "LOOM_STANDBY_ACTIVATED", "Done (")),
+            "world_only_session_lock": all(entry == "session.lock" for entry in entries) and not snapshot["files"],
+            "no_level_dat_or_marker": not (world_dir / "level.dat").exists() and not (
+                any(world_dir.rglob(".loom-world-data-*")) if world_dir.exists() else False),
+            "no_token_consumed_or_used": not activation.exists() and not list(root.glob("standby.activation.*")),
+        }
+        summary["checks"] = checks
+        summary["returncode"] = returncode
+        summary["returncode_note"] = "Paperclip exits 0 after startup failure; fail-closed evidence is LOGS + no READY + no world writes, not exit code"
+        summary["world_entries"] = entries
+        summary["log_lines"] = [line for line in text.splitlines() if "LOOM_STANDBY_" in line][:10]
+        failed = [name for name, ok in checks.items() if not ok]
+        if failed:
+            raise RuntimeError("negative-timeout assertions failed: " + ", ".join(failed))
+        summary["result"] = "PASS"
+        print("PASS (negative-timeout)", flush=True)
+    except BaseException as exception:
+        summary["error"] = str(exception)
+        print("FAIL: " + str(exception), file=sys.stderr, flush=True)
+        raise
+    finally:
+        if child is not None:
+            child.close()
+            if child.log.exists():
+                try:
+                    shutil.copyfile(child.log, evidence / child.log.name)
+                except OSError:
+                    pass
+        (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        if args.keep:
+            print(f"kept root {root}", flush=True)
+        else:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paperclip")
-    parser.add_argument("--loom", required=True, help="Loom source checkout with the activation-token failover (PR #60/#61 or later)")
+    parser.add_argument("--loom", default="", help="Loom source checkout with the activation-token failover (PR #60/#61 or later)")
+    parser.add_argument("--inject-invalid-tokens", default="", help="N2/N4: comma list of expired,not_yet_valid,wrong_node,wrong_owner,wrong_unit,bad_nonce,zero_generation,wrong_protocol")
+    parser.add_argument("--negative-timeout-millis", type=int, default=0, help="N7: run node-b alone with this standby wait timeout (1000..60000) and expect timeout/failed exit")
     java_home = os.environ.get("JAVA_HOME", "")
     parser.add_argument("--java", default=os.path.join(java_home, "bin", "java") if java_home else "java")
     parser.add_argument("--root", default="", help="working directory (default: temporary directory)")
@@ -466,7 +660,16 @@ def main():
         import tempfile
         args.root = tempfile.mkdtemp(prefix="loom-standby-e2e-")
     Path(args.root).mkdir(parents=True, exist_ok=True)
-    run(args)
+    if args.negative_timeout_millis:
+        if args.inject_invalid_tokens:
+            parser.error("--negative-timeout-millis cannot be combined with --inject-invalid-tokens")
+        if args.loom:
+            parser.error("--negative-timeout-millis does not use --loom")
+        run_negative_timeout(args)
+    else:
+        if not args.loom:
+            parser.error("--loom is required unless --negative-timeout-millis is used")
+        run(args)
 
 
 if __name__ == "__main__":
