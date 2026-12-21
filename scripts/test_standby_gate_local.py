@@ -141,7 +141,11 @@ def pre_activation_evidence(root, b_dir, b_port, token_file, server_b, pre_snaps
         "forbidden_markers": forbidden,
         "baseline_snapshot": pre_snapshot,
         "world_snapshot": snapshot,
-        "world_snapshot_unchanged": snapshot == pre_snapshot,
+        "baseline_exists": pre_snapshot["exists"],
+        "current_exists": snapshot["exists"],
+        # Only files (excluding session.lock) must be unchanged; validateAndCreateAccess may create
+        # the world directory/session.lock before the standby gate pauses, so exists may go false->true.
+        "world_snapshot_unchanged": snapshot["files"] == pre_snapshot["files"],
         "world_entries": entries,
         "world_has_files": bool(snapshot["files"]),
         "marker_present": any(world_dir.rglob(".loom-world-data-*")) if world_dir.exists() else False,
@@ -278,6 +282,9 @@ def run(args):
 
     try:
         binaries = build_binaries(Path(args.loom).resolve(), root)
+        summary["versions"]["loom_binary_sha256"] = {
+            Path(path).name: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in binaries.values()
+        }
         metadata = root / "metadata.json"
         write_metadata(binaries, metadata)
         keys = {name: root / f"{name}.key" for name in ("coordinator", "node-a", "node-b")}
@@ -395,7 +402,8 @@ def run(args):
                 text_b_after) is not None,
             "no_fence_errors": not any(bad in text_b_after for bad in (
                 "cannot rewrite a loaded Region", "local CHUNK_DATA data is missing",
-                "LOOM_STANDBY_ACTIVATION_FAILED", "LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED")),
+                "LOOM_STANDBY_ACTIVATION_FAILED", "LOOM_STANDBY_ACTIVATION_REJECTED",
+                "LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED")),
             "data_anchor_owner_node_b": re.search(
                 r"LOOM_WORLD_DATA_ANCHOR_FORCE_HANDOFF [^\n]*owner=node-b", text_b_after) is not None,
         }
@@ -440,7 +448,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paperclip")
     parser.add_argument("--loom", required=True, help="Loom source checkout with the activation-token failover (PR #60/#61 or later)")
-    parser.add_argument("--java", default=os.environ.get("JAVA_HOME", "") + "/bin/java")
+    java_home = os.environ.get("JAVA_HOME", "")
+    parser.add_argument("--java", default=os.path.join(java_home, "bin", "java") if java_home else "java")
     parser.add_argument("--root", default="", help="working directory (default: temporary directory)")
     parser.add_argument("--evidence-dir", default="")
     parser.add_argument("--keep", action="store_true")
