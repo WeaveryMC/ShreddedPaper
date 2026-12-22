@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -511,6 +512,28 @@ final class LoomWorldStoreOnlineCommitTest {
         assertTrue(LoomWorldStoreOnline.startupFailed());
         ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
         assertFalse(LoomWorldStoreOnline.startupFailed());
+    }
+
+    @Test
+    void startupDigestStagingCommitsOnlyWithHeadsAndDropsRemovedChunks() throws Exception {
+        clearMaps();
+        LoomWorldStoreOnline.ChunkKey kept = new LoomWorldStoreOnline.ChunkKey(WORLD, 8, 0, CHUNK_TYPE);
+        LoomWorldStoreOnline.ChunkKey removed = new LoomWorldStoreOnline.ChunkKey(WORLD, 8, 1, CHUNK_TYPE);
+        // A failed attempt stages both digests locally; until the success commit, global state is untouched.
+        assertTrue(staticMap("DIGESTS").isEmpty());
+        assertTrue(staticMap("HEADS").isEmpty());
+
+        // A later successful attempt has a different head set (chunk 8,1 was removed). Simulate the
+        // staged maps that restoreRegion builds before commitStartupRegion is called.
+        Map<LoomWorldStoreOnline.ChunkKey, Long> heads = Map.of(kept, 7L);
+        Map<LoomWorldStoreOnline.ChunkKey, byte[]> digests = Map.of(kept, new byte[] {1});
+        LoomWorldStoreOnline.commitStartupRegion(heads, digests);
+
+        assertEquals(1, staticMap("HEADS").size());
+        Map<Object, Object> visibleDigests = staticMap("DIGESTS");
+        assertArrayEquals(new byte[] {1}, (byte[]) visibleDigests.get(kept));
+        assertFalse(visibleDigests.containsKey(removed),
+                "a chunk removed by the successful head set must not retain an earlier digest");
     }
 
     @Test

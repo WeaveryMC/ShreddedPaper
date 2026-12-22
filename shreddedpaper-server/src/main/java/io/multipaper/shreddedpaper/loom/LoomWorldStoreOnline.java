@@ -89,17 +89,17 @@ public final class LoomWorldStoreOnline {
     static void startAfterLevels(MinecraftServer server, ShreddedPaperConfiguration.Loom config) {
         closeClient();
         STARTUP_FAILED.set(false);
-        Set<RegionPos> centers = validateConfig(config);
-        configuredCenters = centers;
-        HEADS.clear();
-        DIGESTS.clear();
-        UNCONFIRMED.clear();
-        ENABLED.set(false);
-        long deadline = System.nanoTime()
-                + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
-        final long restoreStarted = System.nanoTime();
         RegionId current = null;
         try {
+            Set<RegionPos> centers = validateConfig(config);
+            configuredCenters = centers;
+            HEADS.clear();
+            DIGESTS.clear();
+            UNCONFIRMED.clear();
+            ENABLED.set(false);
+            long deadline = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
+            final long restoreStarted = System.nanoTime();
             // A center tick can mutate any chunk in its 3x3 footprint. Restore and track every
             // footprint Region so the journal covers boundary writes as well as the center itself.
             Set<RegionPos> targetsCenters = footprintCenters(centers);
@@ -392,6 +392,7 @@ public final class LoomWorldStoreOnline {
         RegionPos region = new RegionPos(id.x(), id.z());
         boolean loaded = hasLoadedChunks(level, region);
         boolean writeStarted = false;
+        final Map<ChunkKey, byte[]> pendingDigests = new ConcurrentHashMap<>();
         Duration rpcTimeout = Duration.ofMillis(config.rpcTimeoutMillis);
         try (RegionControlClient control = new RegionControlClient(config.sidecarAddress, config.nodeId,
                 Duration.ofMillis(config.leaseDurationMillis), rpcTimeout);
@@ -457,7 +458,7 @@ public final class LoomWorldStoreOnline {
                                         + chunkX + "," + chunkZ + " type=" + chunkType);
                             }
                             byte[] storedPayload = stored.payload();
-                            DIGESTS.put(key, digest(storedPayload));
+                            pendingDigests.put(key, digest(storedPayload));
                             CompoundTag payload = fileType == MoonriseRegionFileIO.RegionFileType.CHUNK_DATA
                                     ? LoomWorldStoreCodec.decodePayload(storedPayload, chunkX, chunkZ)
                                     : LoomWorldStoreCodec.decodeComponentPayload(storedPayload);
@@ -520,9 +521,7 @@ public final class LoomWorldStoreOnline {
                     }
                 }
             }
-            for (var entry : storedHeads.entrySet()) {
-                HEADS.put(entry.getKey(), entry.getValue());
-            }
+            commitStartupRegion(storedHeads, pendingDigests);
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORED world={} region={},{} heads={} rewritten={}"
                             + " acquire_ms={} read_ms={} chunks_ms={} rewrite_ms={} duration_ms={}",
                     world, id.x(), id.z(), storedHeads.size(), pending.size(), acquireMs, readMs, chunksMs,
@@ -533,6 +532,12 @@ public final class LoomWorldStoreOnline {
             }
             throw failure;
         }
+    }
+
+    /** Commits a fully successful startup Region read: heads and digests become visible together. */
+    static void commitStartupRegion(Map<ChunkKey, Long> heads, Map<ChunkKey, byte[]> digests) {
+        HEADS.putAll(heads);
+        DIGESTS.putAll(digests);
     }
 
     private static long millisSince(long startNanos) {
@@ -949,7 +954,7 @@ public final class LoomWorldStoreOnline {
         }
     }
 
-    private record ChunkKey(String world, int x, int z, WorldStoreClient.ChunkType type) {
+    record ChunkKey(String world, int x, int z, WorldStoreClient.ChunkType type) {
     }
 
     private record PendingRestore(int x, int z, MoonriseRegionFileIO.RegionFileType type, CompoundTag data) {
