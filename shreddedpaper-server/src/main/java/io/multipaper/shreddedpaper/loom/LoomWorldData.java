@@ -592,6 +592,12 @@ public final class LoomWorldData {
      */
     public static boolean awaitSavedDataPublishes(SavedDataContext context,
                                                   List<CompletableFuture<Boolean>> futures) {
+        return awaitSavedDataPublishes(context, futures, MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS);
+    }
+
+    public static boolean awaitSavedDataPublishes(SavedDataContext context,
+                                                  List<CompletableFuture<Boolean>> futures,
+                                                  long maxWaitMillis) {
         if (futures == null || futures.isEmpty()) {
             return true;
         }
@@ -601,7 +607,8 @@ public final class LoomWorldData {
         // normal pending/marker path on the next save cycle (late completion is never cancelled).
         final long configuredBudget = context == null ? MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS
                 : Math.max(1000L, context.settings.timeout().toMillis() * 8L * Math.max(1, futures.size()));
-        final long budgetMillis = Math.min(MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS, configuredBudget);
+        final long budgetMillis = Math.min(MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS,
+                Math.min(configuredBudget, Math.max(0L, maxWaitMillis)));
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
         boolean allOk = true;
         int timedOut = 0;

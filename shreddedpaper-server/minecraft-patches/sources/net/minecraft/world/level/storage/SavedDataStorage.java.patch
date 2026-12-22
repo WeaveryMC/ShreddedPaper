@@ -15,7 +15,7 @@
  import net.minecraft.SharedConstants;
  import net.minecraft.core.HolderLookup;
  import net.minecraft.nbt.CompoundTag;
-@@ -40,12 +_,27 @@
+@@ -40,12 +_,28 @@
  
  public class SavedDataStorage implements AutoCloseable {
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -31,6 +31,7 @@
 +    private io.multipaper.shreddedpaper.loom.LoomWorldData.SavedDataContext loomWorldDataContext;
 +    private final Map<Path, LoomPendingPublish> loomPendingPublishes = new java.util.LinkedHashMap<>();
 +    private final List<LoomPendingPublish> loomFlushPublishes = new java.util.ArrayList<>();
++    private volatile long loomJoinDeadlineNanos;
 +    private final Map<Path, SavedData> loomFailedPublishes = new java.util.LinkedHashMap<>();
 +    // Test-only hook to observe/block local writes across adjacent save cycles. Null in production.
 +    public static volatile java.util.function.Consumer<Path> loomTestWriteHook;
@@ -96,7 +97,7 @@
      }
  
      private <T extends SavedData> @Nullable T readSavedData(final SavedDataType<T> type) {
-@@ -143,47 +_,69 @@
+@@ -143,47 +_,74 @@
          return gzip;
      }
  
@@ -172,12 +173,17 @@
 +                    }
 +                }
 +                return CompletableFuture.allOf(tasks.toArray(CompletableFuture[]::new))
-+                        .thenApply(v -> {
-+                            boolean ok = true;
-+                            for (CompletableFuture<Boolean> task : tasks) {
-+                                ok &= task.join();
++                        .handle((allDone, localError) -> {
++                            boolean ok = localError == null;
++                            if (ok) {
++                                for (CompletableFuture<Boolean> task : tasks) {
++                                    ok &= Boolean.TRUE.equals(task.join());
++                                }
 +                            }
-+                            return ok && this.awaitLoomFlushPublishes();
++                            // Always drain/clear flush futures even when a local write/IO task threw;
++                            // otherwise a later cycle would inherit stale targets/futures.
++                            final boolean flushOk = this.awaitLoomFlushPublishes();
++                            return ok && flushOk;
 +                        });
              });
 -        } else {
@@ -198,7 +204,7 @@
  
      private Map<SavedDataType<?>, CompoundTag> collectDirtyTagsToSave() {
          Map<SavedDataType<?>, CompoundTag> tagsToSave = new Object2ObjectArrayMap<>();
-@@ -203,19 +_,247 @@
+@@ -203,19 +_,294 @@
          return tag;
      }
  
@@ -321,17 +327,32 @@
 +        for (LoomPendingPublish entry : pending) {
 +            futures.add(entry.future());
 +        }
++        final long remainingMillis = Math.max(0L,
++                java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(this.loomJoinDeadlineNanos - System.nanoTime()));
 +        final boolean allOk = io.multipaper.shreddedpaper.loom.LoomWorldData.awaitSavedDataPublishes(
-+                this.loomWorldDataContext, futures);
-+        if (!allOk) {
-+            for (LoomPendingPublish entry : pending) {
++                this.loomWorldDataContext, futures, remainingMillis);
++        int failed = 0;
++        for (LoomPendingPublish entry : pending) {
++            boolean entryOk = false;
++            try {
++                entryOk = entry.future().isDone() && !entry.future().isCompletedExceptionally()
++                        && Boolean.TRUE.equals(entry.future().getNow(false));
++            } catch (RuntimeException failure) {
++                entryOk = false;
++            }
++            if (!entryOk) {
++                failed++;
 +                if (entry.data() != null) {
 +                    entry.data().setDirty(true);
 +                }
++                LOGGER.error("LOOM_WORLD_DATA_SAVED_FLUSH_TARGET_FAILED path={} redirty=true", entry.path());
 +            }
-+            LOGGER.error("LOOM_WORLD_DATA_SAVED_FLUSH_AWAIT_FAILED targets={} redirty=true", pending.size());
 +        }
-+        return allOk;
++        if (!allOk || failed > 0) {
++            LOGGER.error("LOOM_WORLD_DATA_SAVED_FLUSH_AWAIT_FAILED targets={} failed={} redirtyOnlyFailed=true",
++                    pending.size(), failed);
++        }
++        return allOk && failed == 0;
 +    }
 +
 +    private void loomApplyFailedPublishes() {
@@ -367,10 +388,19 @@
 +                pending = new ArrayList<>(this.loomPendingPublishes.values());
 +                this.loomPendingPublishes.clear();
 +            }
++            final long remainingMillis = Math.max(0L,
++                    java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(this.loomJoinDeadlineNanos - System.nanoTime()));
++            final List<CompletableFuture<Boolean>> futures = new ArrayList<>(pending.size());
 +            for (LoomPendingPublish entry : pending) {
-+                boolean ok;
++                futures.add(entry.future());
++            }
++            io.multipaper.shreddedpaper.loom.LoomWorldData.awaitSavedDataPublishes(
++                    this.loomWorldDataContext, futures, remainingMillis);
++            for (LoomPendingPublish entry : pending) {
++                boolean ok = false;
 +                try {
-+                    ok = Boolean.TRUE.equals(entry.future().join());
++                    ok = entry.future().isDone() && !entry.future().isCompletedExceptionally()
++                            && Boolean.TRUE.equals(entry.future().getNow(false));
 +                } catch (RuntimeException failure) {
 +                    ok = false;
 +                }
@@ -381,6 +411,21 @@
 +                    allOk = false;
 +                    LOGGER.error("LOOM_WORLD_DATA_SAVED_ASYNC_FAILED path={} redirty=true", entry.path());
 +                }
++            }
++            if (System.nanoTime() >= this.loomJoinDeadlineNanos) {
++                final List<LoomPendingPublish> late;
++                synchronized (this.loomPendingPublishes) {
++                    late = new ArrayList<>(this.loomPendingPublishes.values());
++                    this.loomPendingPublishes.clear();
++                }
++                for (LoomPendingPublish entry : late) {
++                    if (entry.data() != null) {
++                        entry.data().setDirty(true);
++                    }
++                    allOk = false;
++                    LOGGER.error("LOOM_WORLD_DATA_SAVED_ASYNC_LATE path={} redirty=true", entry.path());
++                }
++                break;
 +            }
 +        }
 +        return allOk;
@@ -433,6 +478,8 @@
 +        // ShreddedPaper start - flush barrier waits for previously scheduled write cycles and their
 +        // asynchronous publications, then publishes remaining dirty data with flush=true
 +        boolean pendingOk = true;
++        this.loomJoinDeadlineNanos = System.nanoTime()
++                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(5000L);
 +        for (;;) {
 +            final CompletableFuture<Boolean> chain = this.pendingWriteFuture;
 +            try {
@@ -442,6 +489,12 @@
 +            }
 +            pendingOk &= this.awaitLoomPendingPublishes();
 +            if (chain == this.pendingWriteFuture && !this.loomHasPendingPublishes()) {
++                break;
++            }
++            if (System.nanoTime() >= this.loomJoinDeadlineNanos) {
++                pendingOk = false;
++                LOGGER.error("LOOM_WORLD_DATA_SAVE_JOIN_DEADLINE exceeded=true pending={}",
++                        this.loomHasPendingPublishes());
 +                break;
 +            }
 +        }
