@@ -74,6 +74,8 @@ public final class LoomWorldData {
     static final String MARKER_NAME = ".loom-world-data-level.properties";
     static final int FORMAT = 1;
     static final int MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+    /** Hard cap for one server-thread SavedData flush batch await; late futures stay in the publisher. */
+    private static final long MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS = 5000L;
     static final String SAVED_DATA_PREFIX = "data/";
     static final String DIMENSION_SAVED_DATA_PREFIX = "dimensions/";
 
@@ -579,6 +581,78 @@ public final class LoomWorldData {
                     failure.getCause() == null ? failure.toString() : failure.getCause().toString());
             return false;
         }
+    }
+
+    /**
+     * Awaits a batch of SavedData publish futures that were all enqueued by the caller before this
+     * call. The budget is one shared deadline, not a per-target wait, and failures are reported
+     * as a single result so SavedDataStorage can re-mark the affected data dirty. Futures are
+     * never cancelled: a timed-out capture may still complete remotely and must be resolved by the
+     * normal pending/marker path on the next attempt.
+     */
+    public static boolean awaitSavedDataPublishes(SavedDataContext context,
+                                                  List<CompletableFuture<Boolean>> futures) {
+        return awaitSavedDataPublishes(context, futures, MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS);
+    }
+
+    public static boolean awaitSavedDataPublishes(SavedDataContext context,
+                                                  List<CompletableFuture<Boolean>> futures,
+                                                  long maxWaitMillis) {
+        if (futures == null || futures.isEmpty()) {
+            return true;
+        }
+        // A single SavedData flush cycle must not pin the save thread for minutes. The per-capture
+        // wait budget remains an upper bound for publisher work, but the server-side batch await is
+        // intentionally capped; unfinished futures stay in the publisher and are resolved by the
+        // normal pending/marker path on the next save cycle (late completion is never cancelled).
+        final long configuredBudget = context == null ? MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS
+                : Math.max(1000L, context.settings.timeout().toMillis() * 8L * Math.max(1, futures.size()));
+        final long budgetMillis = Math.min(MAX_SAVED_DATA_FLUSH_AWAIT_MILLIS,
+                Math.min(configuredBudget, Math.max(0L, maxWaitMillis)));
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+        boolean allOk = true;
+        int timedOut = 0;
+        int failed = 0;
+        for (CompletableFuture<Boolean> future : futures) {
+            final long remaining = deadline - System.nanoTime();
+            if (remaining <= 0L) {
+                timedOut++;
+                allOk = false;
+                continue;
+            }
+            try {
+                if (!Boolean.TRUE.equals(future.get(remaining, TimeUnit.NANOSECONDS))) {
+                    failed++;
+                    allOk = false;
+                }
+            } catch (TimeoutException failure) {
+                timedOut++;
+                allOk = false;
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                allOk = false;
+                timedOut++;
+                break;
+            } catch (ExecutionException failure) {
+                failed++;
+                allOk = false;
+                LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FLUSH_AWAIT_FAILED world={} error={}",
+                        context == null ? "-" : context.worldKey,
+                        failure.getCause() == null ? failure.toString() : failure.getCause().toString());
+            }
+        }
+        if (allOk) {
+            LOGGER.info("LOOM_WORLD_DATA_PUBLISH_FLUSH_AWAIT world={} targets={} ok=true budget_ms={}",
+                    context == null ? "-" : context.worldKey, futures.size(), budgetMillis);
+        } else {
+            LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FLUSH_AWAIT world={} targets={} ok=false failed={} timedOut={} budget_ms={}",
+                    context == null ? "-" : context.worldKey, futures.size(), failed, timedOut, budgetMillis);
+        }
+        if (timedOut > 0) {
+            LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_FLUSH_LATE_COMPLETION world={} timedOut={} total={} ; futures are not cancelled and will be resolved by the next save cycle",
+                    context == null ? "-" : context.worldKey, timedOut, futures.size());
+        }
+        return allOk;
     }
 
     private static Settings settingsForSave(ShreddedPaperConfiguration.Loom config) {
