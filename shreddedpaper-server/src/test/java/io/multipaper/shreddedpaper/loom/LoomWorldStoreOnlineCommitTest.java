@@ -59,6 +59,7 @@ final class LoomWorldStoreOnlineCommitTest {
     @BeforeEach
     void enableOnlineWorldStore() throws Exception {
         staticSet("sharedClient", null);
+        staticSet("STARTUP_FAILED", new AtomicBoolean());
         ((AtomicBoolean) staticField("ENABLED")).set(true);
         ((AtomicBoolean) staticField("RESTORING")).set(false);
         resetBatchConfig();
@@ -456,6 +457,60 @@ final class LoomWorldStoreOnlineCommitTest {
         verify(client, times(3)).commitBatch(any(RegionId.class), eq(3L), anyList());
         assertEquals(9L, (Long) staticMap("HEADS").values().iterator().next());
         assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void startupRestoreRetriesKeepaliveUnavailableThenSucceeds() {
+        AtomicInteger attempts = new AtomicInteger();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.retryStartupRestore(WORLD, 8, -8, deadline, () -> {
+            if (attempts.incrementAndGet() < 3) {
+                throw new LoomWorldStoreOnline.RetryableStartupFailure(new StatusRuntimeException(
+                        Status.UNAVAILABLE.withDescription("keepalive ping failed to receive ACK within timeout")));
+            }
+        }));
+        assertEquals(3, attempts.get(), "a bounded retry must reuse the attempt path until it succeeds");
+        assertTrue(LoomWorldStoreOnline.isRetryableStartupFailure(
+                new StatusRuntimeException(Status.UNAVAILABLE.withDescription("keepalive ping failed"))));
+        assertTrue(LoomWorldStoreOnline.isRetryableStartupFailure(
+                new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("deadline"))));
+        assertFalse(LoomWorldStoreOnline.isRetryableStartupFailure(
+                new IllegalStateException("not retryable",
+                        new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("fenced")))));
+    }
+
+    @Test
+    void startupRestoreRetriesAreBoundedAndNonRetryableFailuresDoNotRetry() {
+        AtomicInteger attempts = new AtomicInteger();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        IllegalStateException exhausted = assertThrows(IllegalStateException.class,
+                () -> LoomWorldStoreOnline.retryStartupRestore(WORLD, 8, -8, deadline, () -> {
+                    attempts.incrementAndGet();
+                    throw new LoomWorldStoreOnline.RetryableStartupFailure(new StatusRuntimeException(
+                            Status.UNAVAILABLE.withDescription("keepalive ping failed to receive ACK within timeout")));
+                }));
+        assertEquals(LoomWorldStoreOnline.STARTUP_RESTORE_MAX_ATTEMPTS, attempts.get());
+        assertTrue(exhausted.getMessage().contains("failed after"));
+
+        AtomicInteger nonRetryableAttempts = new AtomicInteger();
+        assertThrows(IllegalStateException.class,
+                () -> LoomWorldStoreOnline.retryStartupRestore(WORLD, 8, -8, deadline, () -> {
+                    nonRetryableAttempts.incrementAndGet();
+                    throw new IllegalStateException("not retryable",
+                            new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("fenced")));
+                }));
+        assertEquals(1, nonRetryableAttempts.get(), "fencing/configuration failures must not be retried");
+    }
+
+    @Test
+    void failedStartupMarksAbnormalAndHaltsWithoutThrowing() throws Exception {
+        MinecraftServer server = mock(MinecraftServer.class);
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.markStartupFailed(server));
+        assertTrue(server.abnormalExit);
+        verify(server).halt(false);
+        assertTrue(LoomWorldStoreOnline.startupFailed());
+        staticSet("STARTUP_FAILED", new AtomicBoolean());
+        assertFalse(LoomWorldStoreOnline.startupFailed());
     }
 
     @Test

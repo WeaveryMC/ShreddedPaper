@@ -38,6 +38,10 @@ public final class LoomGameplayAdmission {
 
     /** Called after initial levels load and before POSTWORLD, the first save, or player connections. */
     public static void startAfterLevels(MinecraftServer server, ShreddedPaperConfiguration.Loom config) {
+        if (LoomWorldStoreOnline.startupFailed()) {
+            LOGGER.error("LOOM_GAMEPLAY_STARTUP_SKIPPED reason=worldstore_startup_failed");
+            return;
+        }
         if (!config.enabled) {
             LoomPlayerSession.start(config);
             LoomPlayerDataReplication.start(config);
