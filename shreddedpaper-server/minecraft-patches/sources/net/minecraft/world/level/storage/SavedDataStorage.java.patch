@@ -204,7 +204,7 @@
  
      private Map<SavedDataType<?>, CompoundTag> collectDirtyTagsToSave() {
          Map<SavedDataType<?>, CompoundTag> tagsToSave = new Object2ObjectArrayMap<>();
-@@ -203,19 +_,294 @@
+@@ -203,19 +_,293 @@
          return tag;
      }
  
@@ -212,11 +212,6 @@
 +    private boolean tryWrite(final SavedDataType<?> type, final CompoundTag tag, final SavedData data, final boolean flush) {
          Path path = this.getDataFile(type.id());
  
-+        final java.util.function.Consumer<Path> writeHook = loomTestWriteHook; // ShreddedPaper - test-only ordering hook
-+        if (writeHook != null) {
-+            writeHook.accept(path);
-+        }
-+
 +        // ShreddedPaper start - preserve legacy behavior when the SavedData WorldData integration is disabled
 +        if (this.loomWorldDataContext == null) {
 +            try {
@@ -231,6 +226,10 @@
 +
          try {
 +            // ShreddedPaper start - atomic local write, then publish only exact successfully written bytes
++            final java.util.function.Consumer<Path> writeHook = loomTestWriteHook; // ShreddedPaper - test-only ordering hook
++            if (writeHook != null) {
++                writeHook.accept(path);
++            }
              FileUtil.createDirectoriesSafe(path.getParent());
 -            NbtIo.writeCompressed(tag, path);
 -        } catch (IOException e) {
