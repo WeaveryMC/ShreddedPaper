@@ -59,7 +59,7 @@ final class LoomWorldStoreOnlineCommitTest {
     @BeforeEach
     void enableOnlineWorldStore() throws Exception {
         staticSet("sharedClient", null);
-        staticSet("STARTUP_FAILED", new AtomicBoolean());
+        ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
         ((AtomicBoolean) staticField("ENABLED")).set(true);
         ((AtomicBoolean) staticField("RESTORING")).set(false);
         resetBatchConfig();
@@ -509,7 +509,7 @@ final class LoomWorldStoreOnlineCommitTest {
         assertTrue(server.abnormalExit);
         verify(server).halt(false);
         assertTrue(LoomWorldStoreOnline.startupFailed());
-        staticSet("STARTUP_FAILED", new AtomicBoolean());
+        ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
         assertFalse(LoomWorldStoreOnline.startupFailed());
     }
 
