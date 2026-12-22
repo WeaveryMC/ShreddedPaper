@@ -176,6 +176,16 @@ final class LoomWorldDataSavedDataTest {
             }),
             DataFixTypes.SAVED_DATA_WEATHER);
 
+    private static final SavedDataType<TestSavedData> TEST_GAME_RULES_TYPE = new SavedDataType<>(
+            Identifier.withDefaultNamespace("game_rules"),
+            () -> new TestSavedData(""),
+            CompoundTag.CODEC.xmap(tag -> new TestSavedData(tag.getStringOr("value", "")), data -> {
+                CompoundTag tag = new CompoundTag();
+                tag.putString("value", data.value);
+                return tag;
+            }),
+            DataFixTypes.SAVED_DATA_WEATHER);
+
     private static final SavedDataType<TestSavedData> TEST_LOCAL_STATE_TYPE = new SavedDataType<>(
             Identifier.withDefaultNamespace("custom_local_state"),
             () -> new TestSavedData(""),
@@ -1181,6 +1191,88 @@ final class LoomWorldDataSavedDataTest {
     }
 
     @Test
+    void productionSaveAndJoinEnqueuesEveryTargetBeforeWaitingForPublish() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        try {
+            TestSavedData weather = new TestSavedData("weather-parallel");
+            TestSavedData rules = new TestSavedData("rules-parallel");
+            storage.set(TEST_WEATHER_TYPE, weather);
+            storage.set(TEST_GAME_RULES_TYPE, rules);
+            CountDownLatch rulesEntered = new CountDownLatch(1);
+            CountDownLatch rulesRelease = new CountDownLatch(1);
+            authority.blockNextCommit(rulesName, rulesEntered, rulesRelease);
+            ExecutorService caller = Executors.newSingleThreadExecutor();
+            try {
+                Future<Boolean> result = caller.submit(storage::saveAndJoin);
+                assertTrue(rulesEntered.await(10L, TimeUnit.SECONDS));
+                awaitCommitAttempt(authority, weatherName, 10_000L);
+                assertFalse(result.isDone(), "saveAndJoin must keep waiting for the blocked rules target");
+                assertEquals(1L, authority.record(NETHER, weatherName).receipt().getSequence(),
+                        "weather must publish while the blocked rules target is still in flight");
+                rulesRelease.countDown();
+                assertTrue(result.get(15L, TimeUnit.SECONDS));
+            } finally {
+                rulesRelease.countDown();
+                caller.shutdownNow();
+            }
+            assertNotNull(authority.record(NETHER, rulesName));
+            assertEquals(1L, authority.record(NETHER, rulesName).receipt().getSequence());
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L));
+        } finally {
+            storage.close();
+        }
+    }
+
+    @Test
+    void productionSaveAndJoinFailureIsIsolatedAndRemainsDirtyForRetry() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        Path dataFolder = worldRoot.resolve("dimensions/minecraft/the_nether/data");
+        SavedDataStorage storage = storage(dataFolder, context);
+        try {
+            TestSavedData weather = new TestSavedData("weather-fail");
+            TestSavedData rules = new TestSavedData("rules-ok");
+            storage.set(TEST_WEATHER_TYPE, weather);
+            storage.set(TEST_GAME_RULES_TYPE, rules);
+            authority.failCommit(Status.Code.ABORTED, false, weatherName);
+            assertFalse(storage.saveAndJoin(), "one failed target must fail the flush cycle");
+            assertTrue(weather.isDirty(), "failed target must be re-marked dirty");
+            assertNotNull(authority.record(NETHER, rulesName), "healthy target must still publish");
+            authority.clearCommitFailure();
+            assertTrue(storage.saveAndJoin(), "next flush must retry the failed target");
+            assertNotNull(authority.record(NETHER, weatherName));
+        } finally {
+            authority.clearCommitFailure();
+            storage.close();
+        }
+    }
+
+    @Test
+    void savedDataFlushAwaitHasShortHardCapAndLateFutureIsNotCancelled() {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        CompletableFuture<Boolean> pending = new CompletableFuture<>();
+        long started = System.nanoTime();
+        assertFalse(LoomWorldData.awaitSavedDataPublishes(context, List.of(pending)),
+                "a never-completing publication must time out instead of blocking the save thread for minutes");
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue(elapsedMillis >= 3_000L && elapsedMillis < 9_000L, "unexpected flush await timeout: " + elapsedMillis + "ms");
+        assertFalse(pending.isCancelled(), "late futures must not be cancelled");
+        pending.complete(true);
+        assertTrue(pending.isDone());
+    }
+
+    @Test
     void productionAsyncPublishFailureRedirtiesAndNextFlushRetries() throws Exception {
         ShreddedPaperConfiguration.Loom config = config(true);
         LoomWorldData.Settings settings = settings(config);
@@ -1503,6 +1595,18 @@ final class LoomWorldDataSavedDataTest {
             least = least << 8 | bytes[index + 8] & 0xffL;
         }
         return new UUID(most, least);
+    }
+
+    private static void awaitCommitAttempt(MultiWorldAuthority authority, String name, long timeoutMillis)
+            throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (authority.commitAttempts.stream().anyMatch(request -> name.equals(request.getName()))) {
+                return;
+            }
+            Thread.sleep(10L);
+        }
+        throw new AssertionError("commit attempt not observed for " + name);
     }
 
     private static final class MultiWorldAuthority implements AutoCloseable {

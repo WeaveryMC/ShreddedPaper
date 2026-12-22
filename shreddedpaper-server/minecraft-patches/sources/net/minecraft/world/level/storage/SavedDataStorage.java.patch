@@ -15,7 +15,7 @@
  import net.minecraft.SharedConstants;
  import net.minecraft.core.HolderLookup;
  import net.minecraft.nbt.CompoundTag;
-@@ -40,12 +_,26 @@
+@@ -40,12 +_,27 @@
  
  public class SavedDataStorage implements AutoCloseable {
      private static final Logger LOGGER = LogUtils.getLogger();
@@ -30,6 +30,7 @@
 +    // ShreddedPaper start - Loom WorldData SavedData publication context
 +    private io.multipaper.shreddedpaper.loom.LoomWorldData.SavedDataContext loomWorldDataContext;
 +    private final Map<Path, LoomPendingPublish> loomPendingPublishes = new java.util.LinkedHashMap<>();
++    private final List<LoomPendingPublish> loomFlushPublishes = new java.util.ArrayList<>();
 +    private final Map<Path, SavedData> loomFailedPublishes = new java.util.LinkedHashMap<>();
 +    // Test-only hook to observe/block local writes across adjacent save cycles. Null in production.
 +    public static volatile java.util.function.Consumer<Path> loomTestWriteHook;
@@ -176,7 +177,7 @@
 +                            for (CompletableFuture<Boolean> task : tasks) {
 +                                ok &= task.join();
 +                            }
-+                            return ok;
++                            return ok && this.awaitLoomFlushPublishes();
 +                        });
              });
 -        } else {
@@ -197,7 +198,7 @@
  
      private Map<SavedDataType<?>, CompoundTag> collectDirtyTagsToSave() {
          Map<SavedDataType<?>, CompoundTag> tagsToSave = new Object2ObjectArrayMap<>();
-@@ -203,19 +_,218 @@
+@@ -203,19 +_,247 @@
          return tag;
      }
  
@@ -236,15 +237,12 @@
 +            final byte[] bytes = encodeCompressed(tag);
 +            writeAtomically(path, bytes);
 +            if (flush) {
-+                final boolean published = io.multipaper.shreddedpaper.loom.LoomWorldData.afterSavedDataWrite(
-+                        this.loomWorldDataContext, path, type.id().toString(), bytes, true);
-+                if (!published) {
-+                    if (data != null) {
-+                        data.setDirty(true);
-+                    }
-+                    LOGGER.error("LOOM_WORLD_DATA_SAVED_PUBLISH_FAILED type={} path={}", type, path);
-+                    return false;
-+                }
++                // ShreddedPaper - enqueue every target first; saveAndJoin waits for the whole batch once
++                // instead of blocking each IO worker on its own remote publication.
++                final CompletableFuture<Boolean> flushFuture =
++                        io.multipaper.shreddedpaper.loom.LoomWorldData.submitSavedDataWrite(
++                                this.loomWorldDataContext, path, type.id().toString(), bytes, true);
++                this.loomTrackFlushPublish(path, data, flushFuture);
 +                return true;
 +            }
 +            final CompletableFuture<Boolean> future = io.multipaper.shreddedpaper.loom.LoomWorldData.submitSavedDataWrite(
@@ -302,6 +300,38 @@
 +                        error == null ? "publish_failed" : error.toString());
 +            }
 +        });
++    }
++
++    private void loomTrackFlushPublish(final Path path, final SavedData data, final CompletableFuture<Boolean> future) {
++        synchronized (this.loomFlushPublishes) {
++            this.loomFlushPublishes.add(new LoomPendingPublish(path, data, future));
++        }
++    }
++
++    private boolean awaitLoomFlushPublishes() {
++        final List<LoomPendingPublish> pending;
++        synchronized (this.loomFlushPublishes) {
++            if (this.loomFlushPublishes.isEmpty()) {
++                return true;
++            }
++            pending = new ArrayList<>(this.loomFlushPublishes);
++            this.loomFlushPublishes.clear();
++        }
++        final List<CompletableFuture<Boolean>> futures = new ArrayList<>(pending.size());
++        for (LoomPendingPublish entry : pending) {
++            futures.add(entry.future());
++        }
++        final boolean allOk = io.multipaper.shreddedpaper.loom.LoomWorldData.awaitSavedDataPublishes(
++                this.loomWorldDataContext, futures);
++        if (!allOk) {
++            for (LoomPendingPublish entry : pending) {
++                if (entry.data() != null) {
++                    entry.data().setDirty(true);
++                }
++            }
++            LOGGER.error("LOOM_WORLD_DATA_SAVED_FLUSH_AWAIT_FAILED targets={} redirty=true", pending.size());
++        }
++        return allOk;
 +    }
 +
 +    private void loomApplyFailedPublishes() {
