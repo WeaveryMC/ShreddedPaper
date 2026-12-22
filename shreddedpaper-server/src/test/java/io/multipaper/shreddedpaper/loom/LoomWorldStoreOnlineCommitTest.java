@@ -529,6 +529,14 @@ final class LoomWorldStoreOnlineCommitTest {
         assertTrue(staticMap("UNCONFIRMED").isEmpty());
     }
 
+    @Test
+    void onlineCommitRpcTimeoutIsBoundedBelowPlayerKeepalive() {
+        assertEquals(15_000, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(60_000));
+        assertEquals(15_000, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(15_000));
+        assertEquals(5_000, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(5_000));
+        assertEquals(1, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(0));
+    }
+
     private static void resetBatchConfig() {
         ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
         config.worldStoreBatchCommitEnabled = false;

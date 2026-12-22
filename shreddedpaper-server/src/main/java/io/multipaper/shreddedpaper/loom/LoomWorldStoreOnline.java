@@ -67,6 +67,9 @@ public final class LoomWorldStoreOnline {
     private static final Map<ChunkKey, Boolean> UNCONFIRMED = new ConcurrentHashMap<>();
     private static final AtomicBoolean ENABLED = new AtomicBoolean();
     private static final AtomicBoolean RESTORING = new AtomicBoolean();
+    // Keep one stalled authority call from pinning a Moonrise IO worker past the
+    // player keepalive window; the configured value remains the upper bound.
+    static final int MAX_ONLINE_COMMIT_RPC_TIMEOUT_MILLIS = 15_000;
     private static volatile Set<RegionPos> configuredCenters = Set.of();
     private static volatile WorldStoreClient sharedClient;
 
@@ -790,6 +793,13 @@ public final class LoomWorldStoreOnline {
                 + " writes for world " + world);
     }
 
+    static int boundedOnlineRpcTimeoutMillis(int configuredMillis) {
+        if (configuredMillis <= 0) {
+            return Math.max(1, configuredMillis);
+        }
+        return Math.min(configuredMillis, MAX_ONLINE_COMMIT_RPC_TIMEOUT_MILLIS);
+    }
+
     private static WorldStoreClient client(ShreddedPaperConfiguration.Loom config) {
         WorldStoreClient current = sharedClient;
         if (current != null) {
@@ -798,8 +808,13 @@ public final class LoomWorldStoreOnline {
         synchronized (LoomWorldStoreOnline.class) {
             current = sharedClient;
             if (current == null) {
+                int effectiveTimeoutMillis = boundedOnlineRpcTimeoutMillis(config.rpcTimeoutMillis);
+                if (effectiveTimeoutMillis != config.rpcTimeoutMillis) {
+                    LOGGER.info("LOOM_WORLDSTORE_ONLINE_TIMEOUT configured_ms={} effective_ms={}",
+                            config.rpcTimeoutMillis, effectiveTimeoutMillis);
+                }
                 current = new WorldStoreClient(config.sidecarAddress, config.nodeId,
-                        Duration.ofMillis(config.rpcTimeoutMillis));
+                        Duration.ofMillis(effectiveTimeoutMillis));
                 sharedClient = current;
             }
             return current;
