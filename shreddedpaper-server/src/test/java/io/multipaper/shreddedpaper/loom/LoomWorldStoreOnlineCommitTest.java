@@ -504,6 +504,26 @@ final class LoomWorldStoreOnlineCommitTest {
     }
 
     @Test
+    void startAfterLevelsInvalidConfigFailsClosedWithoutThrowing() throws Exception {
+        ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
+        boolean oldEnabled = config.enabled;
+        boolean oldWorldStore = config.worldStoreEnabled;
+        MinecraftServer server = mock(MinecraftServer.class);
+        try {
+            config.worldStoreEnabled = true;
+            config.enabled = false;
+            assertDoesNotThrow(() -> LoomWorldStoreOnline.startAfterLevels(server, config));
+            assertTrue(server.abnormalExit);
+            verify(server).halt(false);
+            assertTrue(LoomWorldStoreOnline.startupFailed());
+        } finally {
+            config.enabled = oldEnabled;
+            config.worldStoreEnabled = oldWorldStore;
+            ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
+        }
+    }
+
+    @Test
     void failedStartupMarksAbnormalAndHaltsWithoutThrowing() throws Exception {
         MinecraftServer server = mock(MinecraftServer.class);
         assertDoesNotThrow(() -> LoomWorldStoreOnline.markStartupFailed(server));
