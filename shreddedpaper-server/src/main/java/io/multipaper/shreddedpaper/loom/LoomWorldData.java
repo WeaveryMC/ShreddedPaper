@@ -128,6 +128,7 @@ public final class LoomWorldData {
     private static int activePublishWorkers;
     private static int inFlightPublishes;
     private static int inFlightFlushPublishes;
+    private static int queuedFlushPublishes;
     private static long pendingPublishBytes;
     private static long coalescedPublishes;
     private static long rejectedPublishes;
@@ -681,6 +682,10 @@ public final class LoomWorldData {
             final CompletableFuture<Boolean> completion = previous == null
                     ? new CompletableFuture<>() : previous.completion;
             final boolean flushPriority = flush || (previous != null && previous.flush);
+            final boolean previousFlush = previous != null && previous.flush;
+            if (flushPriority && !previousFlush) {
+                queuedFlushPublishes++;
+            }
             if (previous != null) {
                 coalescedPublishes++;
                 LOGGER.info("LOOM_WORLD_DATA_PUBLISH_QUEUE_COALESCED world={}{} depth={} pendingBytes={} coalesced={}",
@@ -709,6 +714,9 @@ public final class LoomWorldData {
                 synchronized (QUEUE_LOCK) {
                     if (PENDING_CAPTURES.remove(key, capture)) {
                         pendingPublishBytes -= capture.payload.length;
+                        if (capture.flush) {
+                            queuedFlushPublishes = Math.max(0, queuedFlushPublishes - 1);
+                        }
                     }
                     activePublishWorkers = Math.max(0, activePublishWorkers - 1);
                     rejectedPublishes++;
@@ -781,13 +789,15 @@ public final class LoomWorldData {
                             asyncCandidate = entry.getKey();
                         }
                     }
-                    if (candidate == null && inFlightFlushPublishes == 0) {
+                    if (candidate == null && inFlightFlushPublishes == 0 && queuedFlushPublishes == 0) {
                         candidate = asyncCandidate;
                     }
                     if (candidate == null) {
-                        // Either every queued target has an in-flight publish, or a flush publish is
-                        // in flight and lower-priority async captures must wait behind it. Keep this
-                        // worker available; completion/enqueue notifies QUEUE_LOCK.
+                        // Either every queued target has an in-flight publish, or a flush capture is
+                        // queued/in flight and lower-priority async captures must wait behind it. The
+                        // queued-flush barrier keeps an async publish on another target from overtaking
+                        // a flush whose own target is still publishing. Keep this worker available;
+                        // completion/enqueue notifies QUEUE_LOCK.
                         try {
                             QUEUE_LOCK.wait(1000L);
                         } catch (InterruptedException failure) {
@@ -803,6 +813,7 @@ public final class LoomWorldData {
                     pendingPublishBytes -= next.payload.length;
                     inFlightPublishes++;
                     if (next.flush) {
+                        queuedFlushPublishes = Math.max(0, queuedFlushPublishes - 1);
                         inFlightFlushPublishes++;
                     }
                     IN_FLIGHT_KEYS.add(nextKey);
@@ -889,6 +900,14 @@ public final class LoomWorldData {
     static int maxQueuedPublishesForTests() {
         synchronized (QUEUE_LOCK) {
             return maxQueuedPublishes;
+        }
+    }
+
+    static PublishQueueSnapshot publishQueueSnapshotForTests() {
+        synchronized (QUEUE_LOCK) {
+            return new PublishQueueSnapshot(activePublishWorkers, inFlightPublishes,
+                    inFlightFlushPublishes, queuedFlushPublishes, IN_FLIGHT_KEYS.size(),
+                    PENDING_CAPTURES.size());
         }
     }
 
@@ -1782,6 +1801,7 @@ public final class LoomWorldData {
                 capture.completion.complete(false);
             }
             PENDING_CAPTURES.clear();
+            queuedFlushPublishes = 0;
             pendingPublishBytes = 0L;
             QUEUE_LOCK.notifyAll();
         }
@@ -1832,6 +1852,7 @@ public final class LoomWorldData {
             activePublishWorkers = 0;
             inFlightPublishes = 0;
             inFlightFlushPublishes = 0;
+            queuedFlushPublishes = 0;
             coalescedPublishes = 0L;
             rejectedPublishes = 0L;
             maxQueuedPublishes = 0;
@@ -1903,6 +1924,10 @@ public final class LoomWorldData {
     private record PendingCapture(String key, Target target, byte[] payload, Settings settings,
                                   CompletableFuture<Boolean> completion, boolean flush,
                                   long flushWaitBudgetMillis) {
+    }
+
+    record PublishQueueSnapshot(int activeWorkers, int inFlightPublishes, int inFlightFlushPublishes,
+                                int queuedFlushPublishes, int inFlightKeys, int pendingCaptures) {
     }
 
     record Target(String world, String name, Path file, boolean levelData, boolean fallbackAllowed,
