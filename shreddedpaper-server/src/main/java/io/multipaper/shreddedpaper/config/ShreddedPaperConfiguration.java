@@ -130,6 +130,13 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
         @Comment("Maximum total bytes retained in the asynchronous WorldData publish queue (default 64 MiB). Replacing the same file reuses its slot; newly queued files beyond this bound are rejected/fail-closed.")
         public int worldDataMaxPendingBytes = 64 * 1024 * 1024;
         @Comment("""
+                Maximum number of concurrent Loom WorldData/SavedData publisher workers (1-16).
+                Independent files (distinct world/name targets) may publish in parallel while the same
+                target remains strictly ordered. 1 keeps the legacy single-threaded publish order;
+                4 is the default and allows save-all flush bursts to overlap their per-file RPCs.
+                """)
+        public int worldDataPublishThreads = 4;
+        @Comment("""
                 Group online WorldStore chunk writes into per-Region CommitBatch requests (same
                 world/Region/epoch, one bbolt transaction/fsync per batch). Default false keeps
                 the single-chunk commit path. Effective batching requires chunk-system.io-threads

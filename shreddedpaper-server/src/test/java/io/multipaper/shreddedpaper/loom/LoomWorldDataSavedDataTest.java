@@ -583,6 +583,312 @@ final class LoomWorldDataSavedDataTest {
     }
 
     @Test
+    void parallelPublisherPublishesDistinctTargetsConcurrentlyWhileKeepingSameTargetOrdered() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 4;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path rulesFile = path(rulesName);
+        Path weatherFile = path(weatherName);
+        byte[] rules = nbt("rules-parallel");
+        byte[] weather = nbt("weather-parallel");
+        write(rulesFile, rules);
+        write(weatherFile, weather);
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        authority.blockNextCommit(rulesName, entered, release);
+        ExecutorService callers = Executors.newFixedThreadPool(3);
+        try {
+            Future<Boolean> rulesFirst = callers.submit(
+                    () -> LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES, rules, true));
+            assertTrue(entered.await(10L, TimeUnit.SECONDS));
+            assertFalse(rulesFirst.isDone(), "blocked rules publish must still be in flight");
+
+            // A distinct target must not wait behind the blocked rules target.
+            Future<Boolean> weatherResult = callers.submit(
+                    () -> LoomWorldData.afterSavedDataWrite(context, weatherFile, WEATHER, weather, true));
+            assertTrue(weatherResult.get(10L, TimeUnit.SECONDS));
+            assertEquals(1L, authority.record(NETHER, weatherName).receipt().getSequence());
+            assertFalse(rulesFirst.isDone());
+
+            // A second update to the same target must stay queued until the first publish completes.
+            byte[] rulesSecond = nbt("rules-parallel-v2");
+            Files.write(rulesFile, rulesSecond);
+            Future<Boolean> rulesSecondResult = callers.submit(
+                    () -> LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES, rulesSecond, true));
+            Thread.sleep(250L);
+            long rulesAttemptsWhileBlocked = authority.commitAttempts.stream()
+                    .filter(request -> rulesName.equals(request.getName())).count();
+            assertEquals(1L, rulesAttemptsWhileBlocked,
+                    "same-target publishes must not overlap while the first is in flight");
+            assertFalse(rulesSecondResult.isDone());
+
+            release.countDown();
+            assertTrue(rulesFirst.get(10L, TimeUnit.SECONDS));
+            assertTrue(rulesSecondResult.get(10L, TimeUnit.SECONDS));
+            assertEquals(2L, authority.record(NETHER, rulesName).receipt().getSequence());
+            assertEquals(1L, authority.record(NETHER, weatherName).receipt().getSequence());
+        } finally {
+            release.countDown();
+            callers.shutdownNow();
+            LoomWorldData.awaitPublishQueueIdleForTests(10_000L);
+        }
+    }
+
+    @Test
+    void queuedFlushBarrierPreventsOtherTargetAsyncFromOvertakingBlockedFlush() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 4;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path rulesFile = path(rulesName);
+        Path weatherFile = path(weatherName);
+        write(rulesFile, nbt("rules-barrier"));
+        write(weatherFile, nbt("weather-barrier"));
+
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch firstRelease = new CountDownLatch(1);
+        CountDownLatch flushEntered = new CountDownLatch(1);
+        CountDownLatch flushRelease = new CountDownLatch(1);
+        authority.blockNextCommit(rulesName, firstEntered, firstRelease);
+        ExecutorService callers = Executors.newFixedThreadPool(3);
+        try {
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES,
+                    nbt("rules-async-in-flight"), false));
+            assertTrue(firstEntered.await(10L, TimeUnit.SECONDS));
+
+            // The in-flight commit already owns the first block; arm a second one for the queued
+            // flush of the same target.
+            authority.blockNextCommit(rulesName, flushEntered, flushRelease);
+            Future<Boolean> flush = callers.submit(
+                    () -> LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES,
+                            nbt("rules-flush-queued"), true));
+            Thread.sleep(200L);
+            assertFalse(flush.isDone(), "flush must wait for the in-flight publish on the same target");
+
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, weatherFile, WEATHER,
+                    nbt("weather-async"), false));
+            Thread.sleep(300L);
+            assertEquals(0L, weatherCommitAttempts(weatherName),
+                    "another target's async capture must not overtake a queued flush");
+
+            firstRelease.countDown();
+            assertTrue(flushEntered.await(10L, TimeUnit.SECONDS),
+                    "the queued flush must publish after the earlier same-target publish");
+            Thread.sleep(300L);
+            assertEquals(0L, weatherCommitAttempts(weatherName),
+                    "another target's async capture must wait behind the in-flight flush");
+
+            flushRelease.countDown();
+            assertTrue(flush.get(10L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L));
+            List<String> committed = authority.commitAttempts.stream().map(CommitWorldDataRequest::getName).toList();
+            assertEquals(List.of(rulesName, rulesName, weatherName), committed,
+                    "commit order must be in-flight A, queued flush A, then async B");
+            assertNotNull(authority.record(NETHER, rulesName));
+            assertNotNull(authority.record(NETHER, weatherName));
+        } finally {
+            firstRelease.countDown();
+            flushRelease.countDown();
+            callers.shutdownNow();
+            LoomWorldData.awaitPublishQueueIdleForTests(10_000L);
+        }
+    }
+
+    private long weatherCommitAttempts(String weatherName) {
+        return authority.commitAttempts.stream().filter(request -> weatherName.equals(request.getName())).count();
+    }
+
+    @Test
+    void inFlightPublishKeepsLaterAsyncCoalescingForLatestCapture() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 4;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        Path rulesFile = path(rulesName);
+        write(rulesFile, nbt("rules-inflight"));
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        authority.blockNextCommit(rulesName, entered, release);
+        try {
+            CompletableFuture<Boolean> first = LoomWorldData.submitSavedDataWrite(context, rulesFile,
+                    GAME_RULES, nbt("rules-inflight-1"), false);
+            assertTrue(entered.await(10L, TimeUnit.SECONDS));
+            byte[] latest = nbt("rules-inflight-latest");
+            CompletableFuture<Boolean> second = LoomWorldData.submitSavedDataWrite(context, rulesFile,
+                    GAME_RULES, nbt("rules-inflight-2"), false);
+            CompletableFuture<Boolean> third = LoomWorldData.submitSavedDataWrite(context, rulesFile,
+                    GAME_RULES, latest, false);
+            assertTrue(second == third,
+                    "async captures queued behind an in-flight same-target publish must coalesce and share completion");
+            assertFalse(second.isDone(), "the coalesced capture must wait for the in-flight publish");
+            assertFalse(first.isDone());
+            release.countDown();
+            assertTrue(first.get(10L, TimeUnit.SECONDS));
+            assertTrue(third.get(10L, TimeUnit.SECONDS));
+            assertEquals(2L, authority.record(NETHER, rulesName).receipt().getSequence());
+            assertArrayEquals(latest, authority.record(NETHER, rulesName).payload);
+        } finally {
+            release.countDown();
+            LoomWorldData.awaitPublishQueueIdleForTests(10_000L);
+        }
+    }
+
+    @Test
+    void publishThreadsConfigurationDefaultsAndValidatesRange() {
+        ShreddedPaperConfiguration.Loom defaults = new ShreddedPaperConfiguration().new Loom();
+        assertEquals(4, defaults.worldDataPublishThreads);
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 1;
+        assertEquals(1, settings(config).publishThreads());
+        config.worldDataPublishThreads = 16;
+        assertEquals(16, settings(config).publishThreads());
+        config.worldDataPublishThreads = 0;
+        assertThrows(IllegalArgumentException.class, () -> settings(config));
+        config.worldDataPublishThreads = 17;
+        assertThrows(IllegalArgumentException.class, () -> settings(config));
+    }
+
+    @Test
+    void singlePublisherThreadSerializesDistinctTargets() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 1;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path rulesFile = path(rulesName);
+        Path weatherFile = path(weatherName);
+        write(rulesFile, nbt("rules-single"));
+        write(weatherFile, nbt("weather-single"));
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        authority.blockNextCommit(rulesName, entered, release);
+        try {
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES,
+                    nbt("rules-single-in-flight"), false));
+            assertTrue(entered.await(10L, TimeUnit.SECONDS));
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, weatherFile, WEATHER,
+                    nbt("weather-single-queued"), false));
+            Thread.sleep(300L);
+            assertEquals(0L, weatherCommitAttempts(weatherName),
+                    "publishThreads=1 must not start a second target while the single worker is blocked");
+            release.countDown();
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L));
+            List<String> committed = authority.commitAttempts.stream().map(CommitWorldDataRequest::getName).toList();
+            assertEquals(List.of(rulesName, weatherName), committed);
+            assertNotNull(authority.record(NETHER, rulesName));
+            assertNotNull(authority.record(NETHER, weatherName));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void shrinkingPublisherThreadsDrainsQueuedCapturesAndResetClearsQueueState() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 4;
+        LoomWorldData.Settings settings4 = settings(config);
+        LoomWorldData.SavedDataContext context4 = dimensionContext(settings4, NETHER);
+        config.worldDataPublishThreads = 1;
+        LoomWorldData.Settings settings1 = settings(config);
+        LoomWorldData.SavedDataContext context1 = dimensionContext(settings1, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path rulesFile = path(rulesName);
+        Path weatherFile = path(weatherName);
+        write(rulesFile, nbt("rules-resize"));
+        write(weatherFile, nbt("weather-resize"));
+
+        CountDownLatch gate = new CountDownLatch(1);
+        LoomWorldData.setPublishDrainGateForTests(gate);
+        try {
+            assertTrue(LoomWorldData.afterSavedDataWrite(context4, rulesFile, GAME_RULES,
+                    nbt("rules-resize-queued"), false));
+            assertTrue(LoomWorldData.afterSavedDataWrite(context1, weatherFile, WEATHER,
+                    nbt("weather-resize-queued"), false));
+            Thread.sleep(150L);
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L),
+                    "shrinking from 4 to 1 workers must keep consuming already queued captures");
+            assertNotNull(authority.record(NETHER, rulesName));
+            assertNotNull(authority.record(NETHER, weatherName));
+
+            LoomWorldData.resetForTests();
+            LoomWorldData.PublishQueueSnapshot snapshot = LoomWorldData.publishQueueSnapshotForTests();
+            assertEquals(0, snapshot.activeWorkers());
+            assertEquals(0, snapshot.inFlightPublishes());
+            assertEquals(0, snapshot.inFlightFlushPublishes());
+            assertEquals(0, snapshot.queuedFlushPublishes());
+            assertEquals(0, snapshot.inFlightKeys());
+            assertEquals(0, snapshot.pendingCaptures());
+            assertEquals(0L, LoomWorldData.coalescedPublishesForTests());
+            assertEquals(0L, LoomWorldData.rejectedPublishesForTests());
+            assertEquals(0, LoomWorldData.maxQueuedPublishesForTests());
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(0L));
+        } finally {
+            gate.countDown();
+            LoomWorldData.setPublishDrainGateForTests(null);
+        }
+    }
+
+    @Test
+    void parallelPublisherFailureOnOneTargetDoesNotBlockDistinctTarget() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 4;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        String rulesName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, GAME_RULES);
+        String weatherName = LoomWorldData.dimensionSavedDataRelativePath(NETHER, WEATHER);
+        Path rulesFile = path(rulesName);
+        Path weatherFile = path(weatherName);
+        write(rulesFile, nbt("rules-isolation"));
+        write(weatherFile, nbt("weather-isolation"));
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        authority.blockNextCommit(rulesName, entered, release);
+        try {
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, rulesFile, GAME_RULES,
+                    nbt("rules-isolation-in-flight"), false));
+            assertTrue(entered.await(10L, TimeUnit.SECONDS));
+            authority.failCommit(Status.Code.ABORTED, false, weatherName);
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, weatherFile, WEATHER,
+                    nbt("weather-isolation-failing"), false));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+            while (weatherCommitAttempts(weatherName) == 0L && System.nanoTime() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertTrue(weatherCommitAttempts(weatherName) > 0L, "the failing target must be attempted");
+            Thread.sleep(100L);
+            assertNull(authority.record(NETHER, weatherName));
+
+            release.countDown();
+            assertTrue(LoomWorldData.awaitPublishQueueIdleForTests(10_000L));
+            assertNotNull(authority.record(NETHER, rulesName),
+                    "a failed publish on one target must not prevent another target from completing");
+            assertNull(authority.record(NETHER, weatherName));
+
+            authority.clearCommitFailure();
+            assertTrue(LoomWorldData.afterSavedDataWrite(context, weatherFile, WEATHER,
+                    nbt("weather-isolation-retry"), true));
+            assertNotNull(authority.record(NETHER, weatherName));
+        } finally {
+            release.countDown();
+            authority.clearCommitFailure();
+        }
+    }
+
+    @Test
     void asyncSavedDataPublishUsesBoundedCoalescingQueue() throws Exception {
         ShreddedPaperConfiguration.Loom config = config(true);
         config.worldDataMaxPendingPublishes = 1;
@@ -1417,8 +1723,32 @@ final class LoomWorldDataSavedDataTest {
                 Record result = null;
                 Status.Code failure = null;
                 boolean failureAfterApply = false;
-                CountDownLatch entered;
-                CountDownLatch release;
+                CountDownLatch blockEntered = null;
+                CountDownLatch blockRelease = null;
+                synchronized (lock) {
+                    if (commitEntered != null && request.getName().equals(blockedCommitName)) {
+                        blockEntered = commitEntered;
+                        blockRelease = commitRelease;
+                        commitEntered = null;
+                        commitRelease = null;
+                        blockedCommitName = null;
+                    }
+                }
+                if (blockEntered != null) {
+                    blockEntered.countDown();
+                    try {
+                        if (!blockRelease.await(15L, TimeUnit.SECONDS)) {
+                            observer.onError(Status.DEADLINE_EXCEEDED
+                                    .withDescription("blocked commit timed out").asRuntimeException());
+                            return;
+                        }
+                    } catch (InterruptedException failureInterrupted) {
+                        Thread.currentThread().interrupt();
+                        observer.onError(Status.CANCELLED
+                                .withDescription("blocked commit interrupted").asRuntimeException());
+                        return;
+                    }
+                }
                 synchronized (lock) {
                     Map<String, Record> records = worlds.computeIfAbsent(request.getWorld(),
                             ignored -> new LinkedHashMap<>());
@@ -1445,26 +1775,6 @@ final class LoomWorldDataSavedDataTest {
                             observer.onError(Status.fromCode(commitFailure)
                                     .withDescription("injected before apply").asRuntimeException());
                             return;
-                        }
-                        entered = commitEntered;
-                        release = commitRelease;
-                        if (entered != null && request.getName().equals(blockedCommitName)) {
-                            commitEntered = null;
-                            commitRelease = null;
-                            blockedCommitName = null;
-                            entered.countDown();
-                            try {
-                                if (!release.await(15L, TimeUnit.SECONDS)) {
-                                    observer.onError(Status.DEADLINE_EXCEEDED
-                                            .withDescription("blocked commit timed out").asRuntimeException());
-                                    return;
-                                }
-                            } catch (InterruptedException failureInterrupted) {
-                                Thread.currentThread().interrupt();
-                                observer.onError(Status.CANCELLED
-                                        .withDescription("blocked commit interrupted").asRuntimeException());
-                                return;
-                            }
                         }
                         long sequence = request.getPreviousSequence() + 1L;
                         long version = worldVersion.incrementAndGet();
