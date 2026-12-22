@@ -534,7 +534,7 @@ final class LoomWorldStoreOnlineCommitTest {
         assertEquals(15_000, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(60_000));
         assertEquals(15_000, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(15_000));
         assertEquals(5_000, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(5_000));
-        assertEquals(1, LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(0));
+        assertThrows(IllegalArgumentException.class, () -> LoomWorldStoreOnline.boundedOnlineRpcTimeoutMillis(0));
     }
 
     private static void resetBatchConfig() {

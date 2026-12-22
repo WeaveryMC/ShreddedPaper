@@ -795,7 +795,7 @@ public final class LoomWorldStoreOnline {
 
     static int boundedOnlineRpcTimeoutMillis(int configuredMillis) {
         if (configuredMillis <= 0) {
-            return Math.max(1, configuredMillis);
+            throw new IllegalArgumentException("rpc-timeout-millis must be positive");
         }
         return Math.min(configuredMillis, MAX_ONLINE_COMMIT_RPC_TIMEOUT_MILLIS);
     }
