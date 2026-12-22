@@ -1540,27 +1540,106 @@ final class LoomWorldDataSavedDataTest {
     }
 
     @Test
-    void leaseKeeperTransientFailuresPreserveValidCurrentLease() throws Exception {
+    void leaseKeeperReusesValidCurrentWithoutAdditionalRpc() throws Exception {
         ShreddedPaperConfiguration.Loom config = config(true);
         LoomWorldData.Settings settings = settings(config);
         LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, java.time.Clock.systemUTC(), false);
         try {
+            Lease first = keeper.ensureFresh();
+            assertEquals(7L, first.epoch());
+            long acquired = authority.acquiredRegions.size();
+            long renews = authority.renewCalls();
+            for (int i = 0; i < 4; i++) {
+                assertEquals(first.epoch(), keeper.ensureFresh().epoch());
+            }
+            assertEquals(acquired, authority.acquiredRegions.size(),
+                    "a fresh local lease must not re-acquire on every operation");
+            assertEquals(renews, authority.renewCalls(),
+                    "a fresh local lease must not re-renew on every operation");
+        } finally {
+            keeper.close();
+        }
+    }
+
+    @Test
+    void leaseKeeperTransientFailuresPreserveValidCurrentLease() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.leaseDurationMillis = 60000;
+        config.renewalIntervalMillis = 1000;
+        config.renewalMarginMillis = 5000;
+        LoomWorldData.Settings settings = settings(config);
+        java.time.Clock nearExpiry = java.time.Clock.fixed(
+                java.time.Instant.now().plusMillis(56000L), java.time.ZoneOffset.UTC);
+        LoomWorldDataLeaseKeeper keeper = new LoomWorldDataLeaseKeeper(settings, nearExpiry, false);
+        try {
             Lease lease = keeper.ensureFresh();
             assertEquals(7L, lease.epoch());
             assertNotNull(keeper.current());
+            long acquired = authority.acquiredRegions.size();
+            long renews = authority.renewCalls();
             authority.failRenew(Status.Code.UNAVAILABLE);
             assertThrows(StatusRuntimeException.class, keeper::ensureFresh);
             assertNotNull(keeper.current(), "transient renew failure must preserve a valid current lease");
             assertEquals(0L, keeper.lostCountForTests());
+            assertEquals(acquired, authority.acquiredRegions.size(),
+                    "a near-expiry refresh must renew, not acquire again");
+            assertTrue(authority.renewCalls() > renews, "a near-expiry ensureFresh must call renew");
             authority.clearRenewFailure();
-            authority.failAcquire(Status.Code.UNAVAILABLE);
-            assertThrows(StatusRuntimeException.class, keeper::ensureFresh);
-            assertNotNull(keeper.current(), "transient acquire failure must preserve a valid current lease");
-            assertEquals(0L, keeper.lostCountForTests());
-            authority.clearAcquireFailure();
             assertNotNull(keeper.ensureFresh());
+            assertEquals(acquired, authority.acquiredRegions.size(),
+                    "renewal must not add another acquire");
         } finally {
             keeper.close();
+        }
+
+        // With no cached lease, an acquire failure must still fail closed and clear the current grant.
+        LoomWorldDataLeaseKeeper fresh = new LoomWorldDataLeaseKeeper(settings, nearExpiry, false);
+        try {
+            authority.failAcquire(Status.Code.UNAVAILABLE);
+            assertThrows(StatusRuntimeException.class, fresh::ensureFresh);
+            assertNull(fresh.current());
+            assertEquals(1L, fresh.lostCountForTests());
+            authority.clearAcquireFailure();
+            assertNotNull(fresh.ensureFresh());
+        } finally {
+            fresh.close();
+        }
+    }
+
+    @Test
+    void fourConcurrentSavedDataPublishesUseCachedLeaseAndOverlapCommits() throws Exception {
+        ShreddedPaperConfiguration.Loom config = config(true);
+        config.worldDataPublishThreads = 4;
+        LoomWorldData.Settings settings = settings(config);
+        LoomWorldData.SavedDataContext context = dimensionContext(settings, NETHER);
+        authority.setLeaseDelayMillis(150L);
+        authority.setCommitDelayMillis(100L);
+        String[] ids = {GAME_RULES, WEATHER, "minecraft:raids", "minecraft:world_clocks"};
+        ExecutorService callers = Executors.newFixedThreadPool(4);
+        try {
+            java.util.List<Future<Boolean>> results = new java.util.ArrayList<>();
+            java.util.List<String> names = new java.util.ArrayList<>();
+            for (String id : ids) {
+                String name = LoomWorldData.dimensionSavedDataRelativePath(NETHER, id);
+                Path file = path(name);
+                byte[] payload = nbt("parallel-" + id);
+                write(file, payload);
+                names.add(name);
+                results.add(callers.submit(
+                        () -> LoomWorldData.afterSavedDataWrite(context, file, id, payload, true)));
+            }
+            for (Future<Boolean> result : results) {
+                assertTrue(result.get(15L, TimeUnit.SECONDS));
+            }
+            assertTrue(authority.maxCommitInFlight() >= 2,
+                    "four saved-data publishers with a fresh lease must overlap commits, max="
+                            + authority.maxCommitInFlight());
+            for (String name : names) {
+                assertNotNull(authority.record(NETHER, name));
+            }
+        } finally {
+            callers.shutdownNow();
+            LoomWorldData.awaitPublishQueueIdleForTests(10_000L);
         }
     }
 
@@ -1718,6 +1797,10 @@ final class LoomWorldDataSavedDataTest {
         private final List<CommitWorldDataRequest> commitAttempts = new CopyOnWriteArrayList<>();
         private final AtomicLong worldVersion = new AtomicLong();
         private final AtomicLong renewCalls = new AtomicLong();
+        private final AtomicInteger commitInFlight = new AtomicInteger();
+        private final AtomicInteger maxCommitInFlight = new AtomicInteger();
+        private volatile long leaseDelayMillis;
+        private volatile long commitDelayMillis;
         private final Object lock = new Object();
         private volatile Status.Code acquireFailure;
         private volatile Status.Code renewFailure;
@@ -1777,6 +1860,18 @@ final class LoomWorldDataSavedDataTest {
             return this.renewCalls.get();
         }
 
+        int maxCommitInFlight() {
+            return this.maxCommitInFlight.get();
+        }
+
+        void setLeaseDelayMillis(long millis) {
+            this.leaseDelayMillis = millis;
+        }
+
+        void setCommitDelayMillis(long millis) {
+            this.commitDelayMillis = millis;
+        }
+
         void failAcquire(Status.Code code) {
             this.acquireFailure = code;
         }
@@ -1811,6 +1906,17 @@ final class LoomWorldDataSavedDataTest {
             this.commitRelease = release;
         }
 
+        private static void sleepForTest(long millis) {
+            if (millis <= 0L) {
+                return;
+            }
+            try {
+                Thread.sleep(millis);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         @Override
         public void close() throws Exception {
             this.server.shutdownNow();
@@ -1841,6 +1947,7 @@ final class LoomWorldDataSavedDataTest {
                             .asRuntimeException());
                     return;
                 }
+                sleepForTest(leaseDelayMillis);
                 String region = regionKey(request);
                 Instant now = Instant.now();
                 LeaseState lease;
@@ -1879,6 +1986,7 @@ final class LoomWorldDataSavedDataTest {
                             .asRuntimeException());
                     return;
                 }
+                sleepForTest(leaseDelayMillis);
                 Instant now = Instant.now();
                 LeaseState lease;
                 synchronized (lock) {
@@ -1917,12 +2025,24 @@ final class LoomWorldDataSavedDataTest {
             @Override
             public void commitWorldData(CommitWorldDataRequest request,
                                         StreamObserver<WorldDataReceipt> observer) {
+                final int inFlight = commitInFlight.incrementAndGet();
+                maxCommitInFlight.accumulateAndGet(inFlight, Math::max);
+                try {
+                    commitWorldDataInner(request, observer);
+                } finally {
+                    commitInFlight.decrementAndGet();
+                }
+            }
+
+            private void commitWorldDataInner(CommitWorldDataRequest request,
+                                             StreamObserver<WorldDataReceipt> observer) {
                 commitAttempts.add(request);
                 if (!nodeId.equals(request.getNodeId()) || request.getEpoch() != EPOCH) {
                     observer.onError(Status.FAILED_PRECONDITION.withDescription("not owner or stale epoch")
                             .asRuntimeException());
                     return;
                 }
+                sleepForTest(commitDelayMillis);
                 Record result = null;
                 Status.Code failure = null;
                 boolean failureAfterApply = false;

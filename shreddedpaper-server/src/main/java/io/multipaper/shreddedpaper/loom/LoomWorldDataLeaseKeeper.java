@@ -58,11 +58,27 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
         }
     }
 
-    /** Acquires the current anchor and refreshes its TTL through Renew before an operation. */
+    /**
+     * Returns a currently valid anchor lease, refreshing it through the authority only when it is
+     * missing, expired, or inside the renewal margin. A valid grant is not locally extended:
+     * the fast path only reuses the exact expiry previously granted by the authority.
+     */
     synchronized Lease ensureFresh() {
         if (this.closed) {
             throw new IllegalStateException("WorldData anchor lease keeper is closed");
         }
+        final Instant now = this.clock.instant();
+        final Lease cached = this.current;
+        if (isFresh(cached, now)) {
+            return cached;
+        }
+        if (hasValidCurrent(now)) {
+            // Still valid but too close to expiry to hand to an operation: renew the existing
+            // grant instead of acquiring again. The synchronized method is the single-flight
+            // gate; waiters re-check the refreshed current lease on entry.
+            return renewAndInstall(cached);
+        }
+        // No usable lease (first use, expired, lost, or wrong owner): acquire then refresh.
         final Lease acquired = acquireAnchor();
         try {
             requireCurrent(acquired);
@@ -70,35 +86,46 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
             markLost("lease_not_writable", acquired.epoch(), failure.getMessage());
             throw failure;
         }
+        return renewAndInstall(acquired);
+    }
+
+    private Lease renewAndInstall(final Lease lease) {
         final Lease renewed;
         try {
-            renewed = this.client.renew(this.anchor, acquired.epoch());
+            renewed = this.client.renew(this.anchor, lease.epoch());
         } catch (StatusRuntimeException failure) {
             final Status.Code code = failure.getStatus().getCode();
             if (isTransient(code) && hasValidCurrent(this.clock.instant())) {
                 LOGGER.warn("LOOM_WORLD_DATA_ANCHOR_OPERATION_RETRY world={} epoch={} operation=renew code={} expiry={}",
-                        this.settings.world(), acquired.epoch(), code, this.current.expiresAt());
+                        this.settings.world(), lease.epoch(), code, this.current.expiresAt());
             } else {
-                markLost("renew_failed", acquired.epoch(), code + " " + failure.getMessage());
+                markLost("renew_failed", lease.epoch(), code + " " + failure.getMessage());
             }
             throw failure;
         } catch (RuntimeException failure) {
-            markLost("renew_failed", acquired.epoch(), failure.toString());
+            markLost("renew_failed", lease.epoch(), failure.toString());
             throw failure;
         }
         try {
             requireCurrent(renewed);
-            if (renewed.epoch() != acquired.epoch()) {
-                throw new IllegalStateException("WorldData anchor epoch changed during renewal: acquired="
-                        + acquired.epoch() + " renewed=" + renewed.epoch());
+            if (renewed.epoch() != lease.epoch()) {
+                throw new IllegalStateException("WorldData anchor epoch changed during renewal: expected="
+                        + lease.epoch() + " renewed=" + renewed.epoch());
             }
         } catch (RuntimeException failure) {
-            markLost("renew_invalid", acquired.epoch(), failure.getMessage());
+            markLost("renew_invalid", lease.epoch(), failure.getMessage());
             throw failure;
         }
         this.current = renewed;
         adoptIntoRuntime(renewed);
         return renewed;
+    }
+
+    /** True only when the authority-granted lease still has a safe margin before expiry. */
+    private boolean isFresh(final Lease lease, final Instant now) {
+        return lease != null && lease.epoch() > 0L && this.settings.nodeId().equals(lease.owner())
+                && lease.state() == Lease.State.LEADER
+                && lease.expiresAt().isAfter(now.plus(this.settings.renewalMargin()));
     }
 
     /**

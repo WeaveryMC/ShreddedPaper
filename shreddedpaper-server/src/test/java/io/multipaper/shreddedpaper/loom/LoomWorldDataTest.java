@@ -443,7 +443,7 @@ final class LoomWorldDataTest {
     }
 
     @Test
-    void startupRestoreAndPublishUseAnchorLeaseKeeperRenewal() throws Exception {
+    void startupRestoreAndPublishReuseFreshAnchorLease() throws Exception {
         Path level = levelFile();
         byte[] remote = "remote-seed".getBytes(StandardCharsets.UTF_8);
         authority.putRemote(NAME, remote, "node-b");
@@ -451,12 +451,16 @@ final class LoomWorldDataTest {
         assertArrayEquals(remote, Files.readAllBytes(level));
         assertTrue(authority.acquireCalls() > 0L);
         long renewalsAfterRestore = authority.renewCalls();
+        long acquiresAfterRestore = authority.acquireCalls();
         assertTrue(renewalsAfterRestore > 0L);
 
         byte[] local = "local-after-restore".getBytes(StandardCharsets.UTF_8);
         Files.write(level, local);
         assertTrue(LoomWorldData.publishLevelData(level, local, settings(false)));
-        assertTrue(authority.renewCalls() > renewalsAfterRestore);
+        assertEquals(renewalsAfterRestore, authority.renewCalls(),
+                "a publish immediately after restore must reuse the fresh authority-granted lease");
+        assertEquals(acquiresAfterRestore, authority.acquireCalls(),
+                "a publish immediately after restore must not re-acquire the anchor lease");
         assertEquals(2L, authority.record(NAME).receipt.getVersion());
     }
 
