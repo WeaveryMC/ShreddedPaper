@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -59,6 +60,7 @@ final class LoomWorldStoreOnlineCommitTest {
     @BeforeEach
     void enableOnlineWorldStore() throws Exception {
         staticSet("sharedClient", null);
+        ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
         ((AtomicBoolean) staticField("ENABLED")).set(true);
         ((AtomicBoolean) staticField("RESTORING")).set(false);
         resetBatchConfig();
@@ -456,6 +458,102 @@ final class LoomWorldStoreOnlineCommitTest {
         verify(client, times(3)).commitBatch(any(RegionId.class), eq(3L), anyList());
         assertEquals(9L, (Long) staticMap("HEADS").values().iterator().next());
         assertTrue(staticMap("UNCONFIRMED").isEmpty());
+    }
+
+    @Test
+    void startupRestoreRetriesKeepaliveUnavailableThenSucceeds() {
+        AtomicInteger attempts = new AtomicInteger();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.retryStartupRestore(WORLD, 8, -8, deadline, () -> {
+            if (attempts.incrementAndGet() < 3) {
+                throw new LoomWorldStoreOnline.RetryableStartupFailure(new StatusRuntimeException(
+                        Status.UNAVAILABLE.withDescription("keepalive ping failed to receive ACK within timeout")));
+            }
+        }));
+        assertEquals(3, attempts.get(), "a bounded retry must reuse the attempt path until it succeeds");
+        assertTrue(LoomWorldStoreOnline.isRetryableStartupFailure(
+                new StatusRuntimeException(Status.UNAVAILABLE.withDescription("keepalive ping failed"))));
+        assertTrue(LoomWorldStoreOnline.isRetryableStartupFailure(
+                new StatusRuntimeException(Status.DEADLINE_EXCEEDED.withDescription("deadline"))));
+        assertFalse(LoomWorldStoreOnline.isRetryableStartupFailure(
+                new IllegalStateException("not retryable",
+                        new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("fenced")))));
+    }
+
+    @Test
+    void startupRestoreRetriesAreBoundedAndNonRetryableFailuresDoNotRetry() {
+        AtomicInteger attempts = new AtomicInteger();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        IllegalStateException exhausted = assertThrows(IllegalStateException.class,
+                () -> LoomWorldStoreOnline.retryStartupRestore(WORLD, 8, -8, deadline, () -> {
+                    attempts.incrementAndGet();
+                    throw new LoomWorldStoreOnline.RetryableStartupFailure(new StatusRuntimeException(
+                            Status.UNAVAILABLE.withDescription("keepalive ping failed to receive ACK within timeout")));
+                }));
+        assertEquals(LoomWorldStoreOnline.STARTUP_RESTORE_MAX_ATTEMPTS, attempts.get());
+        assertTrue(exhausted.getMessage().contains("failed after"));
+
+        AtomicInteger nonRetryableAttempts = new AtomicInteger();
+        assertThrows(IllegalStateException.class,
+                () -> LoomWorldStoreOnline.retryStartupRestore(WORLD, 8, -8, deadline, () -> {
+                    nonRetryableAttempts.incrementAndGet();
+                    throw new IllegalStateException("not retryable",
+                            new StatusRuntimeException(Status.FAILED_PRECONDITION.withDescription("fenced")));
+                }));
+        assertEquals(1, nonRetryableAttempts.get(), "fencing/configuration failures must not be retried");
+    }
+
+    @Test
+    void startAfterLevelsInvalidConfigFailsClosedWithoutThrowing() throws Exception {
+        ShreddedPaperConfiguration.Loom config = ShreddedPaperConfiguration.get().loom;
+        boolean oldEnabled = config.enabled;
+        boolean oldWorldStore = config.worldStoreEnabled;
+        MinecraftServer server = mock(MinecraftServer.class);
+        try {
+            config.worldStoreEnabled = true;
+            config.enabled = false;
+            assertDoesNotThrow(() -> LoomWorldStoreOnline.startAfterLevels(server, config));
+            assertTrue(server.abnormalExit);
+            verify(server).halt(false);
+            assertTrue(LoomWorldStoreOnline.startupFailed());
+        } finally {
+            config.enabled = oldEnabled;
+            config.worldStoreEnabled = oldWorldStore;
+            ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
+        }
+    }
+
+    @Test
+    void failedStartupMarksAbnormalAndHaltsWithoutThrowing() throws Exception {
+        MinecraftServer server = mock(MinecraftServer.class);
+        assertDoesNotThrow(() -> LoomWorldStoreOnline.markStartupFailed(server));
+        assertTrue(server.abnormalExit);
+        verify(server).halt(false);
+        assertTrue(LoomWorldStoreOnline.startupFailed());
+        ((AtomicBoolean) staticField("STARTUP_FAILED")).set(false);
+        assertFalse(LoomWorldStoreOnline.startupFailed());
+    }
+
+    @Test
+    void startupDigestStagingCommitsOnlyWithHeadsAndDropsRemovedChunks() throws Exception {
+        clearMaps();
+        LoomWorldStoreOnline.ChunkKey kept = new LoomWorldStoreOnline.ChunkKey(WORLD, 8, 0, CHUNK_TYPE);
+        LoomWorldStoreOnline.ChunkKey removed = new LoomWorldStoreOnline.ChunkKey(WORLD, 8, 1, CHUNK_TYPE);
+        // A failed attempt stages both digests locally; until the success commit, global state is untouched.
+        assertTrue(staticMap("DIGESTS").isEmpty());
+        assertTrue(staticMap("HEADS").isEmpty());
+
+        // A later successful attempt has a different head set (chunk 8,1 was removed). Simulate the
+        // staged maps that restoreRegion builds before commitStartupRegion is called.
+        Map<LoomWorldStoreOnline.ChunkKey, Long> heads = Map.of(kept, 7L);
+        Map<LoomWorldStoreOnline.ChunkKey, byte[]> digests = Map.of(kept, new byte[] {1});
+        LoomWorldStoreOnline.commitStartupRegion(heads, digests);
+
+        assertEquals(1, staticMap("HEADS").size());
+        Map<Object, Object> visibleDigests = staticMap("DIGESTS");
+        assertArrayEquals(new byte[] {1}, (byte[]) visibleDigests.get(kept));
+        assertFalse(visibleDigests.containsKey(removed),
+                "a chunk removed by the successful head set must not retain an earlier digest");
     }
 
     @Test

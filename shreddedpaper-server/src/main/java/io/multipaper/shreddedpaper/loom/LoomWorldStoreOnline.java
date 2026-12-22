@@ -70,6 +70,9 @@ public final class LoomWorldStoreOnline {
     // Keep one stalled authority call from pinning a Moonrise IO worker past the
     // player keepalive window; the configured value remains the upper bound.
     static final int MAX_ONLINE_COMMIT_RPC_TIMEOUT_MILLIS = 15_000;
+    static final int STARTUP_RESTORE_MAX_ATTEMPTS = 3;
+    private static final long STARTUP_RESTORE_RETRY_DELAY_MILLIS = 500L;
+    private static final AtomicBoolean STARTUP_FAILED = new AtomicBoolean();
     private static volatile Set<RegionPos> configuredCenters = Set.of();
     private static volatile WorldStoreClient sharedClient;
 
@@ -85,17 +88,18 @@ public final class LoomWorldStoreOnline {
     /** Runs after levels load and before gameplay admission; validates fresh/restorable Regions. */
     static void startAfterLevels(MinecraftServer server, ShreddedPaperConfiguration.Loom config) {
         closeClient();
-        Set<RegionPos> centers = validateConfig(config);
-        configuredCenters = centers;
-        HEADS.clear();
-        DIGESTS.clear();
-        UNCONFIRMED.clear();
-        ENABLED.set(false);
-        long deadline = System.nanoTime()
-                + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
-        final long restoreStarted = System.nanoTime();
+        STARTUP_FAILED.set(false);
         RegionId current = null;
         try {
+            Set<RegionPos> centers = validateConfig(config);
+            configuredCenters = centers;
+            HEADS.clear();
+            DIGESTS.clear();
+            UNCONFIRMED.clear();
+            ENABLED.set(false);
+            long deadline = System.nanoTime()
+                    + TimeUnit.MILLISECONDS.toNanos(config.worldStoreAutoRestoreTimeoutMillis);
+            final long restoreStarted = System.nanoTime();
             // A center tick can mutate any chunk in its 3x3 footprint. Restore and track every
             // footprint Region so the journal covers boundary writes as well as the center itself.
             Set<RegionPos> targetsCenters = footprintCenters(centers);
@@ -106,7 +110,7 @@ public final class LoomWorldStoreOnline {
                 current = entry.getKey();
                 requireBudget(deadline);
                 final long regionStarted = System.nanoTime();
-                restoreRegion(entry.getValue(), current, config, deadline);
+                restoreRegionWithRetry(entry.getValue(), current, config, deadline);
                 LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORE_REGION world={} region={},{} duration_ms={} total_ms={}",
                         current.world(), current.x(), current.z(), millisSince(regionStarted), millisSince(restoreStarted));
                 requireBudget(deadline);
@@ -135,7 +139,86 @@ public final class LoomWorldStoreOnline {
                 LOGGER.error("LOOM_WORLDSTORE_ONLINE_STARTUP_FAILED world={} region={},{} error={}",
                         current.world(), current.x(), current.z(), failure.toString(), failure);
             }
-            throw failure;
+            // Do not let a transient transport/keepalive failure escape as an uncaught startup
+            // exception. Mark the exit abnormal, request an ordered halt, and let the server
+            // unwind without ever reaching READY. Gameplay admission is skipped by the guard in
+            // LoomGameplayAdmission while STARTUP_FAILED is set.
+            markStartupFailed(server);
+        }
+    }
+
+    static boolean startupFailed() {
+        return STARTUP_FAILED.get();
+    }
+
+    /**
+     * Explicit fail-closed startup outcome: no gameplay admission, no READY, abnormal exit and an
+     * ordered shutdown request. Kept package-private so tests can prove the no-crash contract.
+     */
+    static void markStartupFailed(MinecraftServer server) {
+        ENABLED.set(false);
+        server.abnormalExit = true;
+        STARTUP_FAILED.set(true);
+        try {
+            server.halt(false);
+        } catch (RuntimeException haltFailure) {
+            LOGGER.error("LOOM_WORLDSTORE_ONLINE_STARTUP_HALT_FAILED error={}", haltFailure.toString(), haltFailure);
+        }
+    }
+
+    private static void restoreRegionWithRetry(ServerLevel level, RegionId id,
+                                               ShreddedPaperConfiguration.Loom config, long deadlineNanos) {
+        retryStartupRestore(id.world(), id.x(), id.z(), deadlineNanos,
+                () -> restoreRegion(level, id, config, deadlineNanos));
+    }
+
+    /**
+     * Bounded retry for the read-only phase of startup Region restore. A retry creates a fresh
+     * RegionControlClient and WorldStoreClient (new gRPC channels), so a keepalive/transport
+     * failure cannot poison the next attempt. Retry is only allowed before any local rewrite
+     * starts; epoch and fencing checks are performed again by the fresh attempt.
+     */
+    static void retryStartupRestore(String world, int x, int z, long deadlineNanos, Runnable attempt) {
+        for (int attemptNumber = 1; ; attemptNumber++) {
+            requireBudget(deadlineNanos);
+            try {
+                attempt.run();
+                return;
+            } catch (RetryableStartupFailure failure) {
+                if (attemptNumber >= STARTUP_RESTORE_MAX_ATTEMPTS) {
+                    throw new IllegalStateException("online WorldStore startup restore failed after "
+                            + STARTUP_RESTORE_MAX_ATTEMPTS + " attempts for " + world + " " + x + "," + z,
+                            failure.getCause());
+                }
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0L) {
+                    throw new IllegalStateException("online WorldStore startup timed out after retryable failure for "
+                            + world + " " + x + "," + z, failure.getCause());
+                }
+                long delay = Math.min(STARTUP_RESTORE_RETRY_DELAY_MILLIS * attemptNumber,
+                        TimeUnit.NANOSECONDS.toMillis(remaining));
+                LOGGER.warn("LOOM_WORLDSTORE_ONLINE_RESTORE_RETRY world={} region={},{} attempt={} maxAttempts={} delayMs={} error={}",
+                        world, x, z, attemptNumber, STARTUP_RESTORE_MAX_ATTEMPTS, delay,
+                        failure.getCause().toString());
+                try {
+                    TimeUnit.MILLISECONDS.sleep(delay);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("online WorldStore startup restore interrupted while retrying "
+                            + world + " " + x + "," + z, interrupted);
+                }
+            }
+        }
+    }
+
+    static boolean isRetryableStartupFailure(Throwable failure) {
+        Status.Code code = Status.fromThrowable(failure).getCode();
+        return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED;
+    }
+
+    static final class RetryableStartupFailure extends RuntimeException {
+        RetryableStartupFailure(RuntimeException cause) {
+            super(cause.toString(), cause);
         }
     }
 
@@ -308,6 +391,8 @@ public final class LoomWorldStoreOnline {
         final long regionStarted = System.nanoTime();
         RegionPos region = new RegionPos(id.x(), id.z());
         boolean loaded = hasLoadedChunks(level, region);
+        boolean writeStarted = false;
+        final Map<ChunkKey, byte[]> pendingDigests = new ConcurrentHashMap<>();
         Duration rpcTimeout = Duration.ofMillis(config.rpcTimeoutMillis);
         try (RegionControlClient control = new RegionControlClient(config.sidecarAddress, config.nodeId,
                 Duration.ofMillis(config.leaseDurationMillis), rpcTimeout);
@@ -373,7 +458,7 @@ public final class LoomWorldStoreOnline {
                                         + chunkX + "," + chunkZ + " type=" + chunkType);
                             }
                             byte[] storedPayload = stored.payload();
-                            DIGESTS.put(key, digest(storedPayload));
+                            pendingDigests.put(key, digest(storedPayload));
                             CompoundTag payload = fileType == MoonriseRegionFileIO.RegionFileType.CHUNK_DATA
                                     ? LoomWorldStoreCodec.decodePayload(storedPayload, chunkX, chunkZ)
                                     : LoomWorldStoreCodec.decodeComponentPayload(storedPayload);
@@ -415,6 +500,7 @@ public final class LoomWorldStoreOnline {
                     throw new IllegalStateException("online WorldStore startup cannot rewrite a loaded Region "
                             + id.x() + "," + id.z() + "; unload it or make the local files match the journal");
                 }
+                writeStarted = true;
                 if (!RESTORING.compareAndSet(false, true)) {
                     throw new IllegalStateException("another online WorldStore restore is active");
                 }
@@ -435,14 +521,23 @@ public final class LoomWorldStoreOnline {
                     }
                 }
             }
-            for (var entry : storedHeads.entrySet()) {
-                HEADS.put(entry.getKey(), entry.getValue());
-            }
+            commitStartupRegion(storedHeads, pendingDigests);
             LOGGER.info("LOOM_WORLDSTORE_ONLINE_RESTORED world={} region={},{} heads={} rewritten={}"
                             + " acquire_ms={} read_ms={} chunks_ms={} rewrite_ms={} duration_ms={}",
                     world, id.x(), id.z(), storedHeads.size(), pending.size(), acquireMs, readMs, chunksMs,
                     millisSince(rewriteStarted), millisSince(regionStarted));
+        } catch (RuntimeException failure) {
+            if (!writeStarted && isRetryableStartupFailure(failure)) {
+                throw new RetryableStartupFailure(failure);
+            }
+            throw failure;
         }
+    }
+
+    /** Commits a fully successful startup Region read: heads and digests become visible together. */
+    static void commitStartupRegion(Map<ChunkKey, Long> heads, Map<ChunkKey, byte[]> digests) {
+        HEADS.putAll(heads);
+        DIGESTS.putAll(digests);
     }
 
     private static long millisSince(long startNanos) {
@@ -859,7 +954,7 @@ public final class LoomWorldStoreOnline {
         }
     }
 
-    private record ChunkKey(String world, int x, int z, WorldStoreClient.ChunkType type) {
+    record ChunkKey(String world, int x, int z, WorldStoreClient.ChunkType type) {
     }
 
     private record PendingRestore(int x, int z, MoonriseRegionFileIO.RegionFileType type, CompoundTag data) {
