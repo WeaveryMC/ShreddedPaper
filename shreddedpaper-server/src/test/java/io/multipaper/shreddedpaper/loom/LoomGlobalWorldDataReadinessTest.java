@@ -18,6 +18,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -121,8 +122,12 @@ class LoomGlobalWorldDataReadinessTest {
         assertTrue(Integer.valueOf(1).equals(unconfirmed.get("unconfirmed")));
         LoomGlobalWorldDataReadiness.recordPublishSuccess("w8-lab", "level.dat");
         assertFalse((Boolean) LoomGlobalWorldDataReadiness.snapshotMap(c, good, 0L, Instant.ofEpochMilli(last)).get("ready")); // still one redirty/unconfirmed
+        assertEquals("unconfirmed", LoomGlobalWorldDataReadiness.snapshotMap(c, good, 0L,
+                Instant.ofEpochMilli(last)).get("last_error"),
+                "a successful other target must not hide the still-unconfirmed failure");
         LoomGlobalWorldDataReadiness.recordPublishSuccess("w8-lab", "data/x.dat");
         assertTrue((Boolean) LoomGlobalWorldDataReadiness.snapshotMap(c, good, 0L, now).get("ready"));
+        assertEquals("", LoomGlobalWorldDataReadiness.snapshotMap(c, good, 0L, now).get("last_error"));
         LoomGlobalWorldDataReadiness.markStartupFailed("restore failed");
         final Map<String, Object> failed = LoomGlobalWorldDataReadiness.snapshotMap(c, good, 0L, now);
         assertFalse((Boolean) failed.get("ready"));

@@ -99,7 +99,12 @@ public final class LoomGlobalWorldDataReadiness {
             if (newCommit) {
                 lastSuccessMs = System.currentTimeMillis();
             }
-            lastError = "";
+            // last_error is a global observation. A success on one target must not erase the
+            // error of another target that is still redirty/unconfirmed (which previously left
+            // PR A ready=false with an empty last_error). Clear it only when all failures clear.
+            if (REDIRTY_TARGETS.isEmpty() && UNCONFIRMED_TARGETS.isEmpty()) {
+                lastError = "";
+            }
         }
     }
 
