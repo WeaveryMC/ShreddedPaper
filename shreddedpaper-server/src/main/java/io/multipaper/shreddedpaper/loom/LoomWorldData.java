@@ -1518,7 +1518,10 @@ public final class LoomWorldData {
                 && !remoteVersion.checksum().equals(applied.checksum())) {
             return false;
         }
-        quarantineLocal(target);
+        if (!quarantineLocal(target)) {
+            throw failRestore(target, marker, "local_quarantine_failed",
+                    "unable to preserve divergent local copy before restoring confirmed remote");
+        }
         LOGGER.warn("LOOM_WORLD_DATA_RESTORE_LOCAL_DIVERGED world={}{} reason=unpublished_or_partial_local markerVersion={} markerChecksum={} localChecksum={} remoteVersion={} remoteChecksum={} action=quarantine_local_restore_confirmed_remote",
                 target.world(), logName(target), applied.version(), applied.checksum(), localChecksum,
                 remoteVersion.version(), remoteVersion.checksum());
@@ -1721,22 +1724,30 @@ public final class LoomWorldData {
         }
     }
 
-    private static void quarantineLocal(Target target) {
+    /**
+     * Copies the current local file to a unique quarantine sibling. Returns false when the copy
+     * or its durability sync fails; recovery callers must fail closed instead of replacing the
+     * only local copy after an unsuccessful quarantine.
+     */
+    private static boolean quarantineLocal(Target target) {
         try {
             final Path file = target.file();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-                return;
+                return true;
             }
             final Path quarantine = file.resolveSibling(file.getFileName().toString()
-                    + ".loom-quarantine-" + System.currentTimeMillis());
+                    + ".loom-quarantine-" + System.currentTimeMillis() + "-"
+                    + UUID.randomUUID().toString().substring(0, 8));
             Files.copy(file, quarantine, StandardCopyOption.REPLACE_EXISTING);
             forceFile(quarantine);
             forceDirectory(quarantine.getParent());
             LOGGER.warn("LOOM_WORLD_DATA_LOCAL_QUARANTINED world={} name={} quarantine={}",
                     target.world(), target.name(), quarantine.getFileName());
+            return true;
         } catch (IOException | RuntimeException failure) {
-            LOGGER.warn("LOOM_WORLD_DATA_LOCAL_QUARANTINE_FAILED world={} name={} error={}",
+            LOGGER.error("LOOM_WORLD_DATA_LOCAL_QUARANTINE_FAILED world={} name={} error={}",
                     target.world(), target.name(), failure.toString());
+            return false;
         }
     }
 

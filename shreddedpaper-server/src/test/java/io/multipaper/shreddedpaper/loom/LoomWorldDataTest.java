@@ -35,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
@@ -485,6 +486,31 @@ final class LoomWorldDataTest {
         }
         assertNotNull(quarantine);
         assertArrayEquals(unconfirmed, Files.readAllBytes(quarantine));
+    }
+
+    @Test
+    void restoreFailsClosedWhenQuarantineCannotPreserveDivergentLocal() throws Exception {
+        Path level = levelFile();
+        byte[] confirmed = "level-confirmed".getBytes(StandardCharsets.UTF_8);
+        byte[] unpublished = "level-unpublished".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, confirmed);
+        LoomWorldData.Settings settings = settings(false);
+        assertTrue(LoomWorldData.publishLevelData(level, confirmed, settings));
+        Files.write(level, unpublished);
+        LoomWorldData.DataVersion before = LoomWorldData.inspectMarker(
+                LoomWorldData.markerPath(level), settings).version();
+
+        Files.setPosixFilePermissions(temporary, PosixFilePermissions.fromString("r-x------"));
+        try {
+            assertThrows(IllegalStateException.class,
+                    () -> LoomWorldData.restoreBeforeWorldLoad(level, config(false)),
+                    "an unsuccessful quarantine must not be followed by overwriting the only local copy");
+            assertArrayEquals(unpublished, Files.readAllBytes(level));
+            assertEquals(before, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version());
+            assertArrayEquals(confirmed, authority.record(NAME).payload);
+        } finally {
+            Files.setPosixFilePermissions(temporary, PosixFilePermissions.fromString("rwx------"));
+        }
     }
 
     @Test
