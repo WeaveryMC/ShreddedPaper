@@ -136,8 +136,9 @@ class LoomGlobalWorldDataReadinessTest {
         final Map<String, Object> fb = LoomGlobalWorldDataReadiness.snapshotMap(fallback, good, 0L, now);
         assertFalse((Boolean) ((Map<?, ?>) fb.get("compat")).get("strict"));
         assertFalse((Boolean) fb.get("config_ok"));
-        // No build commit => never ready.
+        // No valid build commit (override explicitly invalid so a generated test resource cannot make it ready).
         LoomGlobalWorldDataReadiness.resetForTests();
+        LoomGlobalWorldDataReadiness.setRuntimeCommitForTests("not-a-commit");
         LoomGlobalWorldDataReadiness.setLeaseForTests(good, 0L);
         LoomGlobalWorldDataReadiness.markStartupReady();
         LoomGlobalWorldDataReadiness.recordPublishSuccess("w8-lab", "level.dat");
@@ -250,5 +251,28 @@ class LoomGlobalWorldDataReadinessTest {
         badToken.readinessListen = "127.0.0.1:0";
         badToken.readinessTokenFile = tempDir.resolve("missing").toString();
         assertThrows(IllegalStateException.class, () -> LoomGlobalWorldDataReadinessServer.startIfEnabled(badToken));
+    }
+
+    @Test
+    void runtimeCommitSourcePrecedence() {
+        final String a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        final String b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        final String c = "cccccccccccccccccccccccccccccccccccccccc";
+        assertTrue(a.equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit(a, b, c)));
+        assertTrue(b.equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit("", b, c)));
+        assertTrue(c.equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit(null, "not-a-commit", c)));
+        assertTrue("".equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit("", "", "short")));
+        assertTrue("".equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit(null, null, null)));
+    }
+
+    @Test
+    void generatedCommitResourceWhenPresentIs40Hex() throws Exception {
+        try (java.io.InputStream input = LoomGlobalWorldDataReadiness.class.getClassLoader()
+                .getResourceAsStream("META-INF/loom-runtime-commit.txt")) {
+            if (input != null) {
+                final String commit = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+                assertTrue(commit.matches("[0-9a-f]{40}"), "generated commit resource must be 40-hex: " + commit);
+            }
+        }
     }
 }
