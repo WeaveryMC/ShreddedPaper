@@ -290,6 +290,19 @@ public final class LoomGlobalWorldDataReadiness {
         if (override != null && !override.isBlank()) {
             return override.trim();
         }
+        // The paperclip runtime does not expose the nested server jar manifest to the
+        // classloader, so prefer the build-generated resource embedded in server resources.
+        try (InputStream input = LoomGlobalWorldDataReadiness.class.getClassLoader()
+                .getResourceAsStream("META-INF/loom-runtime-commit.txt")) {
+            if (input != null) {
+                final String resourceCommit = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+                if (resourceCommit.matches("[0-9a-f]{40}")) {
+                    return resourceCommit;
+                }
+            }
+        } catch (Exception failure) {
+            // fall through to manifest if resource unavailable
+        }
         try {
             final CodeSource source = LoomGlobalWorldDataReadiness.class.getProtectionDomain().getCodeSource();
             if (source == null || source.getLocation() == null) {

@@ -101,7 +101,7 @@
  tasks.withType<io.papermc.paperweight.tasks.CreateBundlerJar>().configureEach {
      extraManifestMainAttributes = mapOf(
          "Enable-Native-Access" to "ALL-UNNAMED",
-@@ -381,5 +_,35 @@
+@@ -381,5 +_,44 @@
  tasks.registerRunTask("runPaperclip") {
      description = "Spin up a test server from the Mojang mapped Paperclip jar"
      classpath(tasks.createPaperclipJar.flatMap { it.outputZip })
@@ -136,5 +136,14 @@
 +                path = "plugin.yml"
 +            }
 +        }
++    }
++}
++
++tasks.named<ProcessResources>("processResources") {
++    doLast {
++        val commitGit = Git(rootProject.layout.projectDirectory.path)
++        val commitFile = destinationDir.resolve("META-INF/loom-runtime-commit.txt")
++        commitFile.parentFile.mkdirs()
++        commitFile.writeText(commitGit.exec(providers, "rev-parse", "HEAD").get().trim() + "\n")
 +    }
 +}
