@@ -287,10 +287,12 @@ public final class LoomGlobalWorldDataReadiness {
 
     private static String runtimeCommit() {
         final String override = runtimeCommitOverride;
-        final String resourceCommit;
+        String resourceCommit = "";
         try (InputStream input = LoomGlobalWorldDataReadiness.class.getClassLoader()
                 .getResourceAsStream("META-INF/loom-runtime-commit.txt")) {
-            resourceCommit = input == null ? "" : new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (input != null) {
+                resourceCommit = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+            }
         } catch (Exception failure) {
             resourceCommit = "";
         }
