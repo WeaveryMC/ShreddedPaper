@@ -1230,6 +1230,18 @@ public final class LoomWorldData {
                     settings.world(), name, current.operationId(), version.version(), version.sequence());
             return Resolution.resolved(version);
         }
+        // A commit can time out before the server applies it. In that case the durable head
+        // remains at exactly the pending operation's previousSequence (with the prior operation's
+        // id). Retry the same operationId and payload; the WorldStore commit is idempotent by
+        // operationId, so a retry either applies once or returns the already-applied receipt.
+        // Only treat a different/advanced head as a terminal conflict.
+        if (!receipt.operationId().equals(current.operationId())
+                && version.sequence() == current.previousSequence()) {
+            LOGGER.info("LOOM_WORLD_DATA_PUBLISH_PENDING_RETRY world={} name={} operation={} previousSequence={} currentVersion={} currentSequence={}",
+                    settings.world(), name, current.operationId(), current.previousSequence(),
+                    receipt.version(), receipt.sequence());
+            return retryPendingCommit(client, settings, epoch, current, name);
+        }
         LOGGER.error("LOOM_WORLD_DATA_PUBLISH_CONFLICT world={} name={} reason=pending_not_head operation={} currentVersion={} currentSequence={}",
                 settings.world(), name, current.operationId(), receipt.version(), receipt.sequence());
         return Resolution.conflict();
@@ -1357,6 +1369,16 @@ public final class LoomWorldData {
                         target.world(), logName(target), remoteVersion.version(), remoteVersion.checksum());
                 return;
             }
+            // Failed saves/shutdown can write a newer local file without advancing its marker
+            // (for example Minecraft writes level.dat before afterSaveAll, while afterSaveAll
+            // skips publishing when super.saveAllChunks reports failure). The remote head is
+            // still the confirmed version at (or ahead of) the marker. Preserve the divergent
+            // local bytes in quarantine and restore the confirmed remote payload; confirmed data
+            // is never discarded and marker-ahead/remote-conflict cases remain fail-closed.
+            if (recoverDivergedLocalFromConfirmedRemote(target, settings, markerPath, marker,
+                    localChecksum, remoteVersion, remotePayload)) {
+                return;
+            }
             quarantineLocal(target);
             throw failRestore(target, marker, "local_corrupt",
                     "localChecksum=" + localChecksum + " markerChecksum=" + applied.checksum());
@@ -1472,6 +1494,39 @@ public final class LoomWorldData {
             return false;
         }
         return marker.state() == MarkerState.ABSENT || localChecksum.equals(marker.version().checksum());
+    }
+
+    /**
+     * Recover a divergent local copy only when the validated remote head is confirmed at or
+     * ahead of the local marker. The divergent local bytes are copied to quarantine first; the
+     * confirmed remote payload is then restored atomically. A marker ahead of remote, a
+     * same-version differing remote, an invalid marker, or unavailable/invalid remote remain
+     * fail-closed.
+     */
+    private static boolean recoverDivergedLocalFromConfirmedRemote(Target target, Settings settings,
+                                                                  Path markerPath, MarkerCheck marker,
+                                                                  String localChecksum, DataVersion remoteVersion,
+                                                                  byte[] remotePayload) throws IOException {
+        final DataVersion applied = marker.version();
+        if (remoteVersion == null) {
+            return false;
+        }
+        if (remoteVersion.version() < applied.version()) {
+            return false;
+        }
+        if (remoteVersion.version() == applied.version()
+                && !remoteVersion.checksum().equals(applied.checksum())) {
+            return false;
+        }
+        quarantineLocal(target);
+        LOGGER.warn("LOOM_WORLD_DATA_RESTORE_LOCAL_DIVERGED world={}{} reason=unpublished_or_partial_local markerVersion={} markerChecksum={} localChecksum={} remoteVersion={} remoteChecksum={} action=quarantine_local_restore_confirmed_remote",
+                target.world(), logName(target), applied.version(), applied.checksum(), localChecksum,
+                remoteVersion.version(), remoteVersion.checksum());
+        applyRestored(target, settings, markerPath, remoteVersion, remotePayload);
+        LOGGER.info("LOOM_WORLD_DATA_RESTORED world={}{} version={} sequence={} checksum={} size={} epoch={} previousVersion={} recoveredLocalDivergence=true",
+                target.world(), logName(target), remoteVersion.version(), remoteVersion.sequence(),
+                remoteVersion.checksum(), remotePayload.length, remoteVersion.writtenEpoch(), applied.version());
+        return true;
     }
 
     private static IllegalStateException failRestore(Target target, MarkerCheck marker, String reason,
@@ -1667,9 +1722,6 @@ public final class LoomWorldData {
     }
 
     private static void quarantineLocal(Target target) {
-        if (target.levelData()) {
-            return;
-        }
         try {
             final Path file = target.file();
             if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
@@ -1679,6 +1731,7 @@ public final class LoomWorldData {
                     + ".loom-quarantine-" + System.currentTimeMillis());
             Files.copy(file, quarantine, StandardCopyOption.REPLACE_EXISTING);
             forceFile(quarantine);
+            forceDirectory(quarantine.getParent());
             LOGGER.warn("LOOM_WORLD_DATA_LOCAL_QUARANTINED world={} name={} quarantine={}",
                     target.world(), target.name(), quarantine.getFileName());
         } catch (IOException | RuntimeException failure) {

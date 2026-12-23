@@ -249,6 +249,74 @@ final class LoomWorldDataTest {
     }
 
     @Test
+    void publishTimeoutBeforeCommitWithExistingHeadRetriesSameOperation() throws Exception {
+        Path level = levelFile();
+        byte[] confirmed = "level-confirmed-v1".getBytes(StandardCharsets.UTF_8);
+        byte[] unpublished = "level-unpublished-v2".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, confirmed);
+        LoomWorldData.Settings settings = settings(false);
+        assertTrue(LoomWorldData.publishLevelData(level, confirmed, settings));
+        assertEquals(1, authority.appliedCommits.get());
+
+        Files.write(level, unpublished);
+        authority.failCommit(Status.Code.DEADLINE_EXCEEDED, false);
+        assertFalse(LoomWorldData.publishLevelData(level, unpublished, settings));
+        assertEquals(2, authority.commitAttempts.size());
+        CommitWorldDataRequest timedOut = authority.commitAttempts.get(1);
+        UUID operation = uuid(timedOut.getOperationId());
+        assertEquals(1L, timedOut.getPreviousSequence());
+        assertEquals(1L, authority.record(NAME).receipt.getSequence(),
+                "the injected timeout must leave the durable head at previousSequence");
+        assertEquals(1L, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().version());
+
+        authority.clearCommitFailure();
+        assertTrue(LoomWorldData.publishLevelData(level, unpublished, settings),
+                "the same save must retry the pending operation instead of failing forever");
+        assertEquals(3, authority.commitAttempts.size());
+        CommitWorldDataRequest retry = authority.commitAttempts.get(2);
+        assertEquals(operation, uuid(retry.getOperationId()));
+        assertEquals(timedOut.getPreviousSequence(), retry.getPreviousSequence());
+        assertArrayEquals(unpublished, retry.getPayload().toByteArray());
+        assertEquals(2, authority.appliedCommits.get(), "the retry must apply the pending operation only once");
+        LoomWorldData.MarkerCheck marker = LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings);
+        assertEquals(2L, marker.version().version());
+        assertEquals(2L, marker.version().sequence());
+        assertEquals(LoomWorldData.sha256Hex(unpublished), marker.version().checksum());
+
+        assertTrue(LoomWorldData.publishLevelData(level, unpublished, settings));
+        assertEquals(3, authority.commitAttempts.size(), "an already-current save must not commit again");
+        assertEquals(2, authority.appliedCommits.get());
+    }
+
+    @Test
+    void publishTimeoutAfterCommitWithExistingHeadResolvesWithoutDuplicateCommit() throws Exception {
+        Path level = levelFile();
+        byte[] confirmed = "level-confirmed-v1".getBytes(StandardCharsets.UTF_8);
+        byte[] unpublished = "level-unpublished-v2".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, confirmed);
+        LoomWorldData.Settings settings = settings(false);
+        assertTrue(LoomWorldData.publishLevelData(level, confirmed, settings));
+        assertEquals(1, authority.appliedCommits.get());
+
+        Files.write(level, unpublished);
+        authority.failCommit(Status.Code.DEADLINE_EXCEEDED, true);
+        assertFalse(LoomWorldData.publishLevelData(level, unpublished, settings));
+        assertEquals(2, authority.commitAttempts.size());
+        assertEquals(2, authority.appliedCommits.get());
+        assertEquals(1L, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().version());
+
+        authority.clearCommitFailure();
+        assertTrue(LoomWorldData.publishLevelData(level, unpublished, settings));
+        assertEquals(2, authority.commitAttempts.size(),
+                "an already-applied pending operation must resolve by reading, not recommit");
+        assertEquals(2, authority.appliedCommits.get());
+        LoomWorldData.MarkerCheck marker = LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings);
+        assertEquals(2L, marker.version().version());
+        assertEquals(2L, marker.version().sequence());
+        assertEquals(LoomWorldData.sha256Hex(unpublished), marker.version().checksum());
+    }
+
+    @Test
     void restoreOfflineSidecarCanFallbackOnlyWhenEnabled() throws Exception {
         Path level = levelFile();
         byte[] payload = "offline-level".getBytes(StandardCharsets.UTF_8);
@@ -314,7 +382,7 @@ final class LoomWorldDataTest {
     }
 
     @Test
-    void restoreLocalAheadCorruptAndSameVersionConflictFailClosed() throws Exception {
+    void restoreLocalAheadFailsClosedAndUnpublishedLocalRecovers() throws Exception {
         Path level = levelFile();
         byte[] payload = "level-one".getBytes(StandardCharsets.UTF_8);
         authority.putRemote(NAME, payload, "node-b");
@@ -333,9 +401,16 @@ final class LoomWorldDataTest {
         LoomWorldData.writeMarker(LoomWorldData.markerPath(level), settings, markerV1);
         byte[] corrupt = "corrupt-local-level".getBytes(StandardCharsets.UTF_8);
         Files.write(level, corrupt);
-        assertThrows(IllegalStateException.class, () -> LoomWorldData.restoreBeforeWorldLoad(level, config(true)));
-        assertArrayEquals(corrupt, Files.readAllBytes(level));
+        assertDoesNotThrow(() -> LoomWorldData.restoreBeforeWorldLoad(level, config(true)));
+        assertArrayEquals(payload, Files.readAllBytes(level));
         assertEquals(markerV1, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version());
+        Path quarantine = null;
+        try (var files = Files.list(temporary)) {
+            quarantine = files.filter(path -> path.getFileName().toString().startsWith("level.dat.loom-quarantine-"))
+                    .findFirst().orElse(null);
+        }
+        assertNotNull(quarantine, "divergent local level.dat must be preserved before confirmed remote is restored");
+        assertArrayEquals(corrupt, Files.readAllBytes(quarantine));
 
         Files.write(level, payload);
         byte[] conflicting = "same-version-different-payload".getBytes(StandardCharsets.UTF_8);
@@ -343,6 +418,73 @@ final class LoomWorldDataTest {
         assertThrows(IllegalStateException.class, () -> LoomWorldData.restoreBeforeWorldLoad(level, config(false)));
         assertArrayEquals(payload, Files.readAllBytes(level));
         assertEquals(markerV1, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version());
+    }
+
+    @Test
+    void restoreRecoversUnpublishedLocalAfterFailedSaveAndQuarantinesIt() throws Exception {
+        Path level = levelFile();
+        byte[] confirmed = "level-confirmed".getBytes(StandardCharsets.UTF_8);
+        byte[] unpublished = "level-written-by-failed-save".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, confirmed);
+        LoomWorldData.Settings settings = settings(false);
+        assertTrue(LoomWorldData.publishLevelData(level, confirmed, settings));
+
+        Files.write(level, unpublished);
+        assertFalse(LoomWorldData.afterSaveAll(level, config(false), true, false));
+        assertEquals(LoomWorldData.MarkerState.VALID,
+                LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).state());
+        assertEquals(1L, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().version());
+        assertArrayEquals(unpublished, Files.readAllBytes(level));
+
+        assertDoesNotThrow(() -> LoomWorldData.restoreBeforeWorldLoad(level, config(false)));
+        assertArrayEquals(confirmed, Files.readAllBytes(level), "confirmed remote must win after a failed save");
+        assertEquals(1L, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().version());
+        assertArrayEquals(confirmed, authority.record(NAME).payload);
+        Path quarantine = null;
+        try (var files = Files.list(temporary)) {
+            quarantine = files.filter(path -> path.getFileName().toString().startsWith("level.dat.loom-quarantine-"))
+                    .findFirst().orElse(null);
+        }
+        assertNotNull(quarantine, "the failed-save local copy must be quarantined, not silently deleted");
+        assertArrayEquals(unpublished, Files.readAllBytes(quarantine));
+
+        byte[] partial = "partial".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, partial);
+        assertDoesNotThrow(() -> LoomWorldData.restoreBeforeWorldLoad(level, config(false)));
+        assertArrayEquals(confirmed, Files.readAllBytes(level));
+    }
+
+    @Test
+    void restartAfterTimeoutRecoversConfirmedRemoteAndQuarantinesUnconfirmedLocal() throws Exception {
+        Path level = levelFile();
+        byte[] confirmed = "level-confirmed-v1".getBytes(StandardCharsets.UTF_8);
+        byte[] unconfirmed = "level-unconfirmed-v2".getBytes(StandardCharsets.UTF_8);
+        Files.write(level, confirmed);
+        LoomWorldData.Settings settings = settings(false);
+        assertTrue(LoomWorldData.publishLevelData(level, confirmed, settings));
+
+        Files.write(level, unconfirmed);
+        authority.failCommit(Status.Code.DEADLINE_EXCEEDED, false);
+        assertFalse(LoomWorldData.publishLevelData(level, unconfirmed, settings));
+        assertEquals(2, authority.commitAttempts.size());
+        assertEquals(1, authority.appliedCommits.get());
+        assertEquals(1L, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().version());
+        assertArrayEquals(unconfirmed, Files.readAllBytes(level));
+
+        // A process restart clears in-memory pending state and lease keepers; marker/local on disk
+        // are intentionally left as the failed save left them.
+        LoomWorldData.resetForTests();
+        assertDoesNotThrow(() -> LoomWorldData.restoreBeforeWorldLoad(level, config(false)));
+        assertArrayEquals(confirmed, Files.readAllBytes(level));
+        assertEquals(1L, LoomWorldData.inspectMarker(LoomWorldData.markerPath(level), settings).version().version());
+        assertArrayEquals(confirmed, authority.record(NAME).payload);
+        Path quarantine = null;
+        try (var files = Files.list(temporary)) {
+            quarantine = files.filter(path -> path.getFileName().toString().startsWith("level.dat.loom-quarantine-"))
+                    .findFirst().orElse(null);
+        }
+        assertNotNull(quarantine);
+        assertArrayEquals(unconfirmed, Files.readAllBytes(quarantine));
     }
 
     @Test
