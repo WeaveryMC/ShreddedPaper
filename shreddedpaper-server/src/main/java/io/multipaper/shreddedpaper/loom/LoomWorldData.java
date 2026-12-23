@@ -1507,6 +1507,12 @@ public final class LoomWorldData {
                                                                   Path markerPath, MarkerCheck marker,
                                                                   String localChecksum, DataVersion remoteVersion,
                                                                   byte[] remotePayload) throws IOException {
+        // Level data is written by the server before afterSaveAll can skip publication on a failed
+        // save, so a divergent level.dat is a normal failed-save/shutdown artifact. SavedData keeps
+        // its existing fail-closed conflict behavior (its own .loom-backup compatibility remains).
+        if (!target.levelData()) {
+            return false;
+        }
         final DataVersion applied = marker.version();
         if (remoteVersion == null) {
             return false;
