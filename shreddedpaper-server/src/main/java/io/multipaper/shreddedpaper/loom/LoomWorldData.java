@@ -174,6 +174,8 @@ public final class LoomWorldData {
         if (config == null) {
             return;
         }
+        LoomGlobalWorldDataReadinessServer.startIfEnabled(config);
+        LoomGlobalWorldDataReadiness.markStartupRestoring();
         if (config.standbyEnabled) {
             // t21 Option A standby gate: pause before any WorldData/SavedData restore, level data
             // read, MinecraftServer construction, level load, WorldStore restore or authority RPC.
@@ -181,12 +183,14 @@ public final class LoomWorldData {
                 LoomStandbyGate.awaitActivation(config, access.getLevelPath(LevelResource.ROOT));
             } catch (RuntimeException failure) {
                 LoomStandbyGate.markFailed();
+                LoomGlobalWorldDataReadiness.markStartupFailed(failure.toString());
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=activation_gate error={}",
                         config.nodeId, failure.toString());
                 throw failure;
             }
         }
         if (!config.worldDataEnabled) {
+            LoomGlobalWorldDataReadiness.markStartupReady();
             return;
         }
         try {
@@ -199,7 +203,9 @@ public final class LoomWorldData {
                 restoreOverworldSavedDataForStartup(access.getLevelPath(LevelResource.ROOT), config);
             }
             // ShreddedPaper end
+            LoomGlobalWorldDataReadiness.markStartupReady();
         } catch (IOException failure) {
+            LoomGlobalWorldDataReadiness.markStartupFailed(failure.toString());
             if (config.standbyEnabled) {
                 LoomStandbyGate.markFailed();
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=main_restore error={}",
@@ -207,6 +213,7 @@ public final class LoomWorldData {
             }
             throw new UncheckedIOException("Loom WorldData restore failed; refusing to read level.dat", failure);
         } catch (RuntimeException failure) {
+            LoomGlobalWorldDataReadiness.markStartupFailed(failure.toString());
             if (config.standbyEnabled) {
                 LoomStandbyGate.markFailed();
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=main_restore error={}",
@@ -744,6 +751,7 @@ public final class LoomWorldData {
                 LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={}{} reason=max_pending_publishes depth={} coalesced={} rejected={}",
                         target.world(), logName(target), PENDING_CAPTURES.size(), coalescedPublishes,
                         rejectedPublishes);
+                LoomGlobalWorldDataReadiness.recordQueueRejected(target.world(), target.name(), "max_pending_publishes");
                 return null;
             }
             if (!flush && nextBytes > worldSettings.maxPendingBytes()) {
@@ -751,6 +759,7 @@ public final class LoomWorldData {
                 LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={}{} reason=max_pending_bytes pendingBytes={} nextBytes={} coalesced={} rejected={}",
                         target.world(), logName(target), pendingPublishBytes, nextBytes, coalescedPublishes,
                         rejectedPublishes);
+                LoomGlobalWorldDataReadiness.recordQueueRejected(target.world(), target.name(), "max_pending_bytes");
                 return null;
             }
             final CompletableFuture<Boolean> completion = previous == null
@@ -993,13 +1002,22 @@ public final class LoomWorldData {
         final Settings settings = baseSettings.withWorld(target.world());
         final Object lock = PUBLISH_LOCKS.computeIfAbsent(pendingKey(settings, target.name()), ignored -> new Object());
         synchronized (lock) {
+            final boolean result;
             try {
-                return publishLocked(target, payload, settings);
+                result = publishLocked(target, payload, settings);
             } catch (RuntimeException failure) {
                 LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={}{} reason=unexpected error={}",
                         target.world(), logName(target), failure.toString(), failure);
+                LoomGlobalWorldDataReadiness.recordPublishFailure(target.world(), target.name(), false, failure.toString());
                 return false;
             }
+            if (result) {
+                LoomGlobalWorldDataReadiness.recordPublishSuccess(target.world(), target.name());
+            } else {
+                final boolean unconfirmed = PENDING_PUBLISHES.containsKey(pendingKey(settings, target.name()));
+                LoomGlobalWorldDataReadiness.recordPublishFailure(target.world(), target.name(), unconfirmed, "publish failed");
+            }
+            return result;
         }
     }
 
@@ -1862,8 +1880,40 @@ public final class LoomWorldData {
         return list;
     }
 
+    static Lease readinessLease(String world) {
+        synchronized (LEASE_LOCK) {
+            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
+                if (keeper.world().equals(world)) {
+                    return keeper.currentLease();
+                }
+            }
+            return null;
+        }
+    }
+
+    static long readinessLeaseLostCount(String world) {
+        long lost = 0L;
+        synchronized (LEASE_LOCK) {
+            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
+                if (keeper.world().equals(world)) {
+                    lost += keeper.lostCount();
+                }
+            }
+        }
+        return lost;
+    }
+
+    static int readinessPendingCount() {
+        int pending = PENDING_PUBLISHES.size();
+        synchronized (QUEUE_LOCK) {
+            pending += PENDING_CAPTURES.size() + inFlightPublishes;
+        }
+        return pending;
+    }
+
     /** Stops the WorldData anchor keepers and drops any queued asynchronous captures at exit. */
     public static void shutdown() {
+        LoomGlobalWorldDataReadinessServer.stop();
         final int queuedDropped;
         synchronized (QUEUE_LOCK) {
             if (shuttingDown) {

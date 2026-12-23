@@ -209,6 +209,18 @@ final class LoomWorldDataLeaseKeeper implements AutoCloseable {
         return this.current;
     }
 
+    String world() {
+        return this.settings.world();
+    }
+
+    synchronized Lease currentLease() {
+        return this.current;
+    }
+
+    synchronized long lostCount() {
+        return this.lostCount;
+    }
+
     synchronized long lostCountForTests() {
         return this.lostCount;
     }

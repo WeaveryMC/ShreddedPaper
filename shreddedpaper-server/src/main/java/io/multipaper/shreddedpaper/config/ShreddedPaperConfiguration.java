@@ -136,6 +136,12 @@ public class ShreddedPaperConfiguration extends ConfigurationPart {
                 4 is the default and allows save-all flush bursts to overlap their per-file RPCs.
                 """)
         public int worldDataPublishThreads = 4;
+        @Comment("Enable the read-only loopback PR A GlobalWorldDataReadiness HTTP endpoint. Default false; loopback bind only, bearer token file required, no writes.")
+        public boolean readinessEnabled = false;
+        @Comment("Loopback listen address for readiness HTTP (host:port, e.g. 127.0.0.1:25100; port 0 for tests). Non-loopback is rejected.")
+        public String readinessListen = "127.0.0.1:25100";
+        @Comment("Path to a 32+ character bearer token file owned by the current user with no group/other permissions (0600). Rotation requires restart.")
+        public String readinessTokenFile = "";
         @Comment("""
                 Group online WorldStore chunk writes into per-Region CommitBatch requests (same
                 world/Region/epoch, one bbolt transaction/fsync per batch). Default false keeps
