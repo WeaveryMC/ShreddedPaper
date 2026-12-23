@@ -137,6 +137,7 @@ public final class LoomWorldData {
     private static int maxQueuedPublishes;
     private static volatile CountDownLatch publishDrainGate;
     private static volatile boolean shuttingDown;
+    private static final ThreadLocal<Boolean> LAST_PUBLISH_NEW_COMMIT = ThreadLocal.withInitial(() -> false);
 
     @FunctionalInterface
     interface PayloadValidator {
@@ -174,6 +175,8 @@ public final class LoomWorldData {
         if (config == null) {
             return;
         }
+        LoomGlobalWorldDataReadinessServer.startIfEnabled(config, access.getLevelPath(LevelResource.ROOT));
+        LoomGlobalWorldDataReadiness.markStartupRestoring();
         if (config.standbyEnabled) {
             // t21 Option A standby gate: pause before any WorldData/SavedData restore, level data
             // read, MinecraftServer construction, level load, WorldStore restore or authority RPC.
@@ -181,12 +184,14 @@ public final class LoomWorldData {
                 LoomStandbyGate.awaitActivation(config, access.getLevelPath(LevelResource.ROOT));
             } catch (RuntimeException failure) {
                 LoomStandbyGate.markFailed();
+                LoomGlobalWorldDataReadiness.markStartupFailed(failure.toString());
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=activation_gate error={}",
                         config.nodeId, failure.toString());
                 throw failure;
             }
         }
         if (!config.worldDataEnabled) {
+            LoomGlobalWorldDataReadiness.markStartupReady();
             return;
         }
         try {
@@ -199,7 +204,9 @@ public final class LoomWorldData {
                 restoreOverworldSavedDataForStartup(access.getLevelPath(LevelResource.ROOT), config);
             }
             // ShreddedPaper end
+            LoomGlobalWorldDataReadiness.markStartupReady();
         } catch (IOException failure) {
+            LoomGlobalWorldDataReadiness.markStartupFailed(failure.toString());
             if (config.standbyEnabled) {
                 LoomStandbyGate.markFailed();
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=main_restore error={}",
@@ -207,6 +214,7 @@ public final class LoomWorldData {
             }
             throw new UncheckedIOException("Loom WorldData restore failed; refusing to read level.dat", failure);
         } catch (RuntimeException failure) {
+            LoomGlobalWorldDataReadiness.markStartupFailed(failure.toString());
             if (config.standbyEnabled) {
                 LoomStandbyGate.markFailed();
                 LOGGER.error("LOOM_STANDBY_ACTIVATION_FAILED node={} stage=main_restore error={}",
@@ -744,6 +752,7 @@ public final class LoomWorldData {
                 LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={}{} reason=max_pending_publishes depth={} coalesced={} rejected={}",
                         target.world(), logName(target), PENDING_CAPTURES.size(), coalescedPublishes,
                         rejectedPublishes);
+                LoomGlobalWorldDataReadiness.recordQueueRejected(target.world(), target.name(), "max_pending_publishes");
                 return null;
             }
             if (!flush && nextBytes > worldSettings.maxPendingBytes()) {
@@ -751,6 +760,7 @@ public final class LoomWorldData {
                 LOGGER.warn("LOOM_WORLD_DATA_PUBLISH_QUEUE_REJECTED world={}{} reason=max_pending_bytes pendingBytes={} nextBytes={} coalesced={} rejected={}",
                         target.world(), logName(target), pendingPublishBytes, nextBytes, coalescedPublishes,
                         rejectedPublishes);
+                LoomGlobalWorldDataReadiness.recordQueueRejected(target.world(), target.name(), "max_pending_bytes");
                 return null;
             }
             final CompletableFuture<Boolean> completion = previous == null
@@ -993,13 +1003,24 @@ public final class LoomWorldData {
         final Settings settings = baseSettings.withWorld(target.world());
         final Object lock = PUBLISH_LOCKS.computeIfAbsent(pendingKey(settings, target.name()), ignored -> new Object());
         synchronized (lock) {
+            LAST_PUBLISH_NEW_COMMIT.set(false);
+            final boolean result;
             try {
-                return publishLocked(target, payload, settings);
+                result = publishLocked(target, payload, settings);
             } catch (RuntimeException failure) {
                 LOGGER.error("LOOM_WORLD_DATA_PUBLISH_FAILED world={}{} reason=unexpected error={}",
                         target.world(), logName(target), failure.toString(), failure);
+                LoomGlobalWorldDataReadiness.recordPublishFailure(target.world(), target.name(), false, failure.toString());
                 return false;
             }
+            final boolean newCommit = Boolean.TRUE.equals(LAST_PUBLISH_NEW_COMMIT.get());
+            if (result) {
+                LoomGlobalWorldDataReadiness.recordPublishConfirmed(target.world(), target.name(), newCommit);
+            } else {
+                final boolean unconfirmed = PENDING_PUBLISHES.containsKey(pendingKey(settings, target.name()));
+                LoomGlobalWorldDataReadiness.recordPublishFailure(target.world(), target.name(), unconfirmed, "publish failed");
+            }
+            return result;
         }
     }
 
@@ -1073,6 +1094,7 @@ public final class LoomWorldData {
                 LOGGER.info("LOOM_WORLD_DATA_PUBLISHED world={}{} version={} sequence={} checksum={} size={} epoch={} resolvedPending=true",
                         target.world(), logName(target), resolvedBase.version(), resolvedBase.sequence(),
                         resolvedBase.checksum(), payload.length, epoch);
+                LAST_PUBLISH_NEW_COMMIT.set(true);
                 return true;
             }
         }
@@ -1171,6 +1193,7 @@ public final class LoomWorldData {
         LOGGER.info("LOOM_WORLD_DATA_PUBLISHED world={}{} version={} sequence={} checksum={} size={} epoch={} previousSequence={}",
                 target.world(), logName(target), committed.version(), committed.sequence(), committed.checksum(),
                 payload.length, epoch, previousSequence);
+        LAST_PUBLISH_NEW_COMMIT.set(true);
         return true;
     }
 
@@ -1862,8 +1885,40 @@ public final class LoomWorldData {
         return list;
     }
 
+    static Lease readinessLease(String world) {
+        synchronized (LEASE_LOCK) {
+            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
+                if (keeper.world().equals(world)) {
+                    return keeper.currentLease();
+                }
+            }
+            return null;
+        }
+    }
+
+    static long readinessLeaseLostCount(String world) {
+        long lost = 0L;
+        synchronized (LEASE_LOCK) {
+            for (LoomWorldDataLeaseKeeper keeper : LEASE_KEEPERS.values()) {
+                if (keeper.world().equals(world)) {
+                    lost += keeper.lostCount();
+                }
+            }
+        }
+        return lost;
+    }
+
+    static int readinessPendingCount() {
+        int pending = PENDING_PUBLISHES.size();
+        synchronized (QUEUE_LOCK) {
+            pending += PENDING_CAPTURES.size() + inFlightPublishes;
+        }
+        return pending;
+    }
+
     /** Stops the WorldData anchor keepers and drops any queued asynchronous captures at exit. */
     public static void shutdown() {
+        LoomGlobalWorldDataReadinessServer.stop();
         final int queuedDropped;
         synchronized (QUEUE_LOCK) {
             if (shuttingDown) {
@@ -1998,6 +2053,17 @@ public final class LoomWorldData {
     private record PendingCapture(String key, Target target, byte[] payload, Settings settings,
                                   CompletableFuture<Boolean> completion, boolean flush,
                                   long flushWaitBudgetMillis) {
+    }
+
+    record ReadinessQueueSnapshot(int queueDepth, long pendingBytes, int inFlightPublishes,
+                                  int queuedFlushPublishes, long rejectedPublishes, long coalescedPublishes) {
+    }
+
+    static ReadinessQueueSnapshot readinessQueueSnapshot() {
+        synchronized (QUEUE_LOCK) {
+            return new ReadinessQueueSnapshot(PENDING_CAPTURES.size(), pendingPublishBytes, inFlightPublishes,
+                    queuedFlushPublishes, rejectedPublishes, coalescedPublishes);
+        }
     }
 
     record PublishQueueSnapshot(int activeWorkers, int inFlightPublishes, int inFlightFlushPublishes,
