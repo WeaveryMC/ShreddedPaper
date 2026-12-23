@@ -264,4 +264,15 @@ class LoomGlobalWorldDataReadinessTest {
         assertTrue("".equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit("", "", "short")));
         assertTrue("".equals(LoomGlobalWorldDataReadiness.resolveRuntimeCommit(null, null, null)));
     }
+
+    @Test
+    void generatedCommitResourceWhenPresentIs40Hex() throws Exception {
+        try (java.io.InputStream input = LoomGlobalWorldDataReadiness.class.getClassLoader()
+                .getResourceAsStream("META-INF/loom-runtime-commit.txt")) {
+            if (input != null) {
+                final String commit = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+                assertTrue(commit.matches("[0-9a-f]{40}"), "generated commit resource must be 40-hex: " + commit);
+            }
+        }
+    }
 }

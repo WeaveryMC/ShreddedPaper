@@ -302,7 +302,8 @@ public final class LoomGlobalWorldDataReadiness {
             if (source != null && source.getLocation() != null) {
                 try (InputStream input = source.getLocation().openStream()) {
                     final Manifest manifest = new Manifest(input);
-                    final String commit = manifest.getMainAttributes().getValue("Git-Commit");
+                    String commit = manifest.getMainAttributes().getValue("Loom-Git-Commit");
+                    if (commit == null) commit = manifest.getMainAttributes().getValue("Git-Commit");
                     manifestCommit = commit == null ? "" : commit.trim();
                 }
             }
