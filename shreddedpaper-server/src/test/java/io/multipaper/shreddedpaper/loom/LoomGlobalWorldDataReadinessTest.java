@@ -83,6 +83,9 @@ class LoomGlobalWorldDataReadinessTest {
         assertTrue("READY".equals(map.get("startup_state")));
         assertTrue(Long.valueOf(2L).equals(map.get("lease_lost_count")));
         assertTrue(((Number) map.get("pid")).longValue() > 0L);
+        for (String key : new String[]{"queue_depth", "pending_bytes", "in_flight_publishes", "queued_flush_publishes", "rejected_publishes", "coalesced_publishes"}) {
+            assertNotNull(map.get(key), "P0 field " + key);
+        }
         assertNotNull(map.get("instance_id"));
         assertTrue(((Map<?, ?>) map.get("config")).get("world_data_enabled").equals(true));
         final Map<?, ?> compat = (Map<?, ?>) map.get("compat");
@@ -139,6 +142,67 @@ class LoomGlobalWorldDataReadinessTest {
         LoomGlobalWorldDataReadiness.markStartupReady();
         LoomGlobalWorldDataReadiness.recordPublishSuccess("w8-lab", "level.dat");
         assertFalse((Boolean) LoomGlobalWorldDataReadiness.snapshotMap(c, good, 0L, now).get("ready"));
+    }
+
+
+    @Test
+    void confirmedPublishWithoutNewCommitDoesNotAdvanceLastSuccessAndRestartClears() {
+        LoomGlobalWorldDataReadiness.setRuntimeCommitForTests(COMMIT);
+        LoomGlobalWorldDataReadiness.setLeaseForTests(lease(7L, "node-a", Instant.now().plusSeconds(60)), 0L);
+        final ShreddedPaperConfiguration.Loom c = config();
+        LoomGlobalWorldDataReadiness.markStartupReady();
+        LoomGlobalWorldDataReadiness.recordPublishConfirmed("w8-lab", "level.dat", false);
+        final Map<String, Object> skipped = LoomGlobalWorldDataReadiness.snapshot(c);
+        assertTrue(Long.valueOf(0L).equals(skipped.get("last_success_ms")));
+        assertFalse((Boolean) skipped.get("ready"));
+        LoomGlobalWorldDataReadiness.recordPublishSuccess("w8-lab", "level.dat");
+        assertTrue(((Long) LoomGlobalWorldDataReadiness.snapshot(c).get("last_success_ms")) > 0L);
+        LoomGlobalWorldDataReadiness.markStartupRestoring();
+        final Map<String, Object> restarted = LoomGlobalWorldDataReadiness.snapshot(c);
+        assertTrue(Long.valueOf(0L).equals(restarted.get("last_success_ms")));
+        assertIntegerOneOrZero(restarted.get("redirty"));
+        assertFalse((Boolean) restarted.get("ready"));
+    }
+
+    private static void assertIntegerOneOrZero(Object value) {
+        final int actual = ((Number) value).intValue();
+        assertTrue(actual == 0 || actual == 1, "unexpected count " + value);
+    }
+
+    @Test
+    void tokenMustBe0600OutsideWorldAndNotSymlink() throws Exception {
+        LoomGlobalWorldDataReadiness.setRuntimeCommitForTests(COMMIT);
+        LoomGlobalWorldDataReadiness.setLeaseForTests(lease(7L, "node-a", Instant.now().plusSeconds(60)), 0L);
+        LoomGlobalWorldDataReadiness.markStartupReady();
+        LoomGlobalWorldDataReadiness.recordPublishSuccess("w8-lab", "level.dat");
+        final ShreddedPaperConfiguration.Loom c = config();
+        c.readinessEnabled = true;
+        c.readinessListen = "127.0.0.1:0";
+        final Path world = tempDir.resolve("world"); Files.createDirectories(world);
+        final Path outside = tempDir.resolve("outside-token");
+        Files.writeString(outside, "0123456789abcdef0123456789abcdef0123456789abcdef", StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(outside, PosixFilePermissions.fromString("rw-------"));
+        c.readinessTokenFile = outside.toString();
+        // Inside-world token rejected.
+        final Path inside = world.resolve("token");
+        Files.copy(outside, inside);
+        Files.setPosixFilePermissions(inside, PosixFilePermissions.fromString("rw-------"));
+        final ShreddedPaperConfiguration.Loom insideConfig = config();
+        insideConfig.readinessEnabled = true; insideConfig.readinessListen = "127.0.0.1:0"; insideConfig.readinessTokenFile = inside.toString();
+        assertThrows(IllegalStateException.class, () -> LoomGlobalWorldDataReadinessServer.startIfEnabled(insideConfig, world));
+        // 0700 is not the exact 0600 contract.
+        Files.setPosixFilePermissions(outside, PosixFilePermissions.fromString("rwx------"));
+        assertThrows(IllegalStateException.class, () -> LoomGlobalWorldDataReadinessServer.startIfEnabled(c, world));
+        // Symlink rejected.
+        Files.setPosixFilePermissions(outside, PosixFilePermissions.fromString("rw-------"));
+        final Path symlink = tempDir.resolve("link-token"); Files.createSymbolicLink(symlink, outside);
+        final ShreddedPaperConfiguration.Loom symlinkConfig = config();
+        symlinkConfig.readinessEnabled = true; symlinkConfig.readinessListen = "127.0.0.1:0"; symlinkConfig.readinessTokenFile = symlink.toString();
+        assertThrows(IllegalStateException.class, () -> LoomGlobalWorldDataReadinessServer.startIfEnabled(symlinkConfig, world));
+        // Valid outside-world 0600 token starts.
+        LoomGlobalWorldDataReadinessServer.startIfEnabled(c, world);
+        assertTrue(LoomGlobalWorldDataReadinessServer.boundPort() > 0);
+        LoomGlobalWorldDataReadinessServer.stop();
     }
 
     @Test

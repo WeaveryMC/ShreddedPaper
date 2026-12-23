@@ -60,6 +60,13 @@ public final class LoomGlobalWorldDataReadiness {
             }
             startupState = StartupState.RESTORING;
             startupError = "";
+            // A same-JVM reinitialization must not retain the previous startup's
+            // confirmed save time or failure sets (process restart resets statics,
+            // but tests/tools may re-enter startup in one JVM).
+            lastSuccessMs = 0L;
+            lastError = "";
+            REDIRTY_TARGETS.clear();
+            UNCONFIRMED_TARGETS.clear();
         }
     }
 
@@ -78,11 +85,20 @@ public final class LoomGlobalWorldDataReadiness {
     }
 
     static void recordPublishSuccess(String world, String name) {
+        recordPublishConfirmed(world, name, true);
+    }
+
+    // newCommit=true only after a durable new commit (or a confirmed pending
+    // commit resolution). An already-current skip confirms state but does not
+    // advance last_success; last_success is strictly the last confirmed save.
+    static void recordPublishConfirmed(String world, String name, boolean newCommit) {
         final String key = targetKey(world, name);
         synchronized (LOCK) {
             REDIRTY_TARGETS.remove(key);
             UNCONFIRMED_TARGETS.remove(key);
-            lastSuccessMs = System.currentTimeMillis();
+            if (newCommit) {
+                lastSuccessMs = System.currentTimeMillis();
+            }
             lastError = "";
         }
     }
@@ -229,6 +245,7 @@ public final class LoomGlobalWorldDataReadiness {
             compat.put("batch_publish", batchPublish);
             compat.put("lease_fast_path", leaseFastPath);
             compat.put("startup_retry", startupRetry);
+            final LoomWorldData.ReadinessQueueSnapshot queue = LoomWorldData.readinessQueueSnapshot();
             final Map<String, Object> out = new LinkedHashMap<>();
             out.put("schema", SCHEMA);
             out.put("source", SOURCE);
@@ -254,6 +271,12 @@ public final class LoomGlobalWorldDataReadiness {
             out.put("pending", pending);
             out.put("redirty", redirty);
             out.put("unconfirmed", unconfirmed);
+            out.put("queue_depth", queue.queueDepth());
+            out.put("pending_bytes", queue.pendingBytes());
+            out.put("in_flight_publishes", queue.inFlightPublishes());
+            out.put("queued_flush_publishes", queue.queuedFlushPublishes());
+            out.put("rejected_publishes", queue.rejectedPublishes());
+            out.put("coalesced_publishes", queue.coalescedPublishes());
             out.put("last_success_ms", lastSuccess);
             out.put("last_error", failure);
             out.put("config", configMap);
