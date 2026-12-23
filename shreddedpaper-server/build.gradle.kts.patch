@@ -61,7 +61,6 @@
  tasks.jar {
 @@ -217,14 +_,14 @@
          val gitBranch = git.exec(providers, "rev-parse", "--abbrev-ref", "HEAD").get().trim()
-+        val gitCommit = git.exec(providers, "rev-parse", "HEAD").get().trim()
          attributes(
              "Main-Class" to "org.bukkit.craftbukkit.Main",
 -            "Implementation-Title" to "Purpur", // Purpur
@@ -80,7 +79,6 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
-+            "Git-Commit" to gitCommit,
 @@ -301,3 +_,21 @@
 +// ShreddedPaper start - Real loopback player client
 +tasks.register<JavaExec>("realPlayerClient") {
@@ -101,7 +99,7 @@
  tasks.withType<io.papermc.paperweight.tasks.CreateBundlerJar>().configureEach {
      extraManifestMainAttributes = mapOf(
          "Enable-Native-Access" to "ALL-UNNAMED",
-@@ -381,5 +_,44 @@
+@@ -381,5 +_,43 @@
  tasks.registerRunTask("runPaperclip") {
      description = "Spin up a test server from the Mojang mapped Paperclip jar"
      classpath(tasks.createPaperclipJar.flatMap { it.outputZip })
@@ -140,10 +138,13 @@
 +}
 +
 +tasks.named<ProcessResources>("processResources") {
++    val commitGit = Git(rootProject.layout.projectDirectory.path)
++    val loomRuntimeCommit = commitGit.exec(providers, "rev-parse", "HEAD").get().trim()
++    inputs.property("loomRuntimeCommit", loomRuntimeCommit)
++    outputs.dir(destinationDir)
 +    doLast {
-+        val commitGit = Git(rootProject.layout.projectDirectory.path)
 +        val commitFile = destinationDir.resolve("META-INF/loom-runtime-commit.txt")
 +        commitFile.parentFile.mkdirs()
-+        commitFile.writeText(commitGit.exec(providers, "rev-parse", "HEAD").get().trim() + "\n")
++        commitFile.writeText(loomRuntimeCommit + "\n")
 +    }
 +}

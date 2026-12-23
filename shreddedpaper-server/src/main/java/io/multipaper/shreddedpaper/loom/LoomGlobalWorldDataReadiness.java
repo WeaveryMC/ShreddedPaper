@@ -287,34 +287,37 @@ public final class LoomGlobalWorldDataReadiness {
 
     private static String runtimeCommit() {
         final String override = runtimeCommitOverride;
-        if (override != null && !override.isBlank()) {
-            return override.trim();
-        }
-        // The paperclip runtime does not expose the nested server jar manifest to the
-        // classloader, so prefer the build-generated resource embedded in server resources.
+        final String resourceCommit;
         try (InputStream input = LoomGlobalWorldDataReadiness.class.getClassLoader()
                 .getResourceAsStream("META-INF/loom-runtime-commit.txt")) {
-            if (input != null) {
-                final String resourceCommit = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
-                if (resourceCommit.matches("[0-9a-f]{40}")) {
-                    return resourceCommit;
+            resourceCommit = input == null ? "" : new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim();
+        } catch (Exception failure) {
+            resourceCommit = "";
+        }
+        String manifestCommit = "";
+        try {
+            final CodeSource source = LoomGlobalWorldDataReadiness.class.getProtectionDomain().getCodeSource();
+            if (source != null && source.getLocation() != null) {
+                try (InputStream input = source.getLocation().openStream()) {
+                    final Manifest manifest = new Manifest(input);
+                    final String commit = manifest.getMainAttributes().getValue("Git-Commit");
+                    manifestCommit = commit == null ? "" : commit.trim();
                 }
             }
         } catch (Exception failure) {
-            // fall through to manifest if resource unavailable
+            manifestCommit = "";
         }
-        try {
-            final CodeSource source = LoomGlobalWorldDataReadiness.class.getProtectionDomain().getCodeSource();
-            if (source == null || source.getLocation() == null) {
-                return "";
+        return resolveRuntimeCommit(override, resourceCommit, manifestCommit);
+    }
+
+    // Precedence: test-only override, build-generated resource, then manifest Git-Commit.
+    // Only a 40-hex lowercase commit is accepted; env/request values are never consulted.
+    static String resolveRuntimeCommit(String override, String resourceCommit, String manifestCommit) {
+        for (String candidate : new String[]{override, resourceCommit, manifestCommit}) {
+            if (candidate != null && candidate.trim().matches("[0-9a-f]{40}")) {
+                return candidate.trim();
             }
-            try (InputStream input = source.getLocation().openStream()) {
-                final Manifest manifest = new Manifest(input);
-                final String commit = manifest.getMainAttributes().getValue("Git-Commit");
-                return commit == null ? "" : commit.trim();
-            }
-        } catch (Exception failure) {
-            return "";
         }
+        return "";
     }
 }
